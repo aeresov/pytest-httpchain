@@ -10,6 +10,7 @@ import pytest
 from pytest_httpchain import har_writer
 from pytest_httpchain.har_writer import request_response_to_har_entry, write_har_file
 from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION
+from pytest_httpchain.wire_codec import RESPONSE_CODEC_EXTENSION, pack_msgpack, unpack_msgpack
 
 
 def _make_pair(elapsed_ms: float | None = 123.5) -> tuple[httpx.Request, httpx.Response]:
@@ -287,13 +288,13 @@ def _credentialed_pair() -> tuple[httpx.Request, httpx.Response]:
 class TestRedaction:
     """A HAR is usually replayed, which needs the real values: it is redacted
     only when the plugin hands the writer the report's rules
-    (httpchain_har_redact). Bodies never are."""
+    (httpchain_har_redact), bodies included."""
 
     @pytest.mark.parametrize(
         ("redaction", "shown"),
         [
             pytest.param(None, {"h-secret", "c-secret", "q-secret", "s-secret", "l-secret", "b-secret"}, id="unredacted-by-default"),
-            pytest.param(DEFAULT_REDACTION, {"b-secret"}, id="redacted-but-body"),
+            pytest.param(DEFAULT_REDACTION, set(), id="redacted"),
         ],
     )
     def test_which_secrets_reach_the_file(self, tmp_path, redaction, shown):
@@ -319,13 +320,39 @@ class TestRedaction:
             "content-length": "24",
         }
         assert har_request["cookies"] == [{"name": "sid", "value": "[REDACTED]"}]
-        assert har_request["postData"]["params"] == [{"name": "user", "value": "u"}, {"name": "password", "value": "b-secret"}]
+        assert har_request["postData"]["params"] == [{"name": "user", "value": "u"}, {"name": "password", "value": "[REDACTED]"}]
+        assert har_request["postData"]["text"] == "user=u&password=[REDACTED]"
         assert [(h["name"], h["value"]) for h in har_response["headers"]] == [("set-cookie", "sid=[REDACTED]; Path=/"), ("location", "/next?token=[REDACTED]")]
         assert [(c["name"], c["value"]) for c in har_response["cookies"]] == [("sid", "[REDACTED]")]
         assert har_response["redirectURL"] == "/next?token=[REDACTED]"
         # A size is what went on the wire, which redaction does not change.
         assert har_request["headersSize"] == plain["request"]["headersSize"]
         assert har_response["headersSize"] == plain["response"]["headersSize"]
+        assert har_request["bodySize"] == 24
+
+    @pytest.mark.parametrize(
+        ("content_type", "extensions"),
+        [
+            pytest.param("application/json", {}, id="json"),
+            pytest.param("application/msgpack", {}, id="msgpack"),
+            # Read as the stage's checks read it, whatever the server calls it.
+            pytest.param("application/octet-stream", {RESPONSE_CODEC_EXTENSION: "msgpack"}, id="msgpack-by-the-stage-s-codec"),
+        ],
+    )
+    def test_redacted_response_body(self, content_type, extensions):
+        body = {"access_token": "s-secret"}
+        content = json.dumps(body).encode() if content_type == "application/json" else pack_msgpack(body)
+        request = httpx.Request("GET", "https://x.test/")
+        response = httpx.Response(200, headers={"content-type": content_type}, content=content, extensions=extensions, request=request)
+        har_response = request_response_to_har_entry(request, response, redaction=DEFAULT_REDACTION)["response"]
+
+        shown = har_response["content"]
+        if content_type == "application/json":
+            assert shown["text"] == '{"access_token": "[REDACTED]"}'
+        else:
+            assert shown["encoding"] == "base64"
+            assert unpack_msgpack(base64.b64decode(shown["text"])) == {"access_token": "[REDACTED]"}
+        assert (shown["size"], har_response["bodySize"]) == (len(content), len(content))
 
 
 _LONG_PREFIX = "tests/test_mod.http.json::mod::test_stage[" + "x" * 500
