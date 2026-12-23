@@ -82,7 +82,7 @@ class Redaction:
         carrying a URL has that URL's query redacted.
         """
         lowered = name.lower()
-        if lowered in self.headers:
+        if self.redacts_header(name):
             if lowered == "cookie":
                 return ";".join(_redact_cookie_pair(pair) for pair in value.split(";"))
             if lowered == "set-cookie":
@@ -301,12 +301,12 @@ class Redaction:
     def _query(self, query: str) -> str:
         """``query`` with the listed parameters' values replaced, the rest (and
         its encoding) left as written."""
-        if not self.query_params or "=" not in query:
+        if "=" not in query:
             return query
         pairs = []
         for pair in query.split("&"):
             key, equals, value = pair.partition("=")
-            if value and unquote_plus(key).lower() in self.query_params:
+            if value and self.redacts_query_param(unquote_plus(key)):
                 pair = f"{key}{equals}{REDACTED}"
             pairs.append(pair)
         return "&".join(pairs)

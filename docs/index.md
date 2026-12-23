@@ -78,7 +78,7 @@ Execute multiple requests concurrently for load testing, stress testing, or bulk
 
 ### Import Recorded Traffic
 
-Start from traffic you already have: [`pytest-httpchain import`](cli.md#import) turns a browser's HAR export, or curl commands from an API's docs or a failing stage's report, into a scenario, a stage per request. Base URL, query parameters, JSON, form and multipart bodies and Basic or Bearer credentials map into the dialect, and no secret is written: tokens, passwords and cookies become placeholders read from environment variables.
+Start from traffic you already have: [`pytest-httpchain import`](cli.md#import) turns a browser's HAR export, or curl commands from an API's docs or a failing stage's report, into a scenario, a stage per request. Base URL, query parameters, JSON, form and multipart bodies and Basic or Bearer credentials map into the dialect, and the credentials it recognizes are left out: tokens, passwords, API keys and cookies become placeholders read from environment variables.
 
 ### Full pytest Integration
 

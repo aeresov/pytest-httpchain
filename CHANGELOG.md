@@ -22,6 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   list that may hold a `null` leaves those out: `{{ [i for i in ids if i is not null] }}`. A
   template that is the whole value is unchanged: its `null` is judged by the field, or sent where
   the field takes one.
+- `import har` and `import curl` take more values for secrets: a header, query parameter, form
+  field, multipart part or JSON member whose name ends in a word for one, however it is cased or
+  joined (`Private-Token`, `X-Vault-Token`, `X-CSRF-Token`, `X-Amz-Signature`, `refreshToken`,
+  `clientSecret`, `user[password_confirmation]`), becomes a placeholder read from the environment,
+  as the names a report redacts do. They were written into the scenario in clear, against what the
+  docs promised. Those now say what is recognized, and what to read the scenario over for. What
+  reports, HAR files and messages redact is unchanged.
 
 ### Fixed
 
@@ -32,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   did, on the same saves and cookies, opening again the connection that attempt opened. If it
   passes, the stages after it run, and if every rerun fails, the stage is reported as failed. A
   stage that failed the scenario's initialization initializes it again.
+- `import har` and `import curl` read a JSON or XML body that is sent as a form, as curl's `-d` sends
+  it without a `Content-Type`, for what it is. An `&token=` in a URL it held was taken for a form
+  field, whose placeholder swallowed the rest of the body and sent it URL-encoded, and a
+  `password` member of the JSON was written in clear.
 - A pytest-xdist mode that splits a chain (`--dist=worksteal`, `load`, `each`) is refused only when
   the run is distributed. Set in a project's `addopts` for its runs with `-n`, it refused every
   multi-stage scenario of a run without.
