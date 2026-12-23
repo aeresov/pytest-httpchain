@@ -25,10 +25,12 @@ them in the scenario dialect, one stage each, in order:
 What is known for a secret is not written: an Authorization value, a password,
 the cookies, and a header, query parameter, form field or JSON member that the
 redaction rules hide by its name (`redaction.DEFAULT_REDACTION`, whose lists
-and `redaction.names_secret` a report goes by too) become ``{{ name }}`` placeholders, each
-a scenario ``vars`` entry read from the environment (``{{ env('NAME') }}``,
-the docs' way of passing a secret), and each a whole value where it can be,
-so that one left unset fails the stage naming the field.
+and `redaction.names_secret` a report goes by too) become ``{{ name }}``
+placeholders, each a scenario ``vars`` entry read from the environment
+(``{{ env('NAME') }}``, the docs' way of passing a secret), and each a whole
+value where it can be, so that one left unset fails the stage naming the field.
+So does a value a report or a HAR file hid, whatever its name (`_hidden`): the
+``[REDACTED]`` it left there is none to send.
 Inside text kept as written (a query in the URL, a body sent as text), a
 placeholder is a call that fails the stage too (``{{ quote(name) }}``), or
 sends ``null`` as a JSON body member does (``{{ json_dumps(name) }}``).
@@ -66,7 +68,7 @@ from pytest_httpchain.errors import HttpChainError
 from pytest_httpchain.jsonref import REF_KEYS
 from pytest_httpchain.models import GraphQLBody
 from pytest_httpchain.models.types import GraphQLOperationError
-from pytest_httpchain.redaction import DEFAULT_REDACTION, REDACTED, Redaction
+from pytest_httpchain.redaction import DEFAULT_REDACTION, REDACTED, URL_HEADERS, Redaction, is_url
 from pytest_httpchain.templates import TEMPLATE_BUILTINS, contains_template, escape, unescape
 from pytest_httpchain.utils import JSON_PARSE_ERRORS
 from pytest_httpchain.validation import ValidateResult, validate_scenario
@@ -273,6 +275,28 @@ def _loads_json(text: str) -> Any:
         return json.loads(text, object_pairs_hook=pairs, parse_constant=constant, parse_float=number)
     except JSON_PARSE_ERRORS:
         return _NOT_JSON
+
+
+def _hidden(value: str) -> bool:
+    """Whether a report or a HAR file hid ``value``, or a part of it: it is
+    ``[REDACTED]``, or a URL holding that. Any other text around one is a text
+    of its own, sent as recorded."""
+    return value == REDACTED or (REDACTED in value and is_url(value))
+
+
+def _holds_hidden(value: Any) -> bool:
+    """Whether a JSON value is, or holds, a hidden one (`_hidden`)."""
+    if isinstance(value, dict):
+        return any(map(_holds_hidden, value.values()))
+    if isinstance(value, list):
+        return any(map(_holds_hidden, value))
+    return isinstance(value, str) and _hidden(value)
+
+
+def _json_member(name: str | None) -> tuple[str, str]:
+    """What a secret of a JSON body is named after, and what it is: the
+    member it stands under, or the body itself."""
+    return ("body", "the JSON body") if name is None else (name, f"JSON body member {name!r}")
 
 
 def _form_pairs(text: str) -> list[tuple[str, str]] | None:
@@ -486,9 +510,9 @@ class _Builder:
 
     def is_secret_field(self, name: str, value: str) -> bool:
         """Whether a named value (query parameter, form or multipart field)
-        is a secret: not empty, and named as a query parameter the
-        redaction rules hide."""
-        return bool(value) and self.redaction.redacts_query_param(name)
+        is a secret: hidden already (`_hidden`), or not empty and named as a
+        query parameter the redaction rules hide."""
+        return _hidden(value) or (bool(value) and self.redaction.redacts_query_param(name))
 
     def field_value(self, name: str, value: str, what: str, stage: str) -> str:
         """A multipart field's value, or the text of a part sent as a file
@@ -523,11 +547,14 @@ class _Builder:
         redaction rules show as it is: they hide a listed header's whole
         value, and the credentials in a URL-valued one's URL (a Referer's
         ``?access_token=``). By their names alone: what a value looks like
-        makes no variable to set. A ``[REDACTED]`` counts as the value it hid."""
+        makes no variable to set. A ``[REDACTED]`` counts as the value it hid,
+        and one that is all of the value, or in its URL, is a secret whatever
+        the name."""
         probe = value.replace(REDACTED, "x")
-        if self.redaction.header(name, probe, by_name=True) == probe:
+        hidden = _hidden(value) or (REDACTED in value and name.lower() in URL_HEADERS)
+        if not hidden and self.redaction.header(name, probe, by_name=True) == probe:
             return None
-        if self.redaction.redacts_header(name):
+        if value == REDACTED or self.redaction.redacts_header(name):
             return f"the {name} header"
         return f"the {name} header, whose URL holds a credential"
 
@@ -584,34 +611,37 @@ class _Builder:
 
     # --- bodies ---
 
-    def _json(self, value: Any, text: Callable[[str], str], secret: Callable[[str, str | int | float], Any]) -> Any:
+    def _json(self, value: Any, text: Callable[[str], str], secret: Callable[[str | None, str | int | float], Any]) -> Any:
         """A JSON body's value, each string passed through ``text``, and each
         string or number held by a member the redaction rules would hide as a
-        query parameter (``password``, ``token``, in a list under it too)
-        replaced by ``secret(name, value)``. An object under such a name is
-        judged by its own members' names: in a JSON Schema document,
-        ``"password": {"type": "string"}`` holds none."""
+        query parameter (``password``, ``token``, in a list under it too), and
+        each string hidden already (`_hidden`), replaced by
+        ``secret(name, value)``, the name that of the nearest member, None
+        outside any. An object under such a name is judged by its own members'
+        names: in a JSON Schema document, ``"password": {"type": "string"}``
+        holds none."""
 
-        def walk(item: Any, name: str | None) -> Any:
+        def walk(item: Any, name: str | None, secret_name: bool) -> Any:
             if isinstance(item, dict):
-                return {key: walk(member, key if self.redaction.redacts_query_param(key) else None) for key, member in item.items()}
+                return {key: walk(member, key, self.redaction.redacts_query_param(key)) for key, member in item.items()}
             if isinstance(item, list):
-                return [walk(member, name) for member in item]
-            if name is not None and ((isinstance(item, str) and item) or (isinstance(item, int | float) and not isinstance(item, bool))):
-                return secret(name, item)
-            return text(item) if isinstance(item, str) else item
+                return [walk(member, name, secret_name) for member in item]
+            if isinstance(item, str):
+                return secret(name, item) if _hidden(item) or (secret_name and item) else text(item)
+            return secret(name, item) if secret_name and isinstance(item, int | float) and not isinstance(item, bool) else item
 
-        return walk(value, None)
+        return walk(value, None, False)
 
     def json_value(self, value: Any, stage: str) -> Any:
         """A ``json`` body: strings escaped, and a secret member's string a
         placeholder, its number one read as JSON (``json_loads``), which an
         unset one fails, so that it is sent as the number it was."""
 
-        def secret(name: str, member: str | int | float) -> str:
+        def secret(name: str | None, member: str | int | float) -> str:
+            base, what = _json_member(name)
             if isinstance(member, str):
-                return self.secret(name, member, f"JSON body member {name!r}", stage)
-            return "{{ json_loads(" + self.placeholder(name, json.dumps(member), f"JSON body member {name!r}", stage) + ") }}"
+                return self.secret(base, member, what, stage)
+            return "{{ json_loads(" + self.placeholder(base, json.dumps(member), what, stage) + ") }}"
 
         return self._json(value, escape, secret)
 
@@ -654,7 +684,7 @@ class _Builder:
 
     def json_text(self, text: str, value: Any, stage: str) -> str:
         """A JSON body as ``text``, for one a ``json`` body cannot hold (a
-        member named ``$ref``): the text as recorded, or, with secrets in it,
+        member named ``$ref``) or one of another Content-Type: the text as recorded, or, with secrets in it,
         the value written again as JSON with each secret a placeholder
         encoding it as JSON as it renders (``json_dumps``, which sends an
         unset one as ``null``, as a ``json`` body does; ``json_loads`` for a
@@ -665,13 +695,14 @@ class _Builder:
             marker += "\x00"
         templates: dict[str, str] = {}
 
-        def secret(name: str, member: str | int | float) -> str:
+        def secret(name: str | None, member: str | int | float) -> str:
             sentinel = f"{marker}{len(templates)}{marker}"
+            base, what = _json_member(name)
             if isinstance(member, str):
-                var = self.placeholder(name, member, f"JSON body member {name!r}", stage)
+                var = self.placeholder(base, member, what, stage)
                 templates[json.dumps(sentinel)] = "{{ json_dumps(" + var + ") }}"
             else:
-                var = self.placeholder(name, json.dumps(member), f"JSON body member {name!r}", stage)
+                var = self.placeholder(base, json.dumps(member), what, stage)
                 templates[json.dumps(sentinel)] = "{{ json_loads(" + var + ") }}"
             return sentinel
 
@@ -772,6 +803,12 @@ class _Builder:
                             " which the scenario file would read as a reference"
                         )
                         return {"text": self.json_text(text, value, stage)}, False
+                if _hidden(text):
+                    return {"text": self.secret("body", text, "the body", stage)}, False
+                if REDACTED in text and (value := _loads_json(text)) is not _NOT_JSON and _json_shape(value)[0] <= _MAX_JSON_DEPTH and _holds_hidden(value):
+                    # JSON of another type (`application/x-amz-json-1.1`, a
+                    # log's `text/plain`), some of whose values were hidden.
+                    return {"text": self.json_text(text, value, stage)}, False
                 if media == _FORM:
                     # What curl's -d sends is typed so whatever it is: JSON or
                     # XML is no form, and an `=` in it separates no field.

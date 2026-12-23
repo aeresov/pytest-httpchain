@@ -570,6 +570,53 @@ def test_redacted_values_are_placeholders_of_their_own():
     assert [entry.var for entry in result.placeholders] == ["token", "x_api_key", "authorization"]
 
 
+def _text(text: str, content_type: str) -> dict[str, Any]:
+    return {"method": "POST", "headers": [("Content-Type", content_type)], "body": TextData(text)}
+
+
+_HTML = '<a href="https://a.test/">x</a> [REDACTED]'
+_JSON = "application/json"
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        pytest.param({"headers": [("X-Session", "[REDACTED]")]}, {"headers": {"X-Session": "{{ x_session }}"}}, id="header"),
+        pytest.param({"headers": [("Referer", "https://app.test/cb?state=[REDACTED]")]}, {"headers": {"Referer": "{{ referer }}"}}, id="url-header"),
+        pytest.param({"headers": [("X-Next", "https://app.test/cb?state=[REDACTED]")]}, {"headers": {"X-Next": "{{ x_next }}"}}, id="header-holding-a-url"),
+        pytest.param({"url": "https://x.test/a?state=[REDACTED]&page=2"}, {"url": "/a?state={{ quote(state) }}&page=2"}, id="url-parameter"),
+        pytest.param(_text('{"access": "[REDACTED]", "id": 1}', _JSON), {"body": {"json": {"access": "{{ access }}", "id": 1}}}, id="json-member"),
+        pytest.param(_text('{"codes": ["[REDACTED]"]}', _JSON), {"body": {"json": {"codes": ["{{ codes }}"]}}}, id="json-list"),
+        pytest.param(_text('{"callback": "https://a.test/r?token=[REDACTED]"}', _JSON), {"body": {"json": {"callback": "{{ callback }}"}}}, id="json-url"),
+        pytest.param(_text('"[REDACTED]"', _JSON), {"body": {"json": "{{ body }}"}}, id="json-root"),
+        pytest.param(_text("code=[REDACTED]", "application/x-www-form-urlencoded"), {"body": {"text": "code={{ quote(code) }}"}}, id="form-field"),
+        pytest.param({"method": "POST", "body": PartsData((Part("code", value="[REDACTED]"),))}, {"body": {"multipart": {"fields": {"code": "{{ code }}"}}}}, id="multipart-field"),
+        pytest.param(_text("[REDACTED]", "text/plain"), {"body": {"text": "{{ body }}"}}, id="whole-text"),
+        pytest.param(_text("[REDACTED]", "application/x-www-form-urlencoded"), {"body": {"text": "{{ body }}"}}, id="whole-form"),
+        # A body whose text is JSON is judged value by value, whatever its type.
+        pytest.param(_text('{"access": "[REDACTED]"}', "application/x-amz-json-1.1"), {"body": {"text": '{"access": {{ json_dumps(access) }}}'}}, id="json-by-another-type"),
+        pytest.param(
+            _text('{"password": "p1", "x": "[REDACTED] "}', "text/plain"), {"body": {"text": '{"password": "p1", "x": "[REDACTED] "}'}}, id="json-by-another-type-hiding-nothing"
+        ),
+        # A text around it is a text: what it hides is nowhere to be sent.
+        pytest.param(_text("see [REDACTED]", "text/plain"), {"body": {"text": "see [REDACTED]"}}, id="inside-a-text"),
+        pytest.param(_text(_HTML, "text/html"), {"body": {"text": _HTML}}, id="inside-html"),
+    ],
+)
+def test_a_hidden_value_is_a_placeholder_whatever_its_name(fields, expected):
+    """A report or a HAR file hides more than the import would by name (a
+    JWT, a labelled value): the text it left is no value to send."""
+    request = _request(**fields)
+    assert {key: request.get(key) for key in expected} == expected
+
+
+def test_a_hidden_body_is_named_as_one():
+    result = build_scenario(
+        [RecordedRequest("POST", "https://x.test/a", **{key: value for key, value in _text('"[REDACTED]"', _JSON).items() if key != "method"})], description="t"
+    )
+    assert [(entry.env, entry.what) for entry in result.placeholders] == [("BODY", "the JSON body")]
+
+
 @pytest.mark.parametrize(
     ("name", "var"),
     [
