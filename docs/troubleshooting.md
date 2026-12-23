@@ -276,8 +276,10 @@ Or specify a custom CA bundle:
 
 ### Timeout Errors
 
-The server let more than `timeout` seconds pass without sending anything, or could not be
-connected to in that time. Increase the timeout for slow endpoints (or for every stage of a
+The server let more than `timeout` seconds pass without sending anything or taking more of the
+request, or could not be connected to in that time. In a parallel stage with more requests at once
+than [`client.max_connections`](usage/scenarios.md#client-configuration), it can also be that no
+connection came free: the message then ends at `timed out:`. Increase the timeout for slow endpoints (or for every stage of a
 scenario, with [`client.timeout`](usage/scenarios.md#client-configuration)):
 
 ```json

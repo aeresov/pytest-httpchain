@@ -642,11 +642,12 @@ for writing an `httpx.Auth`.
 }
 ```
 
-`timeout` limits each wait on its own: for a connection, for the server to take the next part of
-the request, and for the next part of the response. It does not limit the whole request, so a
+`timeout` limits each wait on its own: to connect, for the server to take the next part of the
+request, and for the next part of the response. It does not limit the whole request, so a
 response that keeps arriving a little at a time can take longer, and one that never ends is never
 timed out. To fail a stage whose response took too long, check the time once it is in:
-`"verify": {"expressions": ["{{ response.elapsed_ms < 5000 }}"]}`.
+`"verify": {"expressions": ["{{ response.elapsed_ms < 5000 }}"]}`. That is the last response's
+time: the redirects followed before it are not counted.
 
 A stage that sets neither takes the scenario's `client.timeout` (30 seconds unless set) and
 `client.follow_redirects` (`true` unless set), and a stage's own value wins even where it equals
