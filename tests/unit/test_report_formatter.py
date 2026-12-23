@@ -11,7 +11,7 @@ from pytest_httpchain.connections import Arrival, ConnectionExchange, Connection
 from pytest_httpchain.models import ConnectionExpect
 from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION
 from pytest_httpchain.report_formatter import format_connection_exchange, format_curl, format_request, format_response
-from pytest_httpchain.wire_codec import RESPONSE_CODEC_EXTENSION
+from pytest_httpchain.wire_codec import RESPONSE_CODEC_EXTENSION, pack_msgpack
 from tests.unit import connections_test_helpers as helpers
 from tests.unit.helpers import BEYOND_RECURSION_LIMIT, TOO_DEEP_TO_PARSE, on_bounded_stack
 
@@ -58,10 +58,10 @@ def test_messagepack_report_shows_binary_values_readably():
             "POST https://example.com/api/data\nhost: example.com\ncontent-type: text/plain\ncontent-length: 13\n\nHello, World!",
             id="text",
         ),
-        # Bodies are shown as sent: `password` is redacted in a query, not here.
+        # A body's secrets are hidden as a query's are; its size is the one sent.
         pytest.param(
             httpx.Request("POST", "https://example.com/api/login", data={"username": "alice", "password": "secret"}),
-            "POST https://example.com/api/login\nhost: example.com\ncontent-length: 30\ncontent-type: application/x-www-form-urlencoded\n\nusername=alice&password=secret",
+            "POST https://example.com/api/login\nhost: example.com\ncontent-length: 30\ncontent-type: application/x-www-form-urlencoded\n\nusername=alice&password=[REDACTED]",
             id="form",
         ),
         # Declared JSON that fails to parse still decodes as text, so it is
@@ -328,11 +328,12 @@ def _curl_arguments(command: str) -> list[str]:
         ),
         pytest.param(
             httpx.Request("POST", "https://x.test/login", data={"user": "alice", "password": "s3cret"}),
-            # Bodies are shown as sent, in the command too.
+            # The body's secrets are to be filled in, as a header's are.
             _lines(
+                "# [REDACTED] stands for a value this report hides: fill it in before running.",
                 "curl -X POST 'https://x.test/login' \\",
                 "  -H 'content-type: application/x-www-form-urlencoded' \\",
-                "  --data-raw 'user=alice&password=s3cret'",
+                "  --data-raw 'user=alice&password=[REDACTED]'",
             ),
             id="form",
         ),
@@ -591,6 +592,90 @@ def test_large_multipart_body_is_decoded_only_as_far_as_it_is_shown():
         tracemalloc.stop()
     assert body == ('--XyZ\nContent-Disposition: form-data; name="a"\n\n' + "t" * 1000)[:1000] + "... (truncated)"
     assert peak < 4 * _CHUNK
+
+
+_LOGIN = {"password": "s3cret", "id": 1}
+_LOGIN_BODIES = [
+    pytest.param("application/json", json.dumps(_LOGIN).encode(), id="json"),
+    pytest.param("application/vnd.api+json", json.dumps(_LOGIN).encode(), id="json-by-another-type"),
+    pytest.param("text/plain", json.dumps(_LOGIN).encode(), id="json-as-text"),
+    pytest.param("application/msgpack", pack_msgpack(_LOGIN), id="msgpack"),
+]
+
+
+@pytest.mark.parametrize(("content_type", "content"), _LOGIN_BODIES)
+def test_bodies_hide_secrets(content_type, content):
+    request = httpx.Request("POST", "https://x.test/login", headers={"content-type": content_type}, content=content)
+    response = httpx.Response(401, headers={"content-type": content_type}, content=content)
+    sections = [format_request(request), format_response(response)]
+    for section in sections:
+        assert "s3cret" not in section
+        assert '"password": "[REDACTED]"' in section
+        assert '"id": 1' in section
+    assert "s3cret" not in format_curl(request)
+    if "msgpack" not in content_type:
+        for section in (format_request(request, NO_REDACTION), format_response(response, NO_REDACTION), format_curl(request, NO_REDACTION)):
+            assert "s3cret" in section
+
+
+def test_response_codec_decides_what_is_read():
+    """A mislabelled body is read as the stage's checks read it."""
+    response = httpx.Response(
+        200, headers={"content-type": "application/octet-stream"}, content=pack_msgpack({"token": "s3cret"}), extensions={RESPONSE_CODEC_EXTENSION: "msgpack"}
+    )
+    assert '"token": "[REDACTED]"' in format_response(response)
+
+
+def test_binary_body_is_shown_by_the_size_sent():
+    response = httpx.Response(200, headers={"content-type": "application/octet-stream"}, content=b'{"token": "s3cret"}')
+    assert format_response(response).endswith("<Binary content: 19 bytes>")
+
+
+def test_response_text_is_decoded_by_its_charset():
+    response = httpx.Response(200, headers={"content-type": "text/plain; charset=iso-8859-1"}, content='{"token": "s3cret", "name": "\u00e9"}'.encode("iso-8859-1"))
+    assert format_response(response).endswith('{"token": "[REDACTED]", "name": "\u00e9"}')
+
+
+def test_multipart_parts_hide_secrets():
+    request = _multipart_request(
+        (b'Content-Disposition: form-data; name="password"', b"s3cret"),
+        (b'Content-Disposition: form-data; name="private_key"; filename="k"', b"\xff\x00s3cret"),
+        (b'Content-Disposition: form-data; name="image"; filename="i"', b"\xff\xd8\xff\xe0"),
+    )
+    body = format_request(request).split("\n\n", 1)[1]
+    assert body == _lines(
+        "--XyZ",
+        'Content-Disposition: form-data; name="password"',
+        "",
+        "[REDACTED]",
+        "--XyZ",
+        'Content-Disposition: form-data; name="private_key"; filename="k"',
+        "",
+        "[REDACTED]",
+        "--XyZ",
+        'Content-Disposition: form-data; name="image"; filename="i"',
+        "",
+        "<Binary content: 4 bytes>",
+        "--XyZ--",
+    )
+
+
+def test_secret_on_the_cut_is_not_half_shown():
+    """Hidden before the report cuts the body."""
+    form = "a=" + "x" * 985 + "&password=" + "s3cret" * 20
+    request = httpx.Request("POST", "https://x.test/login", headers={"content-type": "application/x-www-form-urlencoded"}, content=form.encode())
+    assert format_request(request).endswith("&password=[RE... (truncated)")
+    command = format_curl(request)
+    assert "&password=[REDACTED]'" in command
+    assert "s3c" not in command
+
+
+def test_curl_body_sizes_are_those_sent():
+    form = "password=" + "s" * 12_000
+    request = httpx.Request("POST", "https://x.test/login", headers={"content-type": "application/x-www-form-urlencoded"}, content=form.encode())
+    command = format_curl(request)
+    assert "The body, 12009 characters, is too long to show: save it as body.txt to send it." in command
+    assert "[REDACTED]" not in command
 
 
 class TestConnectionExchange:

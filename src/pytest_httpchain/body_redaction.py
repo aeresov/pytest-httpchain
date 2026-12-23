@@ -90,7 +90,7 @@ def redacted_value(value: Any, redaction: Redaction) -> Any:
     if not redaction.message_keys:
         return value
     holder = _fresh(value)
-    changes = _changes(holder, redaction)
+    changes = _changes(holder, redaction, shared=True)
     if not changes:
         return value
     _apply(changes)
@@ -140,19 +140,6 @@ class _Change(NamedTuple):
     shown: Any
 
 
-class _Frame(NamedTuple):
-    """A container on the way: the rest of its members, and what they are
-    judged by. ``name`` is an array's items' and an object's unnamed members'.
-    ``excused`` shows the strings and numbers directly in it whatever their
-    name, and ``errors`` those directly in the objects of an array."""
-
-    container: Any
-    members: Iterator[tuple[Any, Any, Any]]
-    name: _Name
-    excused: bool
-    errors: bool
-
-
 _NO_NAME = _Name()
 _ERRORS = frozenset({"errors", "field_errors", "fielderrors"})
 
@@ -169,62 +156,61 @@ def _named(name: str, redaction: Redaction) -> _Name:
     )
 
 
-def _frame(container: Any, name: _Name, excused: bool, errors: bool) -> _Frame:
-    if isinstance(container, dict):
-        members = ((key, key, member) for key, member in container.items())
-    elif isinstance(container, _Object):
-        members = ((slot, key, member) for slot, (key, member) in enumerate(container))
-    else:
-        members = ((slot, None, item) for slot, item in enumerate(container))
-    return _Frame(container, members, name, excused, errors)
-
-
-def _changes(holder: list[Any], redaction: Redaction) -> list[_Change]:
+def _changes(holder: list[Any], redaction: Redaction, *, shared: bool = False) -> list[_Change]:
     """What is hidden in ``holder``'s one item, a body's value, in order: from
-    the top down, since a label can stand after the value it names, and with a
-    stack of its own, for a value of any depth. The holder gives the value a
-    place to be replaced in, as any value inside it has."""
+    the top down, since a label can stand after the value it names. The holder
+    gives the value a place to be replaced in, as any value inside it has.
+    ``shared`` is for a value that is no body's: a container met again in it,
+    or one holding itself, is walked once by each name it is met under."""
     changes: list[_Change] = []
     names: dict[str, _Name] = {}
     labels: dict[int, _Name | None] = {}
-    # Each container once by what its members are judged by, so that a value
-    # holding itself (a scenario's, never a body's) ends.
     seen: set[tuple[int, _Name, bool, bool]] = set()
-    stack = [_frame(holder, _NO_NAME, False, False)]
-    while stack:
-        container, members, inherited, all_excused, errors = stack[-1]
-        is_object = isinstance(container, dict | _Object)
-        for slot, key, member in members:
-            name, excused, inside_errors = inherited, all_excused, errors
+    # What is still to walk, the innermost last: a container, the rest of its
+    # members, and what they are judged by. The name is an array's items' and
+    # an object's unnamed members'. The first flag shows the strings and
+    # numbers directly in it whatever their name, the second those directly in
+    # the objects of an array. A stack of its own, for a value of any depth.
+    pending: list[tuple[Any, Iterator[Any], _Name, bool, bool]] = [(holder, enumerate(holder), _NO_NAME, False, False)]
+    while pending:
+        container, members, inherited, all_excused, errors = pending.pop()
+        is_dict = isinstance(container, dict)
+        is_object = is_dict or isinstance(container, _Object)
+        for item in members:
             if is_object:
-                name = _NO_NAME
-                if isinstance(key, str):
-                    name = names.get(key) or names.setdefault(key, _named(key, redaction))
+                slot, (key, member) = (item[0], item) if is_dict else item
+                name, excused = _NO_NAME, all_excused
+                if isinstance(key, str) and (name := names.get(key, _NO_NAME)) is _NO_NAME:
+                    name = names[key] = _named(key, redaction)
                 inside_errors = name.errors
                 if name.unnamed:
                     if id(container) not in labels:
-                        pairs = container.items() if isinstance(container, dict) else container
-                        label = redaction.label(pairs)
+                        label = redaction.label(container.items() if is_dict else container)
                         labels[id(container)] = None if label is None else _named(label, redaction)
                     name, excused = labels[id(container)] or inherited, False
-            if isinstance(member, dict | list):
-                if isinstance(member, dict | _Object):
-                    # What a `!` entry shows is a string, a number or a list of
-                    # them: an object's members have names of their own.
-                    frame = _frame(member, _NO_NAME if name.shown else name, inside_errors, False)
-                else:
-                    frame = _frame(member, name, excused, is_object and inside_errors)
-                visit = (id(member), frame.name, frame.excused, frame.errors)
-                if visit in seen:
+            else:
+                slot, member = item
+                name, excused, inside_errors = inherited, all_excused, errors
+            if not isinstance(member, dict | list):
+                shown = _shown_scalar(member, name, excused, in_list=not is_object, redaction=redaction)
+                if shown is not member:
+                    changes.append(_Change(container, slot, member, shown))
+                continue
+            if isinstance(member, dict | _Object):
+                # What a `!` entry shows is a string, a number or a list of
+                # them: an object's members have names of their own.
+                judged = (_NO_NAME if name.shown else name, inside_errors, False)
+            else:
+                judged = (name, excused, is_object and inside_errors)
+            if shared:
+                if (id(member), *judged) in seen:
                     continue
-                seen.add(visit)
-                stack.append(frame)
-                break
-            shown = _shown_scalar(member, name, excused, in_list=not is_object, redaction=redaction)
-            if shown is not member:
-                changes.append(_Change(container, slot, member, shown))
-        else:
-            stack.pop()
+                seen.add((id(member), *judged))
+            # A container whose last member this is has nothing left to walk.
+            if is_dict or slot + 1 < len(container):
+                pending.append((container, members, inherited, all_excused, errors))
+            pending.append((member, iter(member.items()) if isinstance(member, dict) else enumerate(member), *judged))
+            break
     return changes
 
 
