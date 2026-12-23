@@ -24,9 +24,9 @@ Configuration options can be set in `pytest.ini` or `pyproject.toml` under `[too
 | `httpchain_ref_parent_traversal_depth` | `3` | Maximum parent directory traversals allowed in `$include`/`$merge`/`$ref` paths, and in a `verify.body.schema`'s JSON Schema `$ref`s to files. The [command line](cli.md#common-options)'s commands read it too |
 | `httpchain_max_comprehension_length` | `50000` | Maximum length for list/dict comprehensions in template expressions |
 | `httpchain_max_parallel_iterations` | `10000` | Maximum number of parallel iterations (`repeat`/`foreach`) allowed per stage |
-| `httpchain_redact_headers` | `Authorization Proxy-Authorization Cookie Set-Cookie X-API-Key API-Key X-Auth-Token` | Headers whose values reports and failure messages show as `[REDACTED]`. Case-insensitive; empty disables. See [Secrets in reports](#secrets-in-reports) |
-| `httpchain_redact_query_params` | `access_token refresh_token id_token api_key apikey client_secret password token` | Query parameters whose values URLs in reports show as `[REDACTED]`. Case-insensitive; empty disables |
-| `httpchain_redact_message_keys` | both lists above, lowercased | Keys whose values, at any depth of a [connection stage](usage/connections.md#reports)'s messages, its report section and failure messages show as `[REDACTED]`. Case-insensitive; empty disables |
+| `httpchain_redact_headers` | `Authorization Proxy-Authorization Cookie Set-Cookie X-API-Key API-Key X-Auth-Token` | Headers whose values reports and failure messages show as `[REDACTED]`, besides those whose name ends in a word for a secret. `!name` shows one; empty disables. See [Secrets in reports](#secrets-in-reports) |
+| `httpchain_redact_query_params` | `access_token refresh_token id_token api_key apikey client_secret password token` | The same for the query parameters of a URL, one in a header or a body included |
+| `httpchain_redact_message_keys` | both lists above, lowercased | The same for the fields of HTTP bodies and the keys of a [connection stage](usage/connections.md#reports)'s messages, at any depth. Empty shows bodies and messages whole |
 | `httpchain_har_redact` | `false` | Apply the same redaction to [HAR files](#har-export) |
 
 The pre-0.10 un-prefixed names (`suffix`, `ref_parent_traversal_depth`, ...)
@@ -59,46 +59,122 @@ A followed redirect adds an entry per hop, each with the body that request carri
 A multipart (`multipart` or `files`) body is recorded as sent, the boundaries between its parts included: `postData.text` is base64-encoded (`"encoding": "base64"`) when a part is binary.
 
 !!! warning
-    HAR files contain full requests and responses, **including credential headers and saved tokens**: a HAR is usually replayed, which needs the real values, so nothing in it is redacted unless `httpchain_har_redact` is on, and bodies never are. Scrub or avoid uploading them as CI artifacts. See [Secrets and sensitive output](advanced/context-layering.md#secrets-and-sensitive-output).
+    HAR files contain full requests and responses, **including credential headers and saved tokens**: a HAR is usually replayed, which needs the real values, so nothing in it is redacted unless `httpchain_har_redact` is on. Scrub or avoid uploading them as CI artifacts. See [Secrets and sensitive output](advanced/context-layering.md#secrets-and-sensitive-output).
 
-With `httpchain_har_redact = true`, the [report's redaction](#secrets-in-reports) applies to each entry's `url`, `headers`, `cookies`, `queryString` and `redirectURL` too. Names stay, so the HAR still shows which credentials were sent, and `headersSize` stays the size that went on the wire.
+With `httpchain_har_redact = true`, the [report's redaction](#secrets-in-reports) applies to each entry too: its URLs, headers, cookies and query, and the bodies of its request and response. Names stay, so the HAR still shows which credentials were sent, and every size stays the one that went on the wire. Such a file cannot be replayed as it is: it holds `[REDACTED]` where the credentials were.
 
 ### Secrets in reports
 
-When a stage fails, its report shows the HTTP request and response it sent and got. The values of credential headers and of credential query parameters print as `[REDACTED]`, so a token does not end up in CI logs; names stay visible:
+When a stage fails, its report shows the HTTP request and response it sent and got. The values of credentials in their headers, URLs and bodies print as `[REDACTED]`, so a password or a token does not end up in CI logs; names stay visible:
 
 ```text
-GET https://api.example.com/users?page=2&access_token=[REDACTED]
+POST https://api.example.com/login?access_token=[REDACTED]&page=2
 authorization: [REDACTED]
-cookie: session=[REDACTED]; theme=[REDACTED]
+cookie: session=[REDACTED]
+content-type: application/json
+
+{
+  "username": "ann",
+  "password": "[REDACTED]"
+}
 ```
 
-A `Cookie` keeps each cookie's name and a `Set-Cookie` its cookie's name and attributes (`session=[REDACTED]; Path=/; HttpOnly`); any other listed header is hidden whole. The same rules cover:
+Only what is printed or written to a file changes. Checks, saves, templates and user functions see the real values.
 
--   every URL in the report: the request's, and a redirect's `Location` (and `Content-Location`, `Referer`), whose query and `#fragment` parameters are redacted. While `Authorization` is listed, so is a URL's userinfo, which httpx sends in that header: the password of `https://user:password@host`, or the user name of `https://<token>@host`, where it is the whole credential;
--   the `HTTP Request (curl)` section, which gives the request as a curl command to [send it again](troubleshooting.md#sending-the-failing-request-again): a hidden value stays `[REDACTED]` there, and a comment above the command says to fill it in;
--   header checks' failure messages: `Header 'Set-Cookie' doesn't match: expected session=[REDACTED]; Path=/, got session=[REDACTED]; Path=/admin`. The expected value of an exact match is a value of that header, so it is hidden too. A failed `not_contains` or `not_matches` found its operand in the value, so the operand is shown only when the redacted value already shows its text (`contains 'Path=/admin'`) and as `[REDACTED]` otherwise (`contains '[REDACTED]' while it shouldn't` for the old session of a logout check); a failed `contains`/`matches` operand is not in the value and is shown as written;
--   a request error that quotes a header value: `HTTP request failed: Illegal header value b'[REDACTED]'` when a token read from a file kept its trailing newline;
--   the `HTTP Request: GET <url>` line httpx logs at INFO, which a run capturing INFO logs prints with the report.
+This lowers what a report gives away. It does not make a report safe to publish: secrets are found by the names of the fields that hold them, and [some still show](#what-still-shows).
 
-Request and response **bodies are not redacted**: a form's `password=...`, or a login response's token, shows as sent. Nor is anything logged at DEBUG: the context dumps the plugin logs there hold saved values such as tokens, and httpcore's connection trace lists every response header as received, `Set-Cookie` included. Do not capture DEBUG logs in a CI run against real credentials.
+#### Which names are secret
 
-A [connection stage](usage/connections.md#reports)'s messages have no headers or query to carry a credential apart from the data, so they are redacted by key instead: the value under a key `httpchain_redact_message_keys` lists, at any depth, prints as `[REDACTED]` in the stage's Connection Exchange section and in the failure messages that quote a message (an `absent` expect's hit, the reasons a message did not match). Its default is the two lists above, lowercased. What the stage's `verify` and `save` steps see is never redacted, and their failure messages are not either, as a body check's are not.
+A name is secret when the list for its place holds it, or when it ends in a word for a secret, however it is cased or joined: a token, secret, password, passphrase, credential, signature, assertion, authorization, JWT, one-time password (`otp`), or an API, access, private, subscription or similar key. So `X-Vault-Token`, `clientSecret` and `user[password_confirmation]` are hidden without being listed. A name that marks a place or a count (`nextPageToken`, `max_tokens`), or says something about a secret (`token_type`, `accessKeyId`), is not one.
 
-Each list replaces its default, so add the names you need to the ones you keep. Names are separated by whitespace, commas or line breaks, or given as a TOML list:
+| Where the name is | List |
+|-------------------|------|
+| Header | `httpchain_redact_headers` |
+| URL parameter, also of a URL in a header or a body | `httpchain_redact_query_params` |
+| Field of an HTTP body, key of a connection stage's message | `httpchain_redact_message_keys` |
+
+Each list reads the same way:
+
+| Value | Hidden |
+|-------|--------|
+| not set | the default names, and names ending in a word for a secret |
+| `["pin", "session_key"]` | these names in place of the defaults, and names ending in a word for a secret |
+| `["!signature"]` | the default names, and names ending in a word for a secret, but not `signature` |
+| `["pin", "!signature"]` | `pin`, and names ending in a word for a secret, but not `signature` |
+| empty | nothing in that place |
+
+A name matches whole and in any case; `pin` also matches a form's nested `user[pin]`. Names are separated by whitespace, commas or line breaks, or given as a TOML list:
 
 ```toml
 [tool.pytest.ini_options]
-httpchain_redact_headers = ["Authorization", "Cookie", "Set-Cookie", "X-Tenant-Secret"]
-httpchain_redact_query_params = ["access_token", "sig"]
-httpchain_redact_message_keys = ["token", "session_key"]
+# A list replaces its default: keep the names that end in no word for a secret.
+httpchain_redact_message_keys = ["cookie", "set-cookie", "pin", "cvv"]
+# Show the signature a webhook test is about, and keep the default names.
+httpchain_redact_headers = ["!X-Hub-Signature"]
 ```
 
-An empty value disables that list, for instance to see the real values while debugging locally:
+`!name` wins over every other rule. A string, a number or a list of them under that name shows as it is; an object under it is judged by the names inside it, so with `!credentials`, `{"credentials": {"id": 7, "password": "p1"}}` shows `id` and hides `password`.
+
+An empty value disables a list, for instance to see the real values while debugging locally:
 
 ```bash
 pytest -o httpchain_redact_headers= -o httpchain_redact_query_params= -o httpchain_redact_message_keys=
 ```
+
+`null`, an empty value, `true` and `false` always show, whatever the name: they are no secrets, and often the reason a stage failed.
+
+#### Headers and URLs
+
+A `Cookie` keeps each cookie's name and a `Set-Cookie` its cookie's name and attributes (`session=[REDACTED]; Path=/; HttpOnly`); any other secret header is hidden whole. So is a header or URL parameter whose whole value is a JWT, whatever its name. The same rules cover:
+
+-   every URL in the report: the request's, a redirect's `Location` (and `Content-Location`, `Referer`), and one a body holds, whose query and `#fragment` parameters are redacted. While an `Authorization` header is hidden, so is a URL's userinfo, which httpx sends in that header: the password of `https://user:password@host`, or the user name of `https://<token>@host`, where it is the whole credential;
+-   the `HTTP Request (curl)` section, which gives the request as a curl command to [send it again](troubleshooting.md#sending-the-failing-request-again): a hidden value stays `[REDACTED]` there, in the body too, and a comment above the command says to fill it in;
+-   header checks' failure messages: `Header 'Set-Cookie' doesn't match: expected session=[REDACTED]; Path=/, got session=[REDACTED]; Path=/admin`. The expected value of an exact match is a value of that header, so it is hidden too. A failed `not_contains` or `not_matches` found its operand in the value, so the operand is shown only when the redacted value already shows its text (`contains 'Path=/admin'`) and as `[REDACTED]` otherwise (`contains '[REDACTED]' while it shouldn't` for the old session of a logout check); a failed `contains`/`matches` operand is not in the value and is shown as written, unless it is a JWT;
+-   a request error that quotes a header value: `HTTP request failed: Illegal header value b'[REDACTED]'` when a token read from a file kept its trailing newline;
+-   the `HTTP Request: GET <url>` line httpx logs at INFO, which a run capturing INFO logs prints with the report.
+
+#### Bodies
+
+Each field of a body is judged by its own name, at any depth:
+
+| Body | Shown as |
+|------|----------|
+| `{"password": "p1"}`, `{"password": 1234}` | value hidden |
+| `{"token": {"id": 7, "secret": "s"}}` | `id` shown, `secret` hidden |
+| `{"token": {"value": "t1"}}` | `value` hidden |
+| `{"name": "DB_PASSWORD", "value": "p1"}` | `value` hidden: `name`, `key`, the last item of `loc`, or `"type": "password"` says what it is |
+| `{"loc": ["body", "password"], "input": "p1"}` | `input` hidden, as in FastAPI's validation errors |
+| `{"apiKeys": ["k-1", 22]}` | each string and number hidden |
+| `{"password": ["This field is required."]}` | shown: one line with a space in it is a sentence |
+| `{"X-Auth-Token": ["Bearer t"]}` | hidden: it starts with `Bearer` or `Basic` |
+| `{"private_keys": ["-----BEGIN KEY-----\n..."]}` | hidden: more than one line |
+| `{"errors": {"password": "too_short"}}` | shown, as is what stands directly in `field_errors` or `fieldErrors` |
+| `{"access": "eyJ....eyJ....sig"}` | hidden: the whole string is a JWT |
+| `{"reset_url": "https://a.test/r?token=t&page=2"}` | `https://a.test/r?token=[REDACTED]&page=2` |
+
+That holds for JSON, whatever its `Content-Type`, a GraphQL request's `variables`, MessagePack, forms and multipart parts. Any other body is shown as sent. Hiding a value changes nothing around it, and a body with nothing to hide prints exactly as it was sent.
+
+A failed check on a body hides the same values in its message, which also goes into a JUnit XML report: see [JMESPath assertions](usage/responses.md#jmespath-assertions), [body text](usage/responses.md#body-content-checks) and [JSON Schema](usage/responses.md#json-schema-validation). An exception a user function raises is searched for them, quoted or, from 12 characters on, bare. A reason you write in `pytest.fail()` or `pytest.skip()` is printed as written.
+
+A [connection stage](usage/connections.md#reports)'s messages follow the same names, in its Connection Exchange section and in its failure messages, with one difference: under a secret name the whole value is hidden, an object, a list or a sentence included, unless a `!name` entry opens it.
+
+#### What still shows
+
+A name that is too vague to guess is not hidden: `key`, `code`, `pin`, `tokens`, `session_id`, `cvv`, `SecretString`. Add those that are secret in your API to `httpchain_redact_message_keys`. These also show:
+
+-   an XML or HTML body, JSON that is malformed or cut off, an event stream, and JSON sent line by line;
+-   a password typed into a GraphQL query (pass it in `variables`), and JSON held in a JSON string or in a multipart field;
+-   a secret one level below its name, under a name of its own: DynamoDB's `{"password": {"S": "p1"}}`;
+-   the rejected value that Spring (`rejectedValue`) or express-validator (`value` beside `path`) repeats in a validation error;
+-   a token in a URL's path, or in free text;
+-   in a failure message: a failed `contains` or `matches` operand that is not a JWT; an expected value whose expression names no secret (`Parameter.Value`) or found a harmless string (`access_token || error`); a secret written in the expression itself; a save pattern or a template error that quotes a saved token;
+-   in an exception from a user function: a secret of fewer than 12 characters that is not in quotes, the ends of a long one pytest shortened with `...`, and one cut off at the end of `response.text[:200]`;
+-   an exception from a connection adapter or from a function called in a template, and an adapter's `debug_info()`;
+-   in a HAR file, a MessagePack body whose map keys are not text;
+-   a parametrized value, which becomes part of the test's name;
+-   what pytest's `--showlocals` prints, and anything logged at DEBUG: the context dumps the plugin logs there hold saved values such as tokens, and httpcore's connection trace lists every response header as received, `Set-Cookie` included. Do not capture DEBUG logs in a CI run against real credentials.
+
+One harmless thing is hidden: a reason that is plain text under a secret name outside `errors`, such as Spring's `{"password": "size must be between 8 and 64"}`. `!password` shows it, and every password with it.
 
 ## IDE Support
 

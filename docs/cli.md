@@ -413,9 +413,10 @@ request but records no answer, so each stage verifies a `2xx` status.
 
 The curl command a [failing stage's report](troubleshooting.md#sending-the-failing-request-again) shows imports
 back into the request it stands for: the same method, URL, headers and body.
-That is a quick way to turn a failure into a scenario of its own. Its
-`[REDACTED]` values become placeholders like any secret, and a binary body the
-report's note saved as `body.bin` is read from that file.
+That is a quick way to turn a failure into a scenario of its own. A header,
+parameter or body value that reads `[REDACTED]`, or a URL that holds it, becomes
+a placeholder like any secret, whatever its name, and a binary body the report's
+note saved as `body.bin` is read from that file.
 
 ### From a HAR file
 
@@ -439,8 +440,8 @@ how many:
 
 The HAR the plugin writes with
 [`--httpchain-output-dir`](getting-started.md) imports too, its bodies whole,
-bytes included (with `httpchain_har_redact`, its hidden values become
-placeholders).
+bytes included (with `httpchain_har_redact`, the values it hides become
+placeholders, those in bodies too).
 
 The scenario's client keeps the cookies its responses set and sends them, as
 the browser did, so a cookie a request sent because an earlier imported
@@ -541,8 +542,8 @@ environment variable, the way the docs pass a secret (see
   is the credential then;
 - the cookies, one placeholder for the whole `Cookie` header (`cookie`);
 - an `Authorization` header of another scheme (`authorization`);
-- the headers and query parameters a failing stage's report
-  [redacts](getting-started.md#secrets-in-reports) by default (`X-API-Key`,
+- the headers and query parameters whose name a failing stage's report
+  [hides](getting-started.md#which-names-are-secret) by default (`X-API-Key`,
   `access_token`, `password`, `token`, ...), named after them (`x_api_key`),
   and the form fields, multipart parts (a text field, or a file's recorded
   text, or its bytes, base64-encoded as recorded) and JSON members named as those query
@@ -550,15 +551,15 @@ environment variable, the way the docs pass a secret (see
   number is read with `json_loads`, to be sent as the number it was), each of
   a list's under that name. An object under the name is judged by its own
   members, since a JSON Schema's `"password": {"type": "string"}` holds none;
-- the same, whatever the list says, when the name itself ends in a word for a
-  secret, however it is cased or joined: a token, secret, password, passphrase,
+- the same when the name is on no list but ends in a word for a secret, as the
+  report hides it too, however it is cased or joined: a token, secret, password, passphrase,
   credential, signature, assertion, JWT, one-time password (`otp`), or an API,
   access, private, subscription or similar key (`Private-Token`,
   `X-Vault-Token`, `refreshToken`, `user[password_confirmation]`,
-  `X-Amz-Signature`). A page's token (`nextPageToken`) and what is said about a
-  secret (`token_type`, `accessKeyId`) are copied. The report does not hide
-  these names: list yours in its
-  [options](getting-started.md#secrets-in-reports);
+  `X-Amz-Signature`). A token that marks a place or a count (`nextPageToken`,
+  `nextForwardToken`, `max_token`) and what is said about a secret
+  (`token_type`, `accessKeyId`) are copied. The import reads no pytest
+  configuration, so the names you list or show there change nothing here;
 - a header whose value is a URL (`Referer`, `Location`, `Content-Location`)
   when a query parameter or fragment of that URL has such a name, such as the
   page a browser's request came from, `/callback?access_token=...`: the whole

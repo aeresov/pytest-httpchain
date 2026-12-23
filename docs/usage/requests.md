@@ -391,8 +391,11 @@ too, rather than sending the default one (see
 [Templates that render to `null`](substitutions.md#templates-that-render-to-null)).
 
 A failing stage's report shows the body part by part, a binary part as its
-size, cut at 1000 characters like any body; the [HAR export](../getting-started.md#har-export)
-records the body as sent (base64-encoded when a part is binary).
+size, cut at 1000 characters like any body, with the parts whose name is a
+credential's hidden (see [Secrets in reports](../getting-started.md#secrets-in-reports));
+the [HAR export](../getting-started.md#har-export) records the body as sent
+(base64-encoded when a part is binary), or with the same parts hidden when
+`httpchain_har_redact` is on.
 
 Relative paths in `binary`, and the files of `files` and `multipart` (a path,
 or a file object's `path`), resolve against the **scenario file's directory** —

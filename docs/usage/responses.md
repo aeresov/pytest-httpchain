@@ -234,7 +234,7 @@ A failed `not_contains` or `not_matches` found its operand in the value, so the
 message shows the operand only when the redacted value already shows its text,
 and `[REDACTED]` otherwise: a logout check's `"not_contains": "{{ old_session }}"`
 fails with `... contains '[REDACTED]' while it shouldn't`. A failed `contains` or
-`matches` operand is not in the value and is shown as written.
+`matches` operand is not in the value and is shown as written, unless it is a JWT.
 
 A matcher field whose template renders to `null` fails the stage, naming the
 field and the template, even when another field of the same matcher still holds
@@ -318,6 +318,23 @@ JMESPath 'tags' doesn't match: expected length 2, got ["new"] (length 1)
 JMESPath 'name': gt needs a number, got "Alice" (string)
 ```
 
+A value the report [hides](../getting-started.md#secrets-in-reports), such as a
+token's, is hidden in the message too, and so is the value expected of it. The
+rest shows, what a server says about a secret included:
+
+```
+JMESPath 'access_token' doesn't match: expected "[REDACTED]", got null
+JMESPath 'access_token' doesn't match: expected "[REDACTED]", got "[REDACTED]"
+JMESPath 'access_token' doesn't match: expected length 40, got "[REDACTED]" (length 32)
+JMESPath 'user.role' doesn't match: expected "user", got "admin"
+JMESPath 'errors.password' doesn't match: expected "blank", got "too_short"
+JMESPath 'has_password' doesn't match: expected true, got false
+```
+
+What an expression works out from a hidden value is hidden as well
+(`length(access_token)`, `join('-', [user, token])`): a value shown is the real
+one, never one worked out from the text `[REDACTED]`.
+
 The body is parsed once per verify step, by the first check that reads it,
 `jmespath` or `body.schema`; one that is not JSON fails the stage, once for
 the step whatever else wanted it
@@ -326,7 +343,8 @@ one nested too deeply for Python's parser. So does an expression that cannot
 be evaluated against the body, naming why: a function given a value it does
 not take (`JMESPath 'keys(items)' cannot be evaluated against the response
 body: keys() needs object, got [1, 2] (array)`) or an array holding one
-(`join() needs array-string, got an array holding 1 (number)`), `ceil()` of a
+(`join() needs array-string, got an array holding 1 (number)`; without the
+value when the body holds a secret: `keys() needs object, got a string`), `ceil()` of a
 number too large for Python (`1e400`), or a function JMESPath does not have or
 a wrong number of arguments, which it finds only when it calls the function,
 so `validate` does not.
@@ -522,6 +540,18 @@ def body_meta(response: httpx.Response) -> dict:
     }
 }
 ```
+
+A failed `not_contains` or `not_matches` found its operand in the body. When it
+is in a value the report [hides](../getting-started.md#secrets-in-reports), the
+message names the operand by its place in the scenario, counted from 0, in
+place of its text:
+
+```
+Body contains '[REDACTED]' (not_contains[1]) while it shouldn't
+```
+
+A failed `contains` or `matches` operand is not in the body, and is shown as
+written unless it is a JWT.
 
 ### JSON Schema Validation
 
@@ -814,6 +844,19 @@ them. To check them, install `jsonschema[format-nongpl]` (or
 `jsonschema[format]`, which uses the GPL-licensed `rfc3987` for `uri`/`iri`)
 next to pytest-httpchain. A format name the schema's dialect does not define
 (`uuid` under Draft 7, for example) is never checked.
+
+A violation is reported in jsonschema's words, with the schema and the value
+that failed. Where those would name or show a value the report
+[hides](../getting-started.md#secrets-in-reports), the message is a short one:
+the rule, the place, and what may be shown of the value there:
+
+```
+Body schema validation failed: 'access_token' is a required property, at $
+Value (object): {"error": "invalid_grant"}
+
+Body schema validation failed: the value does not satisfy 'type', at $.token
+Value (number): [REDACTED]
+```
 
 ### User Function Verification
 
