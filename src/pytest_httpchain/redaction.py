@@ -83,11 +83,30 @@ _URL = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*:/)?/\S*")
 # The bracketed parts of a form's nested name: ``user[pin][]``.
 _NAME_PART = re.compile(r"\[([^\[\]]*)\]")
 
+# How many names' verdicts are remembered, and the longest name one is
+# remembered for: what an object calls its ``name`` can be a text of any size.
+_MAX_KNOWN_NAMES = 4096
+_MAX_KNOWN_NAME = 256
 
-@lru_cache(maxsize=4096)
+# What a message key says of its value (`Redaction._says`).
+_NOTHING = 0  # judged by what it is
+_HIDDEN = 1  # a secret
+_SHOWN = 2  # a ``!`` entry shows it
+_UNNAMED = 3  # ``value`` or ``input``: named by the members beside it
+
+# The members that name what an object's ``value`` or ``input`` is, in the
+# order they are asked (`Redaction.label`).
+_LABELS = ("name", "key", "loc", "type")
+
+
 def names_secret(name: str) -> bool:
     """Whether ``name`` ends in a word for a secret: ``X-Vault-Token``,
     ``clientSecret``, ``user[password_confirmation]``."""
+    return _ends_in_secret(name) if len(name) <= _MAX_KNOWN_NAME else _ends_in_secret.__wrapped__(name)
+
+
+@lru_cache(maxsize=_MAX_KNOWN_NAMES)
+def _ends_in_secret(name: str) -> bool:
     return _PLACE_TOKEN.search(name) is None and _SECRET_NAME.search(re.sub(r"[^a-z0-9]", "", name.lower())) is not None
 
 
@@ -118,12 +137,15 @@ class Redaction:
     template rendered to "".
     """
 
-    __slots__ = ("headers", "message_keys", "query_params", "shown_headers", "shown_message_keys", "shown_query_params")
+    __slots__ = ("_known_keys", "headers", "message_keys", "query_params", "shown_headers", "shown_message_keys", "shown_query_params")
 
     def __init__(self, headers: Iterable[str] = (), query_params: Iterable[str] = (), message_keys: Iterable[str] = ()) -> None:
         self.headers, self.shown_headers = _listed_names(headers, DEFAULT_REDACT_HEADERS)
         self.query_params, self.shown_query_params = _listed_names(query_params, DEFAULT_REDACT_QUERY_PARAMS)
         self.message_keys, self.shown_message_keys = _listed_names(message_keys, DEFAULT_REDACT_MESSAGE_KEYS)
+        # What each message key met so far says of its value (`_says`): a wait
+        # searches every message it skips, most of them of the same few keys.
+        self._known_keys: dict[str, int] = {}
 
     def redacts_header(self, name: str) -> bool:
         return _holds_secret(name, self.headers, self.shown_headers)
@@ -225,51 +247,115 @@ class Redaction:
         read as an exact copy str's own method makes, whatever a subclass's
         says, so a key posing as a str (its ``__class__`` naming str) is
         none."""
-        return issubclass(type(key), str) and _holds_secret(str.__str__(cast(str, key)), self.message_keys, self.shown_message_keys)
+        return self._says(key) == _HIDDEN
 
     def shows_message_key(self, key: object) -> bool:
         """Whether a ``!`` entry names ``key``, read as `redacts_message_key`
         reads it: what is under it then shows whatever it looks like."""
-        return issubclass(type(key), str) and _in_names(str.__str__(cast(str, key)), self.shown_message_keys)
+        return self._says(key) == _SHOWN
+
+    def _says(self, key: object) -> int:
+        """What a message key says of its value, looked up once per name."""
+        if not issubclass(type(key), str):
+            return _NOTHING
+        name = str.__str__(cast(str, key))
+        says = self._known_keys.get(name)
+        if says is None:
+            if _in_names(name, self.shown_message_keys):
+                says = _SHOWN
+            elif _holds_secret(name, self.message_keys, self.shown_message_keys):
+                says = _HIDDEN
+            else:
+                says = _UNNAMED if name.lower() in ("value", "input") else _NOTHING
+            if len(name) <= _MAX_KNOWN_NAME:
+                if len(self._known_keys) >= _MAX_KNOWN_NAMES:
+                    self._known_keys.clear()
+                self._known_keys[name] = says
+        return says
+
+    def label(self, members: Iterable[tuple[Any, Any]]) -> str | None:
+        """The secret name an object's ``value`` and ``input`` take from the
+        ``members`` beside them, which have none of their own: what ``name``
+        or ``key`` says (``{"name": "DB_PASSWORD", "value": "p1"}``), the
+        last item of ``loc`` (a validation error's path), or ``password``
+        where ``type`` is exactly that (a form's field). The first that names
+        a secret, or None: a harmless ``name`` does not show what ``key``
+        calls a secret. The members' own names in any case, as AWS writes
+        them."""
+        named: list[tuple[int, Any]] = []
+        for key, member in members:
+            if issubclass(type(key), str) and (lowered := str.lower(key)) in _LABELS:
+                if lowered == "loc":
+                    member = member[-1] if issubclass(type(member), list | tuple) and member else None
+                elif lowered == "type" and not (issubclass(type(member), str) and str.__str__(member) == "password"):
+                    continue
+                named.append((_LABELS.index(lowered), member))
+        for _, name in sorted(named, key=lambda found: found[0]):
+            if self.redacts_message_key(name):
+                return str.__str__(name)
+        return None
+
+    def _shown_string(self, text: str) -> str:
+        """A string no name hides, as it may be shown: a JWT hidden, a URL as
+        `url` shows it, any other as it is."""
+        if "eyJ" in text and is_jwt(text):
+            return REDACTED
+        if "/" in text and ("?" in text or "#" in text or "@" in text) and is_url(text):
+            return self.url(text)
+        return text
 
     def message(self, value: Any) -> Any:
         """A connection message (or what ``send()`` returned) as it may be
-        shown: a copy, in which the value of each key naming a secret, at any depth,
-        is ``[REDACTED]``, unless it is empty (null, ``""``, ``b""``, ``[]``
-        or ``{}``), which hides nothing. With no key listed, ``value`` itself.
+        shown: a copy, in which the value of each key naming a secret, at any
+        depth, is ``[REDACTED]``, unless it is empty (null, ``""``, ``b""``,
+        ``[]`` or ``{}``), which hides nothing. So is a ``value`` or ``input``
+        whose object names a secret (`label`), and a JWT anywhere; a URL shows
+        without its credentials (`url`). Under a ``!`` entry's name a string,
+        and each of a list, shows as it is, and an object is judged by its own
+        keys. With message keys switched off, ``value`` itself.
 
         Iterative, so a deep message is no RecursionError; a container met
         again is the same copy, so a shared one, or one holding itself, is
-        copied once. Dicts and lists (a tuple too) are walked, as JSON has
-        them; any other value is kept as it is.
+        copied once (a list once more where a ``!`` entry shows it). Dicts and
+        lists (a tuple too) are walked, as JSON has them; any other value is
+        kept as it is.
         """
-        if not self.message_keys or not isinstance(value, Mapping | list | tuple):
+        if not self.message_keys:
             return value
-        copies: dict[int, Any] = {}
-        root = copies[id(value)] = {} if isinstance(value, Mapping) else []
-        pending: list[tuple[Any, Any]] = [(value, root)]
+        copies: dict[tuple[int, bool], Any] = {}
+        # Each container to copy, its copy, and whether a `!` entry shows it.
+        pending: list[tuple[Any, Any, bool]] = []
+
+        def copied(member: Any, shown: bool) -> Any:
+            if isinstance(member, Mapping | list | tuple):
+                if isinstance(member, Mapping):
+                    shown = False
+                copy = copies.get((id(member), shown))
+                if copy is None:
+                    copy = copies[(id(member), shown)] = {} if isinstance(member, Mapping) else []
+                    pending.append((member, copy, shown))
+                return copy
+            if not shown and issubclass(type(member), str):
+                text = str.__str__(member)
+                return member if (as_shown := self._shown_string(text)) == text else as_shown
+            return member
+
+        root = copied(value, False)
         while pending:
-            original, copied = pending.pop()
-            members = original.items() if isinstance(original, Mapping) else enumerate(original)
-            for key, member in members:
-                if isinstance(original, Mapping) and self.redacts_message_key(key) and not _empty(member):
-                    shown = REDACTED
-                elif isinstance(member, Mapping | list | tuple):
-                    shown = copies.get(id(member))
-                    if shown is None:
-                        shown = copies[id(member)] = {} if isinstance(member, Mapping) else []
-                        pending.append((member, shown))
-                else:
-                    shown = member
-                if isinstance(copied, dict):
-                    copied[key] = shown
-                else:
-                    copied.append(shown)
+            original, copy, shown = pending.pop()
+            if not isinstance(original, Mapping):
+                copy.extend(copied(member, shown) for member in original)
+                continue
+            for key, member in original.items():
+                says = self._says(key)
+                if says == _UNNAMED and self.label(original.items()) is not None:
+                    says = _HIDDEN
+                copy[key] = REDACTED if says == _HIDDEN and not _empty(member) else copied(member, says == _SHOWN)
         return root
 
     def message_text(self, text: str, *messages: Any) -> str:
         """A failure line quoting values of ``messages``, as it may be shown:
-        each string or bytes a listed key holds in them, at any depth, is
+        each string or bytes `message` hides in them (`message_secrets`) is
         replaced where the line quotes it, as JSON or ``repr()`` write a
         string (``"s3cret"``, ``'s3cret'``) and as a report or ``repr()``
         writes bytes (``0x`` and their hex, `shown_bytes`; ``b's3cret'``).
@@ -288,7 +374,7 @@ class Redaction:
         characters)``), where the marker's dot keeps it from standing alone.
         A start of fewer than four characters, as the line writes them, is
         as likely another value's: it stays."""
-        secrets = self._message_secrets(messages)
+        secrets = self.message_secrets(messages)
         longest_first = sorted((secret for secret in secrets if isinstance(secret, str | bytes)), key=len, reverse=True)
         for secret in longest_first:
             if isinstance(secret, str):
@@ -331,10 +417,12 @@ class Redaction:
                 break
         return text
 
-    def _message_secrets(self, messages: Iterable[Any]) -> list[str | bytes | int | float]:
-        """The non-empty strings and bytes, and the numbers, listed keys hold in ``messages``,
-        at any depth, under them too: iteratively, each container once (and
-        once more where a listed key holds it).
+    def message_secrets(self, messages: Iterable[Any]) -> list[str | bytes | int | float]:
+        """What `message` hides in ``messages``, as a line may quote it: the
+        non-empty strings and bytes, and the numbers, that keys naming a
+        secret hold, at any depth, under them too, each JWT, and each URL
+        hidden in part, whole. Iteratively, each container once (and once
+        more where a key naming a secret holds it, or a ``!`` entry shows it).
 
         Each once, in the order found, which decides between two of one
         length: a string or bytes by its type and value, a number by the form
@@ -358,25 +446,45 @@ class Redaction:
         found: dict[tuple[object, object], str | bytes | int | float] = {}
         if not self.message_keys:
             return []
-        seen: set[tuple[int, bool]] = set()
-        # Each value, and whether a listed key holds it, or a value that one does.
-        pending: list[tuple[Any, bool]] = [(message, False) for message in messages]
+        known_keys = self._known_keys
+        seen: set[tuple[int, int]] = set()
+        # Each value, and what the keys it is under say of it.
+        pending: list[tuple[Any, int]] = [(message, _NOTHING) for message in messages]
         while pending:
-            value, listed = pending.pop()
+            value, says = pending.pop()
             kind = type(value)
-            if issubclass(kind, Mapping | list | tuple):
-                if (id(value), listed) in seen:
+            if kind is dict or issubclass(kind, Mapping):
+                if says == _SHOWN:
+                    says = _NOTHING
+                if (id(value), says) in seen:
                     continue
-                seen.add((id(value), listed))
-                if issubclass(kind, Mapping):
-                    pending.extend((member, listed or self.redacts_message_key(key)) for key, member in value.items())
-                else:
-                    pending.extend((member, listed) for member in value)
-            elif listed and issubclass(kind, str | bytes):
+                seen.add((id(value), says))
+                if says == _HIDDEN:
+                    pending.extend((member, says) for member in value.values())
+                    continue
+                for key, member in value.items():
+                    # The lookup `_says` starts with, here for the keys of
+                    # every message a wait skips.
+                    said = known_keys.get(key) if type(key) is str else None
+                    if said is None:
+                        said = self._says(key)
+                    if said == _UNNAMED:
+                        said = _NOTHING if self.label(value.items()) is None else _HIDDEN
+                    if said == _HIDDEN or not _plainly_shown(member):
+                        pending.append((member, said))
+            elif issubclass(kind, list | tuple):
+                if (id(value), says) in seen:
+                    continue
+                seen.add((id(value), says))
+                pending.extend((member, says) for member in value)
+            elif says != _HIDDEN:
+                if says != _SHOWN and issubclass(kind, str) and self._shown_string(exact := str.__str__(value)) != exact:
+                    found.setdefault((str, exact), exact)
+            elif issubclass(kind, str | bytes):
                 exact = str.__str__(value) if issubclass(kind, str) else bytes.__bytes__(value)
                 if exact:
                     found.setdefault((type(exact), exact), exact)
-            elif listed and issubclass(kind, int | float) and kind is not bool:
+            elif issubclass(kind, int | float) and kind is not bool:
                 number = int.__int__(value) if issubclass(kind, int) else float.__float__(value)
                 try:
                     found.setdefault(("number", json.dumps(number)), number)
@@ -506,6 +614,15 @@ def _is_boolean_text(value: str) -> bool:
     """``true`` or ``false`` as text, which is no secret: every CORS response
     has an ``Access-Control-Allow-Credentials: true``."""
     return value.lower() in ("true", "false")
+
+
+def _plainly_shown(value: Any) -> bool:
+    """Whether a message's value is one that only its key's name hides, seen
+    at a glance: a number, or a string that is no JWT and no URL."""
+    kind = type(value)
+    if kind is str:
+        return "/" not in value and "eyJ" not in value
+    return kind is int or value is None or kind is bool or kind is float
 
 
 def _empty(value: Any) -> bool:
