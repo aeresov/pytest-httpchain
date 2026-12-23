@@ -348,6 +348,23 @@ class TestMessage:
             pytest.param({"tokens": "t", "my_token": "t"}, {"tokens": "t", "my_token": REDACTED}, id="ends-in-a-secret-word"),
             pytest.param([{"token": "t"}], [{"token": REDACTED}], id="list-root"),
             pytest.param("token", None, id="not-a-container"),
+            pytest.param({"session": JWT}, {"session": REDACTED}, id="jwt"),
+            pytest.param([JWT, "x"], [REDACTED, "x"], id="jwt-in-a-list"),
+            pytest.param({"url": "https://a.test/r?token=t&page=2"}, {"url": "https://a.test/r?token=[REDACTED]&page=2"}, id="url"),
+            # `value` and `input` have no name of their own: they take one beside them.
+            pytest.param({"name": "DB_PASSWORD", "value": {"a": 1}}, {"name": "DB_PASSWORD", "value": REDACTED}, id="value-of-a-name"),
+            pytest.param({"Value": "p1", "Name": "DB_PASSWORD"}, {"Value": REDACTED, "Name": "DB_PASSWORD"}, id="name-after-its-value-any-case"),
+            pytest.param({"key": "DB_PASSWORD", "value": "p1"}, {"key": "DB_PASSWORD", "value": REDACTED}, id="value-of-a-key"),
+            pytest.param({"name": "Stripe", "key": "api_key", "value": "k1"}, {"name": "Stripe", "key": "api_key", "value": REDACTED}, id="harmless-name-beside-a-key"),
+            pytest.param({"type": "password", "value": "p1"}, {"type": "password", "value": REDACTED}, id="value-of-a-type"),
+            pytest.param({"loc": ["body", "password"], "input": "p1"}, {"loc": ["body", "password"], "input": REDACTED}, id="input-of-a-loc"),
+            pytest.param({"name": "DB_HOST", "type": "text", "loc": [], "value": "h"}, None, id="value-of-nothing-secret"),
+            pytest.param(JWT, REDACTED, id="jwt-root"),
+            pytest.param("/r?token=t&page=2", "/r?token=[REDACTED]&page=2", id="url-root"),
+            # No exception for sentences or errors, as in an HTTP body: what a
+            # message hid before these rules stays hidden.
+            pytest.param({"password": ["This field is required."]}, {"password": REDACTED}, id="sentence-hidden"),
+            pytest.param({"errors": {"password": "too_short"}}, {"errors": {"password": REDACTED}}, id="error-hidden"),
         ],
     )
     def test_listed_keys_at_any_depth(self, message, expected):
@@ -367,9 +384,28 @@ class TestMessage:
         assert redaction.message({"session-id": "s", "token": "t"}) == {"session-id": REDACTED, "token": REDACTED}
         assert redaction.message({"cookie": "c"}) == {"cookie": "c"}
 
+    def test_exception_opens_what_it_names(self):
+        """A ``!`` entry shows a string, a number or a list of them as it is;
+        an object under it is judged member by member."""
+        message = {"credentials": {"id": 7, "password": "p1"}, "session": [JWT]}
+        assert Redaction(message_keys=["!credentials", "!session"]).message(message) == {"credentials": {"id": 7, "password": REDACTED}, "session": [JWT]}
+        labelled = {"type": "password", "value": "p1"}
+        assert Redaction(message_keys=["!password"]).message(labelled) == labelled
+
+    def test_shared_list_is_shown_and_hidden_by_where_it_is(self):
+        shared = [JWT]
+        assert Redaction(message_keys=["!opened"]).message({"opened": shared, "other": shared}) == {"opened": [JWT], "other": [REDACTED]}
+
+    def test_many_names_are_each_judged(self):
+        """More different keys than a redaction remembers the verdicts of."""
+        shown = DEFAULT_REDACTION.message({f"{name}{i}": "s" for i in range(5000) for name in ("id_", "token_")})
+        assert {key.partition("_")[0] for key, value in shown.items() if value == REDACTED} == {"token"}
+        assert list(shown.values()).count(REDACTED) == 5000
+
     def test_no_keys_is_the_value_itself(self):
         message = {"token": "t"}
         assert NO_REDACTION.message(message) is message
+        assert NO_REDACTION.message(JWT) == JWT
         assert Redaction(["Authorization"], ["token"]).message(message) is message, "message keys are a list of their own"
 
     def test_deep_message_is_no_recursion_error(self):
@@ -733,6 +769,25 @@ def test_message_text_hides_bytes_and_numbers_wherever_the_cut_falls(key, secret
         expected = line if shown < 4 else f"{line[: _SHOWN_MAX - shown]}[REDACTED]{line[_SHOWN_MAX:]}"
         assert DEFAULT_REDACTION.message_text(line, message, others) == expected, f"{shown} of the {len(written)} characters shown"
         assert DEFAULT_REDACTION.message_text(expected, message, others) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "message", "expected"),
+    [
+        pytest.param(f'got "{JWT}"', {"session": JWT}, 'got "[REDACTED]"', id="jwt"),
+        pytest.param('got "p1-long"', {"name": "DB_PASSWORD", "value": "p1-long"}, 'got "[REDACTED]"', id="labelled-value"),
+        pytest.param('got "/r?token=t"', {"next": "/r?token=t"}, 'got "[REDACTED]"', id="url-hidden-in-part"),
+        pytest.param('got "/r?page=2"', {"next": "/r?page=2"}, 'got "/r?page=2"', id="url-with-nothing-hidden"),
+        pytest.param('got "/r?token=t"', "/r?token=t", 'got "[REDACTED]"', id="root-string"),
+    ],
+)
+def test_message_text_hides_what_the_message_hides(text, message, expected):
+    assert DEFAULT_REDACTION.message_text(text, message) == expected
+
+
+def test_message_text_shows_what_an_exception_opens():
+    text = f'got "{JWT}" and "p1"'
+    assert Redaction(message_keys=["!session"]).message_text(text, {"session": [JWT, {"token": "p1"}]}) == f'got "{JWT}" and "[REDACTED]"'
 
 
 def test_message_text_takes_several_messages_and_skips_empty_values():
