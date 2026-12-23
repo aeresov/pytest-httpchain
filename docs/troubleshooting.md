@@ -223,8 +223,10 @@ The report hides the values of credentials: headers, URL parameters, and fields 
 If a hidden value is no secret, show that one name with a `!` entry in the list for its place (`httpchain_redact_headers`, `httpchain_redact_query_params`, `httpchain_redact_message_keys` for bodies and messages). The rest stays hidden:
 
 ```bash
-pytest -o "httpchain_redact_message_keys=!signature"
+pytest -o 'httpchain_redact_message_keys=!signature'
 ```
+
+(In single quotes: an interactive bash takes a `!` in double quotes for its history.)
 
 To see every value while debugging locally, switch redaction off for the run:
 

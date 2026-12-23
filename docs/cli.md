@@ -416,7 +416,10 @@ back into the request it stands for: the same method, URL, headers and body.
 That is a quick way to turn a failure into a scenario of its own. A header,
 parameter or body value that reads `[REDACTED]`, or a URL that holds it, becomes
 a placeholder like any secret, whatever its name, and a binary body the report's
-note saved as `body.bin` is read from that file.
+note saved as `body.bin` is read from that file. The one it cannot read is a
+request URL whose password or user name is hidden (`https://user:[REDACTED]@host`),
+which it refuses as no URL: put any word in place of that `[REDACTED]`, and it
+becomes a placeholder too.
 
 ### From a HAR file
 

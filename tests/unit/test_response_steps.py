@@ -1463,6 +1463,10 @@ class TestJmespathHidesSecrets:
             pytest.param("Parameters[?Name=='DB_PASSWORD'].Value | [0]", "x", {"Parameters": []}, ' doesn\'t match: expected "[REDACTED]", got null', id="name-in-a-filter"),
             pytest.param("{password: pw}.password", "x", {"id": 1}, ' doesn\'t match: expected "[REDACTED]", got null', id="name-of-the-expression-s-own"),
             pytest.param('merge(`{"password": null}`, @).id', "x", {"id": None}, ' doesn\'t match: expected "[REDACTED]", got null', id="name-in-a-literal"),
+            # A slice's bounds are no part of an expression to look for names in.
+            pytest.param("items[:2].id", [1, 2], {"items": [{"id": 1}, {"id": 3}]}, " doesn't match: expected [1, 2], got [1, 3]", id="slice"),
+            pytest.param("items[::-1]", {"contains": 7}, {"items": [1]}, " doesn't match: expected contains 7, got [1]", id="slice-in-a-matcher"),
+            pytest.param("api_keys[1:]", ["k"], {"id": 1}, ' doesn\'t match: expected "[REDACTED]", got null', id="slice-of-a-secret"),
             # The body holds this very text: nothing was hidden.
             pytest.param("note", "x", {"note": "[REDACTED]", "id": 1}, ' doesn\'t match: expected "x", got "[REDACTED]"', id="marker-in-the-body"),
             pytest.param("access_token", {"type": "integer"}, {"access_token": "s3cret"}, ' doesn\'t match: expected type integer, got "[REDACTED]" (string)', id="type"),

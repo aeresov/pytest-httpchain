@@ -26,7 +26,7 @@ import jmespath
 import jsonschema
 
 from pytest_httpchain.body_redaction import BodyCopy, copy_body, redacted_value, shown_part, split_multipart
-from pytest_httpchain.redaction import REDACTED, SHOWN_BYTES, Redaction, cut, shown_bytes
+from pytest_httpchain.redaction import REDACTED, SHOWN_BYTES, URL_HEADERS, Redaction, cut, shown_bytes
 from pytest_httpchain.utils import request_content, response_text
 from pytest_httpchain.wire_codec import ResponseCodec, selected_codec, unpack_msgpack
 
@@ -371,28 +371,44 @@ class BodyView:
     def exception_text(self, text: str) -> str:
         """The text of an exception a user function raised over the body, or
         the message, as it may be shown: with each value hidden in it, in a
-        request that led to the response, or in the attempt's other messages,
-        replaced where the text quotes it, and the URLs of the requests and
-        redirects without their credentials."""
+        request that led to the response, in the headers of either, or in the
+        attempt's other messages, replaced where the text quotes it, and the
+        URLs of the requests and redirects without their credentials."""
         search = _Search(text)
         if self._response is None:
             for secret in self._redaction.message_secrets((self._message, *self._others)):
                 search.value(secret)
             return search.shown()
         for response in (*self._response.history, self._response):
-            urls = [response.headers.get("location", "")]
+            self._search_headers(response.headers, search)
             try:
                 request = response.request
             except RuntimeError:
-                pass  # built by hand: it answers none
-            else:
-                urls.append(str(request.url))
-                self._search_request(request, search)
-            for url in urls:
-                if (shown := self._redaction.url(url)) != url:
-                    search.form(url, shown)
+                continue  # built by hand: it answers none
+            self._search_headers(request.headers, search)
+            self._search_request(request, search)
+            if (shown := self._redaction.url(request.url)) != (url := str(request.url)):
+                search.form(url, shown)
         search.body(self._body_copy, self._response.content, self._response.encoding or "utf-8")
         return search.shown()
+
+    def _search_headers(self, headers: httpx.Headers, search: _Search) -> None:
+        for name, value in headers.multi_items():
+            if (shown := self._redaction.header(name, value)) == value:
+                continue
+            if name in URL_HEADERS:
+                search.form(value, shown)
+                continue
+            search.value(value, shown)
+            # And what a function takes out of it. A short cookie is left:
+            # many a one is a plain word (``theme=dark``), which hiding would
+            # take out of any text that quotes it.
+            if name in ("cookie", "set-cookie"):
+                for pair in value.split(";") if name == "cookie" else [value.partition(";")[0]]:
+                    if len(cookie := pair.partition("=")[2].strip()) >= _MIN_BARE:
+                        search.value(cookie)
+            else:
+                search.value(value.partition(" ")[2])  # after ``Bearer``
 
     def _search_request(self, request: httpx.Request, search: _Search) -> None:
         content, content_type = request_content(request), request.headers.get("content-type", "")
@@ -438,7 +454,8 @@ class BodyView:
         values: list[Any] = []
         while nodes:
             node = nodes.pop()
-            nodes.extend(node.get("children", ()))
+            # A slice's children are its bounds: numbers, and None for one left out.
+            nodes.extend(child for child in node.get("children", ()) if isinstance(child, dict))
             values.append(node.get("value"))
         while values:
             value = values.pop()

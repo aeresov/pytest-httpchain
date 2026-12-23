@@ -146,10 +146,17 @@ def test_encodings(before, encoding, content_type):
     assert copy.content == before + '{"password": "[REDACTED]", "name": "é"}'.encode(encoding)
 
 
-def test_unknown_charset_is_shown_as_sent():
-    content = '{"password": "p1", "name": "é"}'.encode("iso-8859-1")
-    for content_type in ("application/json; charset=x-unknown", "application/json"):
-        assert copy_body(content, content_type, DEFAULT_REDACTION).content is content
+@pytest.mark.parametrize("content_type", ["application/json", "application/json; charset=utf-8", "application/json; charset=x-unknown", "text/plain; charset=ascii"])
+def test_bytes_of_another_charset(content_type):
+    """No check can read this body, so its stage fails and its report shows
+    it, all but the odd bytes readable."""
+    content = b'{"password": "p1", "name": "\xe9", "next": "/\xe9?token=t"}'
+    assert copy_body(content, content_type, DEFAULT_REDACTION).content == b'{"password": "[REDACTED]", "name": "\xe9", "next": "/\\udce9?token=[REDACTED]"}'
+
+
+def test_text_of_two_bytes_a_character_cut_in_one_is_shown_as_sent():
+    content = '{"password": "p1"}'.encode("utf-16-le") + b"x"
+    assert copy_body(content, "application/json", DEFAULT_REDACTION).content is content
 
 
 def test_encoded_surrogate():
@@ -186,10 +193,10 @@ def test_msgpack(content_type, codec):
 
 
 def test_deep_msgpack_is_redacted():
-    """Deeper than msgpack packs in one call, not than it unpacks."""
-    content = b"\x91" * 600 + pack_msgpack({"password": "p1"})
+    """As deep as msgpack unpacks, 1024 levels, it packs."""
+    content = b"\x91" * 1023 + pack_msgpack({"password": "p1"})
     copy = copy_body(content, "application/msgpack", DEFAULT_REDACTION)
-    assert copy.content == b"\x91" * 600 + pack_msgpack({"password": REDACTED})
+    assert copy.content == b"\x91" * 1023 + pack_msgpack({"password": REDACTED})
 
 
 def test_multipart():
