@@ -19,9 +19,11 @@ from typing import Any, NamedTuple, Self
 
 import httpx
 import jmespath
+import jsonschema
 
 from pytest_httpchain.body_redaction import BodyCopy, copy_body, redacted_value
 from pytest_httpchain.redaction import REDACTED, SHOWN_BYTES, Redaction, cut, shown_bytes
+from pytest_httpchain.utils import response_text
 from pytest_httpchain.wire_codec import ResponseCodec, selected_codec, unpack_msgpack
 
 # What evaluating a JMESPath expression, compiled at validation, raises on
@@ -111,6 +113,11 @@ def _fits(shown: str, real: str) -> bool:
     return at <= len(real) - len(last)
 
 
+# The schema rules whose sentence, as jsonschema words it, quotes nothing but
+# the names of properties.
+_NAMING_RULES = frozenset({"required", "dependentRequired", "additionalProperties", "unevaluatedProperties"})
+
+
 class BodyView:
     """What the failure messages of one step may show of a response's body, or
     of a connection stage's message. With message keys switched off,
@@ -146,10 +153,15 @@ class BodyView:
     def _copy(self) -> Any:
         """The copy, as an expression reads it. Asked for only where the body
         could be parsed, and the copy is one of the same kind."""
-        if self._response is None:
-            return self._redaction.message(self._message)
-        content = self._body_copy.content
+        return self._redaction.message(self._message) if self._response is None else self._parsed(self._body_copy.content)
+
+    def _parsed(self, content: bytes) -> Any:
         return unpack_msgpack(content) if selected_codec(self._codec, self._content_type) == "msgpack" else json.loads(content)
+
+    def text(self) -> str:
+        """The copy of a response's body, as text."""
+        assert self._response is not None
+        return response_text(self._response, self._body_copy.content)
 
     @functools.cached_property
     def hides(self) -> bool:
@@ -186,6 +198,58 @@ class BodyView:
             return REDACTED
         copy = self._redaction.message(expected) if self._response is None else redacted_value(expected, self._redaction)
         return compared(expected, copy).value
+
+    def schema_violation(self, error: jsonschema.ValidationError) -> str | None:
+        """How the body fails its schema, in the plugin's words: the rule, the
+        place, and what may be shown of the value there. None where
+        jsonschema's own may be printed, which quote the value and the schema:
+        where neither of them, nor the place, says anything of a secret.
+
+        jsonschema's sentence is kept where it quotes the names of properties
+        alone (`_NAMING_RULES`, and any rule about a name, in
+        ``propertyNames``)."""
+        if not self._redaction.message_keys:
+            return None
+        real = self._message if self._response is None else self._parsed(self._response.content)
+        copy = self._copy
+        # As far as the path leads: Draft 3's `"required": true` is about the
+        # member that is missing, and the value is the object without it.
+        for step in error.absolute_path:
+            if not (step in real if isinstance(real, Mapping) else isinstance(real, list) and isinstance(step, int) and step < len(real)):
+                break
+            real = real[step]
+            # A message hides an object whole, which no path leads into.
+            copy = REDACTED if copy == REDACTED else copy[step]
+        shown = compared(real, copy)
+        if not shown.hidden and not self._says_secret([list(error.absolute_path), error.instance, error.schema]):
+            return None
+        # A `false` schema: jsonschema names no rule, quotes the value it is
+        # about, and gives the place of the object that holds it.
+        forbidden = error.validator is None
+        about_a_name = not forbidden and isinstance(error.instance, str) and isinstance(real, Mapping)
+        sentence = error.message if about_a_name or error.validator in _NAMING_RULES else f"the value does not satisfy {'false' if forbidden else error.validator!r}"
+        if about_a_name:
+            real, shown = error.instance, Shown(error.instance, False)
+        value = REDACTED if shown.hidden and shown.value == REDACTED else _shown(shown.value)
+        return f"{sentence}, at {error.json_path}\nValue ({json_type(real)}): {value}"
+
+    def _says_secret(self, value: Any) -> bool:
+        """Whether anything in a value names a secret, as a key or as a string
+        (``{"name": "DB_PASSWORD"}``), or is one by its look
+        (`Redaction.string`)."""
+        seen: set[int] = set()
+        pending: list[Any] = [value]
+        while pending:
+            value = pending.pop()
+            if isinstance(value, str):
+                if self._redaction.redacts_message_key(value) or self._redaction.string(value) != value:
+                    return True
+            elif isinstance(value, Mapping | list | tuple) and id(value) not in seen:
+                seen.add(id(value))
+                pending.extend(value)
+                if isinstance(value, Mapping):
+                    pending.extend(value.values())
+        return False
 
     def _names_secret(self, expression: str) -> bool:
         """Whether an expression says a secret's name anywhere: as a field, as

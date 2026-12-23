@@ -99,6 +99,12 @@ def request_content(request: httpx.Request) -> bytes | None:
         return None
 
 
+def response_text(response: httpx.Response, content: bytes) -> str:
+    """``content``, a redacted copy of the response's body or that body itself,
+    as text, decoded as ``response.text`` decodes the body."""
+    return response.text if content is response.content else content.decode(response.encoding or "utf-8", errors="replace")
+
+
 def _mark_argument(node: ast.expr, mark_str: str) -> Any:
     """The value of one argument of a mark, which is a literal's.
 

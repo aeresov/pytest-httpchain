@@ -15,6 +15,7 @@ only an HTTP response has (a status, headers, a body's text) fails the step
 on a message, as the scenario's own mistake.
 """
 
+import functools
 import operator
 import re
 from collections import ChainMap
@@ -50,7 +51,7 @@ from pytest_httpchain.models import (
     is_status_class,
     regex_group,
 )
-from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, REDACTED, Redaction
+from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, REDACTED, Redaction, is_jwt
 from pytest_httpchain.templates import TemplatesError, contains_template
 from pytest_httpchain.userfunc import UserFunctionError, call_target, call_user_function
 from pytest_httpchain.utils import optional_as_list, path_segment, process_substitutions
@@ -293,7 +294,7 @@ def process_verify(
     status, a header or a body text check on one fails, once per field, and
     its values are not rendered, as nothing reads them.
 
-    What a jmespath entry's message shows of the body, and of the value it
+    What a failure shows of the body, and of the value a jmespath entry
     expects, is what ``redaction`` leaves of them (`BodyView`). A header
     check's message shows the header's value through it too, as the report
     does, and so does an exact-match expected value: it is a whole value of
@@ -389,6 +390,7 @@ def process_verify(
                         matches=optional_as_list(expected_value.matches),
                         not_matches=optional_as_list(expected_value.not_matches),
                         shown=shown,
+                        hide_jwt=bool(redaction.headers) and not redaction.shows_header(header_name),
                     )
                 )
             case _:
@@ -450,14 +452,13 @@ def process_verify(
             failures.add(f"Function '{name}' verification failed", listed=f"Function {named} verification failed")
 
     if verify_model.body.schema is not None and (schema := rendered("body", "schema")) is not _UNRENDERED:
-        _verify_body_schema(schema, body, scenario_dir, ref_bounds, failures)
+        _verify_body_schema(schema, body, scenario_dir, ref_bounds, failures, view)
 
     def operands(field: str) -> Iterator[Any]:
-        """The body operands of ``field`` that rendered, a failure to render
-        listed in its place."""
+        """The body operands of ``field`` as rendered, `_UNRENDERED` for one
+        that did not, its failure listed in its place."""
         for i in range(len(getattr(verify_model.body, field))):
-            if (operand := rendered("body", field, i)) is not _UNRENDERED:
-                yield operand
+            yield rendered("body", field, i)
 
     if http is None:
         for field in ResponseBody.TEXT_CHECKS:
@@ -472,6 +473,9 @@ def process_verify(
                 not_contains=operands("not_contains"),
                 matches=operands("matches"),
                 not_matches=operands("not_matches"),
+                shown=view.text,
+                hide_jwt=bool(redaction.message_keys),
+                placed=True,
             )
         )
 
@@ -898,7 +902,7 @@ def is_json_type(value: Any, name: str) -> bool:
     return json_type(value) == name
 
 
-def _verify_body_schema(schema: Any, body: _StructuredBody, scenario_dir: Path | None, ref_bounds: ReferenceBounds, failures: _Failures) -> None:
+def _verify_body_schema(schema: Any, body: _StructuredBody, scenario_dir: Path | None, ref_bounds: ReferenceBounds, failures: _Failures, view: BodyView) -> None:
     """Validate the response body against an inline JSON Schema, or one in a
     file, where a JSON pointer may select it (`body_schema`): one check, which
     fails once, for its first violation, or for why it cannot run.
@@ -945,7 +949,7 @@ def _verify_body_schema(schema: Any, body: _StructuredBody, scenario_dir: Path |
     try:
         body_schema.validate(response_json)
     except jsonschema.ValidationError as e:
-        failures.add(_schema_violation(e), cause=e)
+        failures.add(_schema_violation(e, view), cause=e)
     except RecursionError as e:
         # Validation recurses in Python, several frames per level of the body
         # (or of a schema that follows it down, ``"items": {"$ref": "#"}``), so
@@ -989,14 +993,17 @@ def _response_data(response: Subject, error: type[StageExecutionError], purpose:
         raise error(_parse_failure(e, _selected_codec(response, codec), purpose)) from e
 
 
-def _schema_violation(error: jsonschema.ValidationError) -> str:
+def _schema_violation(error: jsonschema.ValidationError, view: BodyView) -> str:
     """A schema violation as jsonschema words it: its message, then the
-    schema and the value that failed, pretty-printed.
+    schema and the value that failed, pretty-printed. Where that would say a
+    secret, in the plugin's words (`BodyView.schema_violation`).
 
     Pretty-printing recurses, and stops short of a value nested some hundreds
     of levels deep, which json parses: then the message is given with where
     the value is, but not the value pretty-printed.
     """
+    if (safe := view.schema_violation(error)) is not None:
+        return f"Body schema validation failed: {safe}"
     try:
         return f"Body schema validation failed: {error}"
     except RecursionError:
@@ -1007,56 +1014,75 @@ def text_matcher_failures(
     subject: str,
     text: str,
     *,
-    contains: Iterable[str],
-    not_contains: Iterable[str],
+    contains: Iterable[Any],
+    not_contains: Iterable[Any],
     matches: Iterable[Any],
     not_matches: Iterable[Any],
-    shown: str | None = None,
+    shown: str | Callable[[], str] | None = None,
+    hide_jwt: bool = False,
+    placed: bool = False,
 ) -> Iterator[str]:
     """The contains/matches semantics, shared by body and header checks
     (patterns use ``re.search``): why ``text`` fails each operand, one
-    failure per operand, in the order given.
+    failure per operand, in the order given. An operand that did not render
+    (`_UNRENDERED`) is no check, but counts for the place of those after it.
 
-    ``shown`` is ``text`` as ``subject`` shows it when a redaction hides part of
-    it (a Set-Cookie's value); None, or ``text`` itself, hides nothing. A
+    ``shown`` is ``text`` as the report shows it when a redaction hides part of
+    it (a Set-Cookie's value), or what gives that, asked for only where a
+    failure needs it; None, or ``text`` itself, hides nothing. A
     failed ``not_contains`` or ``not_matches`` found its operand in ``text``,
     so quoting it could echo the hidden part: it is quoted only when nothing is
     hidden or ``shown`` already holds its text (a pattern's text, not what it
     matched), and is ``[REDACTED]`` otherwise. A failed ``contains``/``matches``
     operand is not in ``text``, reveals nothing of it, and is quoted as
-    written.
+    written, but for a JWT with ``hide_jwt``. With ``placed``, a hidden
+    operand is named by its place in the scenario: ``(not_contains[1])``.
 
     A pattern ``re`` refuses (`_REGEX_ERRORS`) fails its check, in the words
     a `JMESPathMatcher` key's does. A header matcher's can be template text a
     template rendered (``{{ ( }}``, saved from a response), which the field's
     template branch takes as it is.
     """
-    # Nothing is hidden: a header the redaction leaves alone shows as it is.
-    hides = shown is not None and shown != text
 
-    for substring in contains:
-        if substring not in text:
-            yield f"{subject} doesn't contain '{substring}'"
+    @functools.cache
+    def shown_text() -> str:
+        """``text`` as it is shown: itself, for a header the redaction leaves alone."""
+        return text if shown is None else shown if isinstance(shown, str) else shown()
 
-    for substring in not_contains:
-        if substring in text:
-            quoted = REDACTED if hides and substring not in shown else substring
-            yield f"{subject} contains '{quoted}' while it shouldn't"
+    def quoted(operand: Any, key: str, place: int, hidden: bool) -> str:
+        if not hidden:
+            return f"'{operand}'"
+        return f"'{REDACTED}' ({key}[{place}])" if placed else f"'{REDACTED}'"
+
+    def missing(operand: Any, key: str, place: int) -> str:
+        return quoted(operand, key, place, hide_jwt and isinstance(operand, str) and is_jwt(operand))
+
+    def present(operand: Any, key: str, place: int) -> str:
+        return quoted(operand, key, place, shown_text() != text and str(operand) not in shown_text())
+
+    for i, substring in enumerate(contains):
+        if substring is not _UNRENDERED and substring not in text:
+            yield f"{subject} doesn't contain {missing(substring, 'contains', i)}"
+
+    for i, substring in enumerate(not_contains):
+        if substring is not _UNRENDERED and substring in text:
+            yield f"{subject} contains {present(substring, 'not_contains', i)} while it shouldn't"
 
     for key, patterns in (("matches", matches), ("not_matches", not_matches)):
-        for pattern in patterns:
+        for i, pattern in enumerate(patterns):
+            if pattern is _UNRENDERED:
+                continue
             try:
                 found = re.search(pattern, text) is not None
             except _REGEX_ERRORS as e:
                 # Quoted unless its text is in the hidden part.
-                quoted = REDACTED if hides and str(pattern) in text and str(pattern) not in shown else repr(pattern)
-                yield _Unusable(f"{subject}: {key} must resolve to a regular expression, got {quoted} ({e})")
+                in_hidden = str(pattern) in text and str(pattern) not in shown_text()
+                yield _Unusable(f"{subject}: {key} must resolve to a regular expression, got {REDACTED if in_hidden else repr(pattern)} ({e})")
                 continue
             if key == "matches" and not found:
-                yield f"{subject} doesn't match '{pattern}'"
+                yield f"{subject} doesn't match {missing(pattern, key, i)}"
             elif key == "not_matches" and found:
-                quoted = REDACTED if hides and str(pattern) not in shown else pattern
-                yield f"{subject} matches '{quoted}' while it shouldn't"
+                yield f"{subject} matches {present(pattern, key, i)} while it shouldn't"
 
 
 @dataclass(frozen=True, slots=True)
