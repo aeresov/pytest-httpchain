@@ -16,6 +16,7 @@ import jsonschema
 import msgpack
 import pytest
 
+from pytest_httpchain import failure_text
 from pytest_httpchain.body_schema import ReferenceBounds
 from pytest_httpchain.errors import SaveError, VerificationError
 from pytest_httpchain.models import (
@@ -1260,6 +1261,143 @@ class TestJmespath:
 
 
 HELPERS = "tests.unit.response_steps_test_helpers"
+
+
+# Three parts, the first a JSON object's in base64: what a JWT looks like.
+JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl"
+
+
+class TestJmespathHidesSecrets:
+    """A failure shows a value only where the body's redacted copy has it too:
+    judged by where it was found, not by looking for secrets in the text."""
+
+    @pytest.mark.parametrize(
+        ("expression", "expected", "body", "message"),
+        [
+            pytest.param("access_token", "guess", {"access_token": "s3cret"}, ' doesn\'t match: expected "[REDACTED]", got "[REDACTED]"', id="value"),
+            pytest.param("access_token", "guess", {"error": "x"}, ' doesn\'t match: expected "[REDACTED]", got null', id="missing"),
+            # A harmless value that is some password too.
+            pytest.param("user.role", "user", {"user": {"role": "admin"}, "password": "admin"}, ' doesn\'t match: expected "user", got "admin"', id="equal-to-a-secret"),
+            pytest.param("errors.password", "blank", {"errors": {"password": "too_short"}}, ' doesn\'t match: expected "blank", got "too_short"', id="error-about-a-secret"),
+            pytest.param("has_password", True, {"has_password": False}, " doesn't match: expected true, got false", id="boolean"),
+            pytest.param("join('-', [access_token, id])", "x", {"access_token": "s3cret", "id": "7"}, ' doesn\'t match: expected "[REDACTED]", got "[REDACTED]-7"', id="joined"),
+            pytest.param("reverse(access_token)", "x", {"access_token": "s3cret"}, ' doesn\'t match: expected "[REDACTED]", got "[REDACTED]"', id="rewritten"),
+            pytest.param("length(access_token)", 5, {"access_token": "s3cret"}, ' doesn\'t match: expected "[REDACTED]", got "[REDACTED]"', id="measured"),
+            # abs() of the text the copy has in its place cannot be evaluated.
+            pytest.param("abs(otp)", 1, {"otp": 1234}, ' doesn\'t match: expected "[REDACTED]", got "[REDACTED]"', id="not-evaluable-on-the-copy"),
+            pytest.param("abs(otp) > `5000`", True, {"otp": 1234}, " doesn't match: expected true, got false", id="not-evaluable-boolean"),
+            pytest.param(
+                "@",
+                {"eq": {"user": "bob"}},
+                {"user": "ann", "access_token": "s3cret"},
+                ' doesn\'t match: expected eq "[REDACTED]", got {"user": "ann", "access_token": "[REDACTED]"}',
+                id="object",
+            ),
+            pytest.param(
+                "user",
+                {"eq": {"id": 7, "password": "x"}},
+                {"user": {"id": 8}},
+                ' doesn\'t match: expected eq {"id": 7, "password": "[REDACTED]"}, got {"id": 8}',
+                id="expected-object",
+            ),
+            pytest.param("Parameters[?Name=='DB_PASSWORD'].Value | [0]", "x", {"Parameters": []}, ' doesn\'t match: expected "[REDACTED]", got null', id="name-in-a-filter"),
+            pytest.param("{password: pw}.password", "x", {"id": 1}, ' doesn\'t match: expected "[REDACTED]", got null', id="name-of-the-expression-s-own"),
+            pytest.param('merge(`{"password": null}`, @).id', "x", {"id": None}, ' doesn\'t match: expected "[REDACTED]", got null', id="name-in-a-literal"),
+            # The body holds this very text: nothing was hidden.
+            pytest.param("note", "x", {"note": "[REDACTED]", "id": 1}, ' doesn\'t match: expected "x", got "[REDACTED]"', id="marker-in-the-body"),
+            pytest.param("access_token", {"type": "integer"}, {"access_token": "s3cret"}, ' doesn\'t match: expected type integer, got "[REDACTED]" (string)', id="type"),
+            pytest.param("access_token", {"length": 5}, {"access_token": "s3cret"}, ' doesn\'t match: expected length 5, got "[REDACTED]" (length 6)', id="length"),
+            pytest.param("access_token", {"gt": 5}, {"access_token": "s3cret"}, ': gt needs a number, got "[REDACTED]" (string)', id="gt-of-a-string"),
+            pytest.param("otp", {"gt": 5000}, {"otp": 1234}, ' doesn\'t match: expected gt 5000, got "[REDACTED]"', id="gt"),
+            pytest.param("access_token", {"matches": "^x"}, {"access_token": "s3cret"}, ' doesn\'t match: expected matches "[REDACTED]", got "[REDACTED]"', id="matches"),
+            pytest.param(
+                "access_token", {"contains": 7}, {"access_token": "s3cret"}, ': contains on a string needs a string to look for, got "[REDACTED]" (number)', id="contains-operand"
+            ),
+            pytest.param(
+                "access_token", {"matches": "({{ x }}"}, {"access_token": "s3cret"}, ": matches must resolve to a regular expression, got '[REDACTED]'", id="refused-pattern"
+            ),
+            pytest.param(
+                "keys(user)",
+                [],
+                {"user": "ann", "access_token": "t"},
+                " cannot be evaluated against the response body: keys() needs object, got a string",
+                id="type-error",
+            ),
+            pytest.param(
+                "keys(user)", [], {"user": "ann"}, ' cannot be evaluated against the response body: keys() needs object, got "ann" (string)', id="type-error-nothing-hidden"
+            ),
+            pytest.param("keys(user)", [], {"access_token": "t"}, " cannot be evaluated against the response body: keys() needs object, got null", id="type-error-null"),
+            pytest.param(
+                "join(',', ids)",
+                "x",
+                {"ids": [1], "access_token": "t"},
+                " cannot be evaluated against the response body: join() needs array-string, got an array holding a number",
+                id="type-error-item",
+            ),
+            pytest.param(
+                "keys(&user)",
+                [],
+                {"access_token": "t"},
+                " cannot be evaluated against the response body: keys() needs object, got an expression reference",
+                id="type-error-expression-reference",
+            ),
+        ],
+    )
+    def test_message(self, expression, expected, body, message):
+        with pytest.raises(VerificationError) as failure:
+            _verify_jmespath({expression: expected}, httpx.Response(200, json=body))
+        assert str(failure.value) == f"JMESPath {expression!r}{message}"
+
+    def test_off_shows_every_value(self):
+        verify = Verify.model_validate({"jmespath": {"access_token": "guess"}})
+        with pytest.raises(VerificationError) as failure:
+            process_verify(verify, httpx.Response(200, json={"access_token": "s3cret"}), redaction=NO_REDACTION)
+        assert str(failure.value) == 'JMESPath \'access_token\' doesn\'t match: expected "guess", got "s3cret"'
+
+    def test_codec_decides_what_is_compared(self):
+        response = httpx.Response(200, headers={"content-type": "application/octet-stream"}, content=msgpack.packb({"access_token": "s3cret"}))
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"jmespath": {"access_token": "guess"}}), response, codec="msgpack")
+        assert str(failure.value) == 'JMESPath \'access_token\' doesn\'t match: expected "[REDACTED]", got "[REDACTED]"'
+
+    @pytest.mark.parametrize(
+        ("expression", "expected", "message"),
+        [
+            pytest.param("token", "guess", 'expected "[REDACTED]", got "[REDACTED]"', id="hidden"),
+            pytest.param("secret", False, "expected false, got true", id="boolean"),
+            pytest.param("id", 2, "expected 2, got 1", id="harmless"),
+            pytest.param("session", JWT, 'expected "[REDACTED]", got null', id="jwt-expected"),
+        ],
+    )
+    def test_message_subject(self, expression, expected, message):
+        subject = MessageSubject({"token": "s3cret", "secret": True, "id": 1})
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"jmespath": {expression: expected}}), subject)
+        assert str(failure.value) == f"JMESPath {expression!r} doesn't match: {message}"
+
+    @pytest.mark.parametrize(
+        ("redaction", "reason"),
+        [pytest.param(DEFAULT_REDACTION, "a string", id="hidden"), pytest.param(NO_REDACTION, '"ann" (string)', id="off")],
+    )
+    def test_save_type_error_hides_the_value(self, redaction, reason):
+        response = httpx.Response(200, json={"user": "ann", "access_token": "t"})
+        with pytest.raises(SaveError) as failure:
+            process_save(JMESPathSave(jmespath={"v": "keys(user)"}), response, ChainMap(), redaction=redaction)
+        assert str(failure.value) == f"Error saving variable v: keys() needs object, got {reason}"
+
+    def test_wait_misses_keep_the_text_search(self):
+        """A wait's reasons are searched where they are reported
+        (`Redaction.message_text`)."""
+        assert message_matches({"id": 2}, {"id": 2}, {"id": 1, "token": "s3cret"}) == NoMatch("JMESPath 'id' doesn't match: expected 2, got 1")
+
+    def test_passing_checks_make_no_copy(self, monkeypatch):
+        def refused(*args, **kwargs):
+            raise AssertionError("copied")
+
+        monkeypatch.setattr(failure_text, "copy_body", refused)
+        response = httpx.Response(200, json={"id": 1, "access_token": "s3cret"})
+        process_verify(Verify.model_validate({"jmespath": {"id": 1, "access_token": {"matches": "^s", "length": 6}}}), response)
+        process_save(JMESPathSave(jmespath={"v": "access_token"}), response, ChainMap())
 
 
 def _failure(verify: dict, response: httpx.Response = JSON_BODY) -> VerificationError:

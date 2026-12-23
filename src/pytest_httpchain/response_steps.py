@@ -15,7 +15,6 @@ only an HTTP response has (a status, headers, a body's text) fails the step
 on a message, as the scenario's own mistake.
 """
 
-import json
 import operator
 import re
 from collections import ChainMap
@@ -34,6 +33,7 @@ import referencing.exceptions
 
 from pytest_httpchain.body_schema import UNBOUNDED, InvalidReferencedSchema, ReferenceBounds, SchemaFile, file_body_schema, inline_body_schema, schema_error_text
 from pytest_httpchain.errors import SaveError, SchemaFileError, SchemaPointerError, StageExecutionError, VerificationError
+from pytest_httpchain.failure_text import _JMESPATH_EVALUATION_ERRORS, BodyView, _shown, json_type
 from pytest_httpchain.jsonref import json_equal
 from pytest_httpchain.models import (
     JSON_TYPE_NAMES,
@@ -50,7 +50,7 @@ from pytest_httpchain.models import (
     is_status_class,
     regex_group,
 )
-from pytest_httpchain.redaction import DEFAULT_REDACTION, REDACTED, SHOWN_BYTES, Redaction, cut, shown_bytes
+from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, REDACTED, Redaction
 from pytest_httpchain.templates import TemplatesError, contains_template
 from pytest_httpchain.userfunc import UserFunctionError, call_target, call_user_function
 from pytest_httpchain.utils import optional_as_list, path_segment, process_substitutions
@@ -85,6 +85,13 @@ def _no_message(purpose: str) -> str:
     return f"Cannot {purpose}: the stage took no message (it has no expect, or an absent one, and does not open)"
 
 
+def _body_view(subject: Subject, redaction: Redaction, codec: ResponseCodec) -> BodyView:
+    """What one step's failures may show of its subject."""
+    if isinstance(subject, MessageSubject):
+        return BodyView.of_message(subject.message, redaction)
+    return BodyView.of_response(subject, redaction, codec)
+
+
 def _http_only(what: str) -> str:
     """A check an HTTP response alone can meet, declared on a connection stage."""
     return _Unusable(f"{what} checks an HTTP response, and a connection stage has a message instead")
@@ -107,16 +114,6 @@ def _parse_failure(error: Exception, codec: Literal["json", "msgpack"], purpose:
     return f"Cannot {purpose}, response is not valid {label}: {str(error) or type(error).__name__}"
 
 
-# What evaluating a JMESPath expression, compiled at validation, raises on
-# what it reads. jmespath's own errors (JMESPathError is a ValueError): a
-# function given the wrong type, `length(id)` on a number, or an unknown
-# function or wrong argument count, found only when it is called. And
-# Python's, from what jmespath hands its functions unchecked: ceil() on
-# 1e400, which json reads as inf (OverflowError), or on NaN (ValueError);
-# contains() on a string, looking for a number (TypeError). Another response
-# or message may hold what the expression needs.
-_JMESPATH_EVALUATION_ERRORS = (ValueError, ArithmeticError, TypeError)
-
 # What ``re`` raises for a pattern it cannot compile: re.error, and
 # OverflowError or RecursionError for a repeat count or a nesting too big. A
 # pattern can be template text a template rendered, which its field's
@@ -126,9 +123,11 @@ _JMESPATH_EVALUATION_ERRORS = (ValueError, ArithmeticError, TypeError)
 _REGEX_ERRORS = (re.error, OverflowError, RecursionError)
 
 
-def process_save(save_model: Save, response: Subject, context: ChainMap[str, Any], *, codec: ResponseCodec = "auto") -> dict[str, Any]:
+def process_save(save_model: Save, response: Subject, context: ChainMap[str, Any], *, codec: ResponseCodec = "auto", redaction: Redaction = DEFAULT_REDACTION) -> dict[str, Any]:
     """Extract one save step's ``{name: value}`` contribution to the context,
-    from ``response``, or a connection stage's message (`MessageSubject`)."""
+    from ``response``, or a connection stage's message (`MessageSubject`).
+    What it saves is the value itself; what a failure shows of the body goes
+    through ``redaction`` (`BodyView`)."""
     step_saved: dict[str, Any] = {}
 
     match save_model:
@@ -139,7 +138,7 @@ def process_save(save_model: Save, response: Subject, context: ChainMap[str, Any
                     step_saved[var_name] = jmespath.search(jmespath_expr, response_json)
                 except _JMESPATH_EVALUATION_ERRORS as e:
                     # Another response may hold what it needs: retryable.
-                    raise SaveError(f"Error saving variable {var_name}: {_evaluation_error(e)}") from e
+                    raise SaveError(f"Error saving variable {var_name}: {_evaluation_error(e, _body_view(response, redaction, codec).hides)}") from e
 
         case RegexSave():
             if not isinstance(response, httpx.Response):
@@ -294,10 +293,12 @@ def process_verify(
     status, a header or a body text check on one fails, once per field, and
     its values are not rendered, as nothing reads them.
 
-    A header check's message shows the header's value through ``redaction``, as
-    the report does, and so does an exact-match expected value: it is a whole
-    value of that header. A matcher operand shows as written unless its failure
-    would echo what the redaction hides (`text_matcher_failures`).
+    What a jmespath entry's message shows of the body, and of the value it
+    expects, is what ``redaction`` leaves of them (`BodyView`). A header
+    check's message shows the header's value through it too, as the report
+    does, and so does an exact-match expected value: it is a whole value of
+    that header. A matcher operand shows as written unless its failure would
+    echo what the redaction hides (`text_matcher_failures`).
 
     ``scenario_dir`` is what a body schema's file path and an inline schema's
     references to files are relative to, and ``ref_bounds`` what a schema's
@@ -308,6 +309,7 @@ def process_verify(
     """
     failures = _Failures()
     body = _StructuredBody(response, failures, codec)
+    view = _body_view(response, redaction, codec)
     message = response if isinstance(response, MessageSubject) else None
     http = response if isinstance(response, httpx.Response) else None
     step = _RenderedStep(verify_model, render, http=http is not None)
@@ -401,7 +403,7 @@ def process_verify(
     for expression in verify_model.jmespath:
         expected = rendered("jmespath", expression)
         if expected is not _UNRENDERED and (parsed := body.parsed("check verify.jmespath")) is not _UNPARSABLE:
-            _verify_jmespath(expression, expected, parsed, failures, "the message" if message is not None else "the response body")
+            _verify_jmespath(expression, expected, parsed, failures, "the message" if message is not None else "the response body", view)
 
     for i in range(len(verify_model.expressions)):
         # An expression is a predicate, not a value. Truthiness alone would pass a
@@ -706,11 +708,16 @@ class _StructuredBody:
         return self._value
 
 
-def _verify_jmespath(expression: str, expected: Any, body: Any, failures: _Failures, against: str = "the response body") -> None:
+# A view of a body all of which may be shown.
+_AS_IS = BodyView.of_message(None, NO_REDACTION)
+
+
+def _verify_jmespath(expression: str, expected: Any, body: Any, failures: _Failures, against: str = "the response body", view: BodyView = _AS_IS) -> None:
     """A ``verify.jmespath`` entry: the expression's value in the parsed
     ``body`` against its expectation, a value it must equal (JSON equality) or
     a `JMESPathMatcher`, each key of which is a check of its own. ``against``
     names the body in an evaluation error: a connection stage's is a message.
+    ``view`` is what a failure may show of the body, everything without one.
 
     A missing path extracts null, as JMESPath has it, so ``null`` cannot tell a
     missing key from a null one.
@@ -719,12 +726,13 @@ def _verify_jmespath(expression: str, expected: Any, body: Any, failures: _Failu
         actual = jmespath.search(expression, body)
     except _JMESPATH_EVALUATION_ERRORS as e:
         # One failure: no key of a matcher can be judged.
-        failures.add(_cannot_evaluate(expression, against, e), cause=e)
+        failures.add(_cannot_evaluate(expression, against, e, view.hides), cause=e)
         return
     if isinstance(expected, JMESPathMatcher):
-        failures.extend(_jmespath_matcher_failures(expression, expected, actual))
+        failures.extend(_jmespath_matcher_failures(expression, expected, actual, view))
     elif not json_equal(actual, expected):
-        failures.add(f"JMESPath {expression!r} doesn't match: expected {_shown(expected)}, got {_shown(actual)}")
+        found = view.found(expression, actual)
+        failures.add(f"JMESPath {expression!r} doesn't match: expected {_shown(view.expected(expression, expected, actual, found))}, got {_shown(found.value)}")
 
 
 # JMESPath's names for its types, which its type error gives for an argument
@@ -737,8 +745,20 @@ _JMESPATH_TYPE_NAMES = frozenset(jmespath.functions.TYPES_MAP.values())
 # reference gives for each one.
 _BY_FUNCTIONS = frozenset({"sort_by", "min_by", "max_by"})
 
+# A value's JSON type (`json_type`), said in place of the value itself.
+_A_TYPE = {
+    "null": "null",
+    "boolean": "a boolean",
+    "number": "a number",
+    "string": "a string",
+    "binary": "binary",
+    "array": "an array",
+    "object": "an object",
+    "expref": "an expression reference",
+}
 
-def _evaluation_error(error: Exception) -> str:
+
+def _evaluation_error(error: Exception, hides: bool = False) -> str:
     """Why an expression cannot be evaluated against the body.
 
     jmespath's type error is rebuilt from its fields: its message puts the
@@ -756,31 +776,37 @@ def _evaluation_error(error: Exception) -> str:
     certain (``sort_by()`` holds the element, not what the expression gave for
     it, when it is the first one): ``max_by() needs its expression to give
     number or string for every element, got null for one``.
+
+    ``hides`` says that something in the body is not to be shown. The value
+    refused is then named by its type alone (``got a string``): it comes from
+    anywhere in the expression, so which of the body's it is, is unknown.
     """
     if not isinstance(error, jmespath.exceptions.JMESPathTypeError):
         return str(error)
     expected = " or ".join(error.expected_types)
     value = error.current_value
+    got = _A_TYPE[json_type(value)] if hides else f"{_shown(value)} ({json_type(value)})"
     if error.actual_type not in _JMESPATH_TYPE_NAMES:
         element_type = json_type(value)
         mixed = " of mixed types" if f"array-{element_type}" in error.expected_types else ""
-        return f"{error.function_name}() needs {expected}, got an array{mixed} holding {_shown(value)} ({element_type})"
+        return f"{error.function_name}() needs {expected}, got an array{mixed} holding {got}"
     if error.function_name in _BY_FUNCTIONS and not {"array", "expref"} & set(error.expected_types):
         return f"{error.function_name}() needs its expression to give {expected} for every element, got {error.actual_type} for one"
-    return f"{error.function_name}() needs {expected}, got {_shown(value)} ({error.actual_type})"
+    return f"{error.function_name}() needs {expected}, got {got}"
 
 
-def _cannot_evaluate(expression: str, against: str, error: Exception) -> str:
+def _cannot_evaluate(expression: str, against: str, error: Exception, hides: bool = False) -> str:
     """Why ``expression`` cannot be evaluated against ``against`` (the
     response body, the message), which raised ``error`` (`_evaluation_error`)."""
-    return f"JMESPath {expression!r} cannot be evaluated against {against}: {_evaluation_error(error)}"
+    return f"JMESPath {expression!r} cannot be evaluated against {against}: {_evaluation_error(error, hides)}"
 
 
 _ORDERINGS = {"gt": operator.gt, "ge": operator.ge, "lt": operator.lt, "le": operator.le}
 
 
-def _jmespath_matcher_failures(expression: str, matcher: JMESPathMatcher, actual: Any) -> Iterator[str]:
-    """Why ``actual`` fails each key the matcher sets, in the model's order.
+def _jmespath_matcher_failures(expression: str, matcher: JMESPathMatcher, actual: Any, view: BodyView) -> Iterator[str]:
+    """Why ``actual``, what ``expression`` found, fails each key the matcher
+    sets, in the model's order.
 
     A key the matcher leaves out is not a check; a key it sets is, a null
     operand included (`JMESPathMatcher.NULL_OPERANDS`).
@@ -788,13 +814,14 @@ def _jmespath_matcher_failures(expression: str, matcher: JMESPathMatcher, actual
     subject = f"JMESPath {expression!r}"
     for key in type(matcher).model_fields:
         if key in matcher.model_fields_set:
-            failure = _matcher_failure(key, getattr(matcher, key), actual)
+            failure = _matcher_failure(key, getattr(matcher, key), actual, expression, view)
             if failure is not None:
                 yield type(failure)(f"{subject}{failure}")
 
 
-def _matcher_failure(key: str, operand: Any, actual: Any) -> str | None:
-    """Why ``actual`` fails the matcher key ``key``, or None when it passes.
+def _matcher_failure(key: str, operand: Any, actual: Any, expression: str, view: BodyView) -> str | None:
+    """Why ``actual``, what ``expression`` found, fails the matcher key
+    ``key``, or None when it passes.
 
     Three kinds: a mismatch (``doesn't match: expected gt 0, got -1``); an
     actual value the key cannot judge (``gt needs a number, got "5"
@@ -802,23 +829,30 @@ def _matcher_failure(key: str, operand: Any, actual: Any) -> str | None:
     text where a number, a type, a length or a regex belongs. That last is
     template text a template rendered, which the field's template branch took
     as it is, as ``verify.status``'s does: refused by name.
+
+    ``actual`` shows as ``view`` lets it, its type and length being the real
+    ones, and so does an operand that is a value or text to look for. A
+    number, a type or a length to compare with is shown as written.
     """
 
-    def mismatch() -> str:
-        return f" doesn't match: expected {key} {_shown(operand)}, got {_shown(actual)}"
+    def got() -> str:
+        return _shown(view.found(expression, actual).value)
+
+    def wanted() -> Any:
+        return view.expected(expression, operand, actual, view.found(expression, actual))
 
     def cannot_judge(what: str) -> str:
-        return f": {key} needs {what}, got {_shown(actual)} ({json_type(actual)})"
+        return f": {key} needs {what}, got {got()} ({json_type(actual)})"
 
     match key:
         case "eq" | "ne":
-            return None if json_equal(actual, operand) == (key == "eq") else mismatch()
+            return None if json_equal(actual, operand) == (key == "eq") else f" doesn't match: expected {key} {_shown(wanted())}, got {got()}"
         case "gt" | "ge" | "lt" | "le":
             if not is_json_type(operand, "number"):
                 return _Unusable(f": {key} must resolve to a number, got {operand!r}")
             if not is_json_type(actual, "number"):
                 return cannot_judge("a number")
-            return None if _ORDERINGS[key](actual, operand) else mismatch()
+            return None if _ORDERINGS[key](actual, operand) else f" doesn't match: expected {key} {_shown(operand)}, got {got()}"
         case "contains" | "not_contains":
             if isinstance(actual, list):
                 found = any(json_equal(item, operand) for item in actual)
@@ -826,57 +860,33 @@ def _matcher_failure(key: str, operand: Any, actual: Any) -> str | None:
                 return cannot_judge("a string, array or object")
             elif not isinstance(operand, str):
                 looked_for = "on a string needs a string" if isinstance(actual, str) else "on an object needs a key (a string)"
-                return f": {key} {looked_for} to look for, got {_shown(operand)} ({json_type(operand)})"
+                return f": {key} {looked_for} to look for, got {_shown(wanted())} ({json_type(operand)})"
             else:
                 found = operand in actual
-            return None if found == (key == "contains") else mismatch()
+            return None if found == (key == "contains") else f" doesn't match: expected {key} {_shown(wanted())}, got {got()}"
         case "matches" | "not_matches":
             if not isinstance(actual, str):
                 return cannot_judge("a string")
             try:
                 found = re.search(operand, actual) is not None
             except _REGEX_ERRORS as e:
-                return _Unusable(f": {key} must resolve to a regular expression, got {operand!r} ({e})")
-            return None if found == (key == "matches") else mismatch()
+                # Why re refuses it can quote the pattern: a hidden one goes
+                # without.
+                shown = wanted()
+                return _Unusable(f": {key} must resolve to a regular expression, got {shown!r}{f' ({e})' if shown == operand else ''}")
+            return None if found == (key == "matches") else f" doesn't match: expected {key} {_shown(wanted())}, got {got()}"
         case "type":
             if operand not in JSON_TYPE_NAMES:
                 return _Unusable(f": type must resolve to one of {', '.join(JSON_TYPE_NAMES)}, got {operand!r}")
-            return None if is_json_type(actual, operand) else f" doesn't match: expected type {operand}, got {_shown(actual)} ({json_type(actual)})"
+            return None if is_json_type(actual, operand) else f" doesn't match: expected type {operand}, got {got()} ({json_type(actual)})"
         case "length":
             if not is_json_type(operand, "integer") or operand < 0:
                 return _Unusable(f": length must resolve to a non-negative integer, got {operand!r}")
             if not isinstance(actual, str | list | dict):
                 return cannot_judge("a string, array or object")
-            return None if len(actual) == operand else f" doesn't match: expected length {operand}, got {_shown(actual)} (length {len(actual)})"
+            return None if len(actual) == operand else f" doesn't match: expected length {operand}, got {got()} (length {len(actual)})"
         case _:
             raise RuntimeError(f"Unhandled JMESPath matcher key: {key}")
-
-
-def json_type(value: Any) -> str:
-    """The JSON type of a value as a message names it: an int and a float are
-    both a number here, whichever the ``type`` matcher's ``integer`` takes.
-
-    Only JSON gets here, the body as parsed and operands validated as JSON, and
-    one thing jmespath hands back that is not: an expression reference
-    (``&name``), from ``not_null(&a)`` or ``to_array(&a)``. That is an
-    ``expref``, as JMESPath names its type (`_evaluation_error`)."""
-    match value:
-        case None:
-            return "null"
-        case bool():
-            return "boolean"
-        case int() | float():
-            return "number"
-        case str():
-            return "string"
-        case bytes():
-            return "binary"
-        case list():
-            return "array"
-        case dict():
-            return "object"
-        case _:
-            return "expref"
 
 
 def is_json_type(value: Any, name: str) -> bool:
@@ -886,41 +896,6 @@ def is_json_type(value: Any, name: str) -> bool:
     if name == "integer":
         return isinstance(value, int) and not isinstance(value, bool)
     return json_type(value) == name
-
-
-# Long enough for a small object, short enough to keep a failure one line.
-_SHOWN_MAX = 200
-
-
-def _shown(value: Any) -> str:
-    """A value as a failure message shows it: as JSON, which the scenario is
-    written in (``"5"`` is a string, ``null`` a null), cut at `_SHOWN_MAX`
-    (`redaction.cut`), and bytes as `redaction.shown_bytes` shows them: the
-    forms `Redaction.message_text` finds a listed key's value in.
-
-    JSON gets here, the body as parsed and operands validated as JSON, with
-    two exceptions. A template can render an int past Python's digit limit
-    (``10 ** 5000``), which no conversion to text takes. And jmespath hands
-    back an expression reference (``&name``) as it is, from ``not_null(&a)``
-    or ``to_array(&a)``, or names one in a type error (``length(&a)``).
-    """
-    if issubclass(type(value), bytes):
-        size = bytes.__len__(value)
-        suffix = f"... ({size} bytes)" if size > SHOWN_BYTES else ""
-        return f"{shown_bytes(value)}{suffix}"
-    try:
-        text = json.dumps(value, ensure_ascii=False, default=_shown_non_json)
-    except ValueError:
-        return f"(a {json_type(value)} too long to show)"
-    except TypeError:
-        return "(not JSON: holds a JMESPath expression reference)"
-    return cut(text, _SHOWN_MAX)
-
-
-def _shown_non_json(value: Any) -> str:
-    if issubclass(type(value), bytes):
-        return _shown(value)
-    raise TypeError(f"Cannot show {type(value).__name__} as JSON")
 
 
 def _verify_body_schema(schema: Any, body: _StructuredBody, scenario_dir: Path | None, ref_bounds: ReferenceBounds, failures: _Failures) -> None:

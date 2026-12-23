@@ -738,7 +738,7 @@ def test_message_text_hides_a_value_of_a_subclass_of_what_it_reads(message, text
     assert DEFAULT_REDACTION.message_text(text, message) == shown
 
 
-# Where a failure line cuts a value it shows (`response_steps._shown`).
+# Where a failure line cuts a value it shows (`failure_text._shown`).
 _SHOWN_MAX = 200
 
 
