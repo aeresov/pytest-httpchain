@@ -168,7 +168,6 @@ class TestCheckedMessage:
             # A proxy whose factory raises, where the gate would read its __class__.
             ({"token": Unreadable()}, "receive() returned Unreadable at token; return a JSON value or bytes"),
             ({Unreadable(): 1}, "receive() returned a key of type Unreadable at the top level; keys must be strings"),
-            (Unreadable(), "receive() returned Unreadable; return a dict"),
             ({"token": StrUnreadable("x")}, "receive() returned StrUnreadable at token; return a JSON value or bytes"),
             # A real JSON type whose __class__ names another: it passes a check of
             # its real type, and what reads the message after the gate goes by
@@ -195,7 +194,7 @@ class TestCheckedMessage:
         ids=[
             *("tuple", "set-in-list", "bytearray", "object", "quoted-key", "int-key", "nested-int-key", "none-before-int-key", "nested-none-key"),
             *("posing-int", "mock-int", "posing-str-in-list", "posing-bytes", "posing-dict", "posing-list", "posing-key", "posing-message"),
-            *("unreadable", "unreadable-key", "unreadable-message", "str-unreadable"),
+            *("unreadable", "unreadable-key", "str-unreadable"),
             *("int-as-str", "str-as-bytes", "list-as-dict", "key-str-as-int", "message-dict-as-list", "dict-subclass-int-key"),
             *("claims-a-protocol", "claims-no-class", "honest-int-key", "enum-key", "honest-list-message"),
             *("list", "top-tuple", "text"),
@@ -205,6 +204,13 @@ class TestCheckedMessage:
         with pytest.raises(MessageValueError) as excinfo:
             checked_message(value, "receive()")
         assert str(excinfo.value) == message
+
+    def test_refuses_a_message_whose_class_cannot_be_read(self):
+        """No row above: pytest reads a parametrized value's ``__class__``
+        itself (10 does as the test starts), and this one's raises."""
+        with pytest.raises(MessageValueError) as excinfo:
+            checked_message(Unreadable(), "receive()")
+        assert str(excinfo.value) == "receive() returned Unreadable; return a dict"
 
     def test_reads_a_claim_only_where_the_real_type_passes_and_once(self):
         """A proxy's ``__class__`` runs its own code (a lazy one's factory):
@@ -1056,7 +1062,6 @@ class TestDebugText:
             # stage's outcome's place. A real subclass of str is text.
             (Proxy("raw: 00ff"), "<debug_info() returned Proxy, not text>"),
             (Mock(spec=str), "<debug_info() returned Mock, not text>"),
-            (Unreadable(), "<debug_info() returned Unreadable, not text>"),
             (StrAsBytes("raw"), "<debug_info() returned StrAsBytes posing as bytes, not text>"),
             (StrAsStr("raw"), "raw"),
             (StrAsNamed("raw"), "<debug_info() returned StrAsNamed, not text>"),
@@ -1069,13 +1074,18 @@ class TestDebugText:
         # Named here: pytest names a parametrized value by reading it, as
         # what passes isinstance for str, and a Mock(spec=str) is none to read.
         ids=[
-            *("text", "raises", "bytes", "posing-text", "mock-text", "unreadable", "str-as-bytes", "str-as-str"),
+            *("text", "raises", "bytes", "posing-text", "mock-text", "str-as-bytes", "str-as-str"),
             *("claims-a-protocol", "claims-no-class", "int-enum", "text-subclass", "none"),
         ],
     )
     def test_guarded(self, debug, text):
         helpers.peer("debug", debug=debug)
         assert debug_text(helpers.FakeAdapter("debug")) == text
+
+    def test_a_text_whose_class_cannot_be_read(self):
+        """No row above, as pytest reads a parametrized value's ``__class__``."""
+        helpers.peer("debug", debug=Unreadable())
+        assert debug_text(helpers.FakeAdapter("debug")) == "<debug_info() returned Unreadable, not text>"
 
     def test_cut(self):
         helpers.peer("long", debug="x" * (DEBUG_INFO_LIMIT + 10))
