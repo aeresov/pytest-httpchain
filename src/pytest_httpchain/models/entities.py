@@ -278,7 +278,7 @@ class ClientConfig(StrictModel):
         default_factory=dict,
         description="Query parameters sent with every request, unless its URL or request.params already sets the key.",
     )
-    timeout: _ClientSeconds = Field(default=30.0, description="Timeout in seconds for requests that do not set request.timeout.")
+    timeout: _ClientSeconds = Field(default=30.0, description="Seconds each wait may take, not the whole request, for requests that do not set request.timeout.")
     follow_redirects: Literal[True, False] | TemplateExpressionOnly = Field(default=True, description="Whether requests that do not set request.allow_redirects follow redirects.")
     max_redirects: _ClientCount = Field(default=20, description="Redirects a request follows at most before it fails.")
     proxy: Annotated[ProxyUrlStr | UnquotedPartialTemplateStr | None, BeforeValidator(refuse_escaped_braces("proxy"))] = Field(
@@ -723,7 +723,7 @@ class Request(StrictModel):
     # declared value), so the schema shows none: an editor would offer them.
     timeout: _RequestSeconds = Field(
         default=30.0,
-        description="Request timeout in seconds. Not set, client.timeout applies (30 by default).",
+        description="Seconds each wait may take (to connect, to send, for more of the response), not the whole request. Not set, client.timeout applies (30 by default).",
         json_schema_extra=_omit_schema_default,
     )
     allow_redirects: Literal[True, False] | TemplateExpressionOnly = Field(

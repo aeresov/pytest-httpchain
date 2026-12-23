@@ -344,7 +344,7 @@ and the defaults are what a scenario without the block gets:
 | `base_url` | string | none | Absolute `http`/`https` URL, without a query or fragment, that a relative `request.url` is appended to |
 | `headers` | object | `{}` | Headers sent with every request |
 | `params` | object | `{}` | Query parameters sent with every request |
-| `timeout` | number | `30.0` | Timeout in seconds for the stages that do not set `request.timeout` |
+| `timeout` | number | `30.0` | Seconds each wait may take, [not the whole request](requests.md#timeout-and-redirects), for the stages that do not set `request.timeout` |
 | `follow_redirects` | boolean | `true` | Whether the stages that do not set `request.allow_redirects` follow redirects |
 | `max_redirects` | integer | `20` | Redirects a request follows at most; one more fails the stage |
 | `proxy` | string | none | Proxy URL (`http://`, `https://`, `socks5://` or `socks5h://`) for every request |
