@@ -19,8 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for the rules, and for what still shows. What to know when upgrading:
   - More headers and URL parameters are hidden as well, CSRF tokens (`X-CSRF-Token`) and webhook
     signatures (`X-Hub-Signature`) among them: in every place a name is now secret when it ends in
-    a word for a secret, not only when it is listed. So is a value that is wholly a JWT. `true`,
-    `false`, `null` and empty values always show.
+    a word for a secret, not only when it is listed. So is a value that is wholly a JWT. `null`
+    and empty values always show, and so do `true` and `false`, but for a cookie's value and in a
+    connection stage's messages.
   - A list you set (`httpchain_redact_headers`, `httpchain_redact_query_params`,
     `httpchain_redact_message_keys`) no longer limits what is hidden to its names. To show one,
     add it with a `!`: `httpchain_redact_headers = ["!X-Hub-Signature"]`, which keeps the default
@@ -30,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     shows everything.
   - A HAR file written with `httpchain_har_redact` on hides the credentials in bodies too, so it
     cannot be replayed as it is. Without the setting, HAR files are unchanged.
+  - The text of an exception your `verify` or `save` function raises is searched for the same
+    values, those of headers and URLs included.
+  - A failed check on a body of several MB takes longer, by up to about a second at 3 MB, in each
+    attempt of a `retry`. A check that passes costs nothing more.
 - A connection stage's `verify` and `save` failure messages hide the credentials of its messages,
   as its report section does.
 - **Heads-up:** a template inside text that renders to `null` is an error
@@ -50,7 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   joined (`Private-Token`, `X-Vault-Token`, `X-CSRF-Token`, `X-Amz-Signature`, `refreshToken`,
   `clientSecret`, `user[password_confirmation]`), becomes a placeholder read from the environment,
   as the names a report redacts do. They were written into the scenario in clear, against what the
-  docs promised. Those now say what is recognized, and what to read the scenario over for.
+  docs promised. Those now say what is recognized, and what to read the scenario over for: JSON sent
+  under a `Content-Type` that says neither JSON nor form (`text/plain`) is still copied as it is.
 - The `httpx` requirement is capped below 1: its 1.0 pre-releases have no `httpx.Auth`, `Timeout`
   or `Limits`, and with one installed pytest failed to start.
 - Development tooling: a test run with `-n` uses xdist's `--dist=worksteal` (in `addopts`), so that

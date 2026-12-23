@@ -25,7 +25,7 @@ Configuration options can be set in `pytest.ini` or `pyproject.toml` under `[too
 | `httpchain_max_comprehension_length` | `50000` | Maximum length for list/dict comprehensions in template expressions |
 | `httpchain_max_parallel_iterations` | `10000` | Maximum number of parallel iterations (`repeat`/`foreach`) allowed per stage |
 | `httpchain_redact_headers` | `Authorization Proxy-Authorization Cookie Set-Cookie X-API-Key API-Key X-Auth-Token` | Headers whose values reports and failure messages show as `[REDACTED]`, besides those whose name ends in a word for a secret. `!name` shows one; empty disables. See [Secrets in reports](#secrets-in-reports) |
-| `httpchain_redact_query_params` | `access_token refresh_token id_token api_key apikey client_secret password token` | The same for the query parameters of a URL, one in a header or a body included |
+| `httpchain_redact_query_params` | `access_token refresh_token id_token api_key apikey client_secret password token` | The same for the query parameters of a URL, one in a `Location`, `Content-Location` or `Referer` header or in a body included |
 | `httpchain_redact_message_keys` | both lists above, lowercased | The same for the fields of HTTP bodies and the keys of a [connection stage](usage/connections.md#reports)'s messages, at any depth. Empty shows bodies and messages whole |
 | `httpchain_har_redact` | `false` | Apply the same redaction to [HAR files](#har-export) |
 
@@ -61,7 +61,7 @@ A multipart (`multipart` or `files`) body is recorded as sent, the boundaries be
 !!! warning
     HAR files contain full requests and responses, **including credential headers and saved tokens**: a HAR is usually replayed, which needs the real values, so nothing in it is redacted unless `httpchain_har_redact` is on. Scrub or avoid uploading them as CI artifacts. See [Secrets and sensitive output](advanced/context-layering.md#secrets-and-sensitive-output).
 
-With `httpchain_har_redact = true`, the [report's redaction](#secrets-in-reports) applies to each entry too: its URLs, headers, cookies and query, and the bodies of its request and response. Names stay, so the HAR still shows which credentials were sent, and every size stays the one that went on the wire. Such a file cannot be replayed as it is: it holds `[REDACTED]` where the credentials were.
+With `httpchain_har_redact = true`, the [report's redaction](#secrets-in-reports) applies to each entry too: its URLs, headers, cookies and query, and the bodies of its request and response. Names stay, so the HAR still shows which credentials were sent, and every size stays that of the real text, not of the redacted one. Such a file cannot be replayed as it is: it holds `[REDACTED]` where the credentials were.
 
 ### Secrets in reports
 
@@ -90,7 +90,7 @@ A name is secret when the list for its place holds it, or when it ends in a word
 | Where the name is | List |
 |-------------------|------|
 | Header | `httpchain_redact_headers` |
-| URL parameter, also of a URL in a header or a body | `httpchain_redact_query_params` |
+| URL parameter, also of a URL in a `Location`, `Content-Location` or `Referer` header, or in a body | `httpchain_redact_query_params` |
 | Field of an HTTP body, key of a connection stage's message | `httpchain_redact_message_keys` |
 
 Each list reads the same way:
@@ -121,7 +121,7 @@ An empty value disables a list, for instance to see the real values while debugg
 pytest -o httpchain_redact_headers= -o httpchain_redact_query_params= -o httpchain_redact_message_keys=
 ```
 
-`null`, an empty value, `true` and `false` always show, whatever the name: they are no secrets, and often the reason a stage failed.
+`null`, an empty value, `true` and `false` show, whatever the name: they are no secrets, and often the reason a stage failed. Only a cookie's value, and `true` and `false` in a [connection stage](usage/connections.md#reports)'s messages, are hidden all the same.
 
 #### Headers and URLs
 
@@ -152,11 +152,11 @@ Each field of a body is judged by its own name, at any depth:
 | `{"access": "eyJ....eyJ....sig"}` | hidden: the whole string is a JWT |
 | `{"reset_url": "https://a.test/r?token=t&page=2"}` | `https://a.test/r?token=[REDACTED]&page=2` |
 
-That holds for JSON, whatever its `Content-Type`, a GraphQL request's `variables`, MessagePack, forms and multipart parts. Any other body is shown as sent. Hiding a value changes nothing around it, and a body with nothing to hide prints exactly as it was sent.
+That holds for JSON, whatever its `Content-Type`, a GraphQL request's `variables`, MessagePack, forms and multipart parts. Any other body is shown as sent. Hiding a value changes nothing around it, and a body with nothing to hide prints as it would without these rules (an `application/json` one indented).
 
 A failed check on a body hides the same values in its message, which also goes into a JUnit XML report: see [JMESPath assertions](usage/responses.md#jmespath-assertions), [body text](usage/responses.md#body-content-checks) and [JSON Schema](usage/responses.md#json-schema-validation). An exception a user function raises is searched for them, and for what the report hides in headers and URLs: in quotes or, from 12 characters on, without them. A reason you write in `pytest.fail()` or `pytest.skip()` is printed as written.
 
-A [connection stage](usage/connections.md#reports)'s messages follow the same names, in its Connection Exchange section and in its failure messages, with one difference: under a secret name the whole value is hidden, an object, a list or a sentence included, unless a `!name` entry opens it.
+A [connection stage](usage/connections.md#reports)'s messages follow the same names, in its Connection Exchange section and in its failure messages, with one difference: under a secret name the whole value is hidden, an object, a list, a sentence, `true` or `false` included, unless a `!name` entry opens it.
 
 #### What still shows
 
@@ -166,9 +166,10 @@ A name that is too vague to guess is not hidden: `key`, `code`, `pin`, `tokens`,
 -   a password typed into a GraphQL query (pass it in `variables`), and JSON held in a JSON string or in a multipart field;
 -   a secret one level below its name, under a name of its own: DynamoDB's `{"password": {"S": "p1"}}`;
 -   the rejected value that Spring (`rejectedValue`) or express-validator (`value` beside `path`) repeats in a validation error;
--   a token in a URL's path, or in free text;
+-   a token in a URL's path, in free text, or in a URL that any other header holds, such as `Link` or `X-Callback-Url`: add that header to `httpchain_redact_headers`, beside the default names;
 -   in a failure message: a failed `contains` or `matches` operand that is not a JWT; an expected value whose expression names no secret (`Parameter.Value`) or found a harmless string (`access_token || error`); a secret written in the expression itself; a save pattern or a template error that quotes a saved token;
 -   in an exception from a user function: a secret of fewer than 12 characters that is not in quotes, a cookie's value of fewer than 12 in quotes or not, the ends of a long one pytest shortened with `...`, and one cut off at the end of `response.text[:200]`;
+-   in the reason a connection's message did not match its `expect`: a secret number of fewer than four digits, and what the expression makes of a secret (`join('-', [token, op])`, `to_string(@)`);
 -   an exception from a connection adapter or from a function called in a template, and an adapter's `debug_info()`;
 -   in a HAR file, a MessagePack body whose map keys are not text;
 -   a parametrized value, which becomes part of the test's name;

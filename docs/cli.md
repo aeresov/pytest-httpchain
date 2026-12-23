@@ -586,5 +586,7 @@ which an unset one fails.
 
 Everything else is copied as recorded, and a secret can be among it: one under
 a name that does not say so (`key`, `code`, `session_id`), in a URL's path, in
-a plain text body or a GraphQL query's text, or in a body nested too deep to
-walk. Read the scenario over before you commit it.
+the query of a URL that a body field, a parameter or a header other than those
+three holds, in a plain text body or a GraphQL query's text, in JSON sent under
+a `Content-Type` that says neither JSON nor form (`application/x-amz-json-1.1`,
+`text/plain`), or in a body nested too deep to walk. Read the scenario over before you commit it.
