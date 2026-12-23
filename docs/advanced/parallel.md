@@ -404,6 +404,13 @@ threshold is checked. Below 1 the stage runs on after failures instead:
 - It saves what the passed iterations saved. Merged, the highest *passed*
   iteration index wins a name; with `collect_saves` the lists keep an entry
   per iteration, `null` where one failed, so entry `i` stays iteration `i`'s.
+  A later stage that writes the entries into text, such as a cleanup deleting
+  `/resources/{{ id }}`, leaves the `null`s out, which text
+  [does not take](../usage/substitutions.md#templates-that-render-to-null):
+  `"foreach": [{"individual": {"id": "{{ [i for i in created_ids if i is not null] }}"}}]`.
+  `foreach` takes no empty list, so where every iteration may have failed (a
+  ratio of `0`), skip the stage then:
+  `"skip_if": "{{ not [i for i in created_ids if i is not null] }}"`.
 - `0` passes a stage whose every iteration failed: for a run whose numbers
   are all it is for. The names its `jmespath`, `regex` and `substitutions`
   saves declare are saved all the same, `null` merged and a list of `null`s

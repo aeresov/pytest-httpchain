@@ -699,6 +699,30 @@ follows the message, so the `null` is never blamed for an error it did not
 cause. A verify step's other checks still run, and their failures are listed
 with it (see [Verify Steps](responses.md#verify-steps)).
 
+Inside text (`"/users/{{ user_id }}"`, `"Bearer {{ token }}"`,
+`"https://{{ env('API_HOST') }}/v1"`), `null` has no form to be written in, so
+it is refused too:
+
+```
+Null value in expression '{{ user_id }}': it rendered to None inside text, which would write the word None there; where it may be null, say what to write instead, as in {{ value or '' }}
+```
+
+In a request, that fails the stage before the request is sent; in a verify or
+save step, once the response is in, and
+[`retry`](../advanced/retry.md#which-failures-are-retried) makes no further
+attempt. At scenario level (`substitutions`, `client`, `ssl`, `auth`) it fails
+the scenario's initialization, whether or not a stage reads the variable; where
+a stage's templated `parametrize` has the substitutions render at collection, it
+fails the file's collection (see
+[Resolution Phases](../advanced/context-layering.md#resolution-phases)).
+
+The usual causes are a JMESPath save whose path is misspelt, and an environment
+variable that is not set. Where the value may well be missing, say what to
+write for it: `"/users/{{ user_id or 'me' }}"`, or
+`"https://{{ env('API_HOST', 'localhost') }}/v1"`. `or` also replaces `0`,
+`false` and empty text; where one of those is a real value, write
+`{{ 'me' if user_id is null else user_id }}`.
+
 Where `null` is itself a value, it is passed on as one:
 
 -   a JSON body (`"json": "{{ payload }}"`) sends the JSON document `null`;

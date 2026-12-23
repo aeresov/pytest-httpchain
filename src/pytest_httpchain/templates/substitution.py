@@ -374,6 +374,10 @@ class _UncalledBuiltin(Exception):
         self.name = name
 
 
+class _NullInText(Exception):
+    """An expression inside text evaluated to None."""
+
+
 def _eval_expr(evaluator: _Evaluator, expr: str, *, as_text: bool = False) -> Any:
     """Evaluate one expression; every failure becomes a `TemplatesError`. An
     interrupt (`errors.INTERRUPTS`, pytest.exit()'s included) is none, and
@@ -381,7 +385,9 @@ def _eval_expr(evaluator: _Evaluator, expr: str, *, as_text: bool = False) -> An
 
     ``as_text`` returns the value's ``str()`` for interpolation. That runs in
     here because it can raise too — an int past Python's digit limit, an object
-    whose ``__str__`` fails — and must fail the same way.
+    whose ``__str__`` fails — and must fail the same way. None is refused there:
+    the word ``None`` is no text a URL or a header means, and it hid what most
+    likely lost the value, a save that found nothing or an unset variable.
 
     A value that is a call-only built-in itself (``{{ now }}``, parentheses
     forgotten, or a save of that name that has not landed) is refused rather
@@ -402,6 +408,8 @@ def _eval_expr(evaluator: _Evaluator, expr: str, *, as_text: bool = False) -> An
         value = evaluator.eval(expr, expression)
         if (name := _CALL_ONLY.get(id(value))) is not None:
             raise _UncalledBuiltin(name)
+        if as_text and value is None:
+            raise _NullInText
         return str(value) if as_text else value
     except _UncalledBuiltin as e:
         # A built-in is what the name evaluates to only where no value of the
@@ -410,6 +418,11 @@ def _eval_expr(evaluator: _Evaluator, expr: str, *, as_text: bool = False) -> An
         raise TemplatesError(
             f"Uncalled function in expression '{display}': no value named '{e.name}' is defined here, so {e.name} is the built-in function, "
             f"not a value; if the built-in is meant, call it: {call_form(e.name)}"
+        ) from None
+    except _NullInText:
+        raise TemplatesError(
+            f"Null value in expression '{display}': it rendered to None inside text, which would write the word None there; "
+            "where it may be null, say what to write instead, as in {{ value or '' }}"
         ) from None
     except NameNotDefined as e:
         raise TemplatesError(f"Undefined variable in expression '{display}': {e}") from e

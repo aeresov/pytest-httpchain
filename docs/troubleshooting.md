@@ -117,6 +117,14 @@ did not have. Fix where the value comes from, or give `get()` a default; where
 a `verify.jmespath` operand was meant to be `null`, write `null`. See
 [Templates that render to `null`](usage/substitutions.md#templates-that-render-to-null).
 
+### "Null value in expression ... rendered to None inside text"
+
+A template inside text, such as a URL or a `Bearer {{ token }}` header, rendered
+to `null`: most often a JMESPath save whose path matched nothing (check its
+spelling against the response), or `env()` of a variable that is not set. If the
+value may well be missing, give the text to write in its place:
+`{{ user_id or 'me' }}`.
+
 ### Comprehension Limits
 
 If you hit `MAX_COMPREHENSION_LENGTH` errors, either:
