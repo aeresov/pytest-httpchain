@@ -1,0 +1,587 @@
+"""The redacted copy of an HTTP body (`copy_body`): the body's own text or
+bytes, with the values its field names call secret replaced by ``[REDACTED]``.
+The report, the HAR export and the failure messages show it in the body's
+place; checks, saves and user functions see the body.
+
+A field is judged by its own name, by the rules a connection's messages go by
+(`Redaction`), with what an HTTP body needs besides:
+
+- an object under a secret name is walked, its members judged by their own
+  names, and so is a list, whose strings and numbers take its name;
+- ``value`` and ``input``, which name nothing, take the secret name beside
+  them (`Redaction.label`), or else the one of the object or list they are in;
+- a sentence in a list under a secret name (``{"password": ["This field is
+  required."]}``), and what is directly inside ``errors``, says why the field
+  was refused, and is shown.
+
+The kind of a body is told by what it is where that is possible: JSON by its
+text, whatever its Content-Type, a form and a multipart body by theirs, and
+MessagePack as the stage's codec reads it. Any other body is shown as sent.
+
+JSON is edited in place (`_scan` keeps where each value stands), so all that is
+not hidden keeps its spelling: parsed and written again, a repeated key would
+lose its first value, unseen, and a number its digits. No walk here recurses,
+so a deeply nested body raises nothing.
+"""
+
+import codecs
+import email
+import email.message
+import email.utils
+import json
+import re
+from collections.abc import Iterator
+from typing import Any, NamedTuple
+from urllib.parse import quote_plus, unquote_plus
+
+import msgpack
+
+from pytest_httpchain.redaction import REDACTED, Redaction, is_boolean_text, is_jwt
+from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, ResponseCodec, pack_msgpack, selected_codec, unpack_msgpack
+
+# The largest text without a name of its own (a whole body, a multipart part)
+# that is read to see whether it is a JWT or a URL.
+_MAX_UNNAMED_TEXT = 1 << 16
+
+
+class BodyCopy(NamedTuple):
+    """A body as it may be shown, and what was hidden in it."""
+
+    # The body's own object when nothing is hidden.
+    content: bytes
+    # Each hidden value and what it shows as, in the body's order: the value as
+    # parsed (a form's decoded, MessagePack's bytes as bytes, a multipart
+    # part's as text, or as bytes when it is not UTF-8).
+    changes: tuple[tuple[Any, Any], ...] = ()
+    # The same for each string of JSON or a form, as text: how the body writes
+    # it (a JSON string with its quotes, a form's value as encoded), and what
+    # the copy has there.
+    written: tuple[tuple[str, str], ...] = ()
+
+
+def copy_body(content: bytes, content_type: str, redaction: Redaction, codec: ResponseCodec = "auto") -> BodyCopy:
+    """``content``, sent as ``content_type``, as it may be shown. ``codec`` is
+    the stage's ``response_codec``, for a response. With message keys switched
+    off, the body itself."""
+    if not content or not redaction.message_keys:
+        return BodyCopy(content)
+    if selected_codec(codec, content_type) == "msgpack":
+        try:
+            value = unpack_msgpack(content)
+        except MSGPACK_DECODE_ERRORS:
+            pass  # mislabelled: it may be any other body
+        else:
+            return _msgpack_copy(content, value, redaction)
+    if (copy := _json_copy(content, content_type, redaction)) is not None:
+        return copy
+    if len(content) <= _MAX_UNNAMED_TEXT and b"eyJ" in content and is_jwt(text := content.decode(errors="replace")):
+        return BodyCopy(REDACTED.encode(), ((text.strip(), REDACTED),))
+    if content_type.partition(";")[0].strip().lower() == "application/x-www-form-urlencoded":
+        return _form_copy(content, redaction)
+    if (multipart := split_multipart(content, content_type)) is not None:
+        return _multipart_copy(content, multipart[1], redaction)
+    return BodyCopy(content)
+
+
+def redacted_value(value: Any, redaction: Redaction) -> Any:
+    """A plain value (what a check expects, a part of a parsed body) as a
+    body's would show: a copy with what is secret in it hidden, or ``value``
+    itself when nothing is."""
+    if not redaction.message_keys:
+        return value
+    holder = _fresh(value)
+    changes = _changes(holder, redaction)
+    if not changes:
+        return value
+    _apply(changes)
+    return holder[0]
+
+
+# --- the walk ---
+
+
+class _Array(list[Any]):
+    """A scanned JSON array, and where each item that is no container stands
+    in the text (`_scan`)."""
+
+    __slots__ = ("places",)
+    places: list[tuple[int, int] | None]
+
+
+class _Object(list[Any]):
+    """An object as its ``(name, value)`` members, in order, a repeated name kept: a scanned
+    JSON object (with ``places``, as `_Array`), or a form's fields."""
+
+    __slots__ = ("places",)
+    places: list[tuple[int, int] | None]
+
+
+class _Name(NamedTuple):
+    """What a field's name says of its value."""
+
+    hidden: bool = False
+    # A ``!`` entry shows it, whatever it looks like.
+    shown: bool = False
+    # ``value`` or ``input``: named by what is around it.
+    unnamed: bool = False
+    # Its members say what is wrong with the field each is named after.
+    errors: bool = False
+    # A sentence in a list under it is about the field, not its value: no
+    # header that holds one is (``Digest username="u", ...``, ``a=1; Path=/``).
+    sentences: bool = True
+
+
+class _Change(NamedTuple):
+    """One hidden value: where it is (``holder[slot]``), and what it shows as."""
+
+    holder: Any
+    slot: Any
+    real: Any
+    shown: Any
+
+
+class _Frame(NamedTuple):
+    """A container on the way: the rest of its members, and what they are
+    judged by. ``name`` is an array's items' and an object's unnamed members'.
+    ``excused`` shows the strings and numbers directly in it whatever their
+    name, and ``errors`` those directly in the objects of an array."""
+
+    container: Any
+    members: Iterator[tuple[Any, Any, Any]]
+    name: _Name
+    excused: bool
+    errors: bool
+
+
+_NO_NAME = _Name()
+_ERRORS = frozenset({"errors", "field_errors", "fielderrors"})
+
+
+def _named(name: str, redaction: Redaction) -> _Name:
+    lowered = name.lower()
+    hidden, shown = redaction.redacts_message_key(name), redaction.shows_message_key(name)
+    return _Name(
+        hidden=hidden,
+        shown=shown,
+        unnamed=lowered in ("value", "input") and not hidden and not shown,
+        errors=lowered in _ERRORS,
+        sentences="authorization" not in lowered and "cookie" not in lowered,
+    )
+
+
+def _frame(container: Any, name: _Name, excused: bool, errors: bool) -> _Frame:
+    if isinstance(container, dict):
+        members = ((key, key, member) for key, member in container.items())
+    elif isinstance(container, _Object):
+        members = ((slot, key, member) for slot, (key, member) in enumerate(container))
+    else:
+        members = ((slot, None, item) for slot, item in enumerate(container))
+    return _Frame(container, members, name, excused, errors)
+
+
+def _changes(holder: list[Any], redaction: Redaction) -> list[_Change]:
+    """What is hidden in ``holder``'s one item, a body's value, in order: from
+    the top down, since a label can stand after the value it names, and with a
+    stack of its own, for a value of any depth. The holder gives the value a
+    place to be replaced in, as any value inside it has."""
+    changes: list[_Change] = []
+    names: dict[str, _Name] = {}
+    labels: dict[int, _Name | None] = {}
+    # Each container once by what its members are judged by, so that a value
+    # holding itself (a scenario's, never a body's) ends.
+    seen: set[tuple[int, _Name, bool, bool]] = set()
+    stack = [_frame(holder, _NO_NAME, False, False)]
+    while stack:
+        container, members, inherited, all_excused, errors = stack[-1]
+        is_object = isinstance(container, dict | _Object)
+        for slot, key, member in members:
+            name, excused, inside_errors = inherited, all_excused, errors
+            if is_object:
+                name = _NO_NAME
+                if isinstance(key, str):
+                    name = names.get(key) or names.setdefault(key, _named(key, redaction))
+                inside_errors = name.errors
+                if name.unnamed:
+                    if id(container) not in labels:
+                        pairs = container.items() if isinstance(container, dict) else container
+                        label = redaction.label(pairs)
+                        labels[id(container)] = None if label is None else _named(label, redaction)
+                    name, excused = labels[id(container)] or inherited, False
+            if isinstance(member, dict | list):
+                if isinstance(member, dict | _Object):
+                    # What a `!` entry shows is a string, a number or a list of
+                    # them: an object's members have names of their own.
+                    frame = _frame(member, _NO_NAME if name.shown else name, inside_errors, False)
+                else:
+                    frame = _frame(member, name, excused, is_object and inside_errors)
+                visit = (id(member), frame.name, frame.excused, frame.errors)
+                if visit in seen:
+                    continue
+                seen.add(visit)
+                stack.append(frame)
+                break
+            shown = _shown_scalar(member, name, excused, in_list=not is_object, redaction=redaction)
+            if shown is not member:
+                changes.append(_Change(container, slot, member, shown))
+        else:
+            stack.pop()
+    return changes
+
+
+def _shown_scalar(value: Any, name: _Name, excused: bool, *, in_list: bool, redaction: Redaction) -> Any:
+    """What a value that is no container shows as, by its name: itself (the
+    same object) when it is shown."""
+    if value is None or value is True or value is False or name.shown:
+        return value
+    if isinstance(value, str):
+        if not value or value == REDACTED:
+            return value
+        if name.hidden and not excused and not (in_list and name.sentences and _is_sentence(value)):
+            return REDACTED
+        return value if (shown := redaction.string(value)) == value else shown
+    return REDACTED if name.hidden and not excused and value != b"" else value
+
+
+def _is_sentence(text: str) -> bool:
+    """Whether a string in a list is taken for a sentence about the field the
+    list is named after: one line, with a space in it, and no credentials as a
+    header writes them (``Bearer <token>``)."""
+    return " " in text.strip() and "\n" not in text and "\r" not in text and text.lstrip()[:7].lower() != "bearer " and text.lstrip()[:6].lower() != "basic "
+
+
+def _fresh(value: Any) -> list[Any]:
+    """``value`` in a holder (`_changes`), its dicts, lists and tuples copied
+    to dicts and lists, each once, so that one holding itself does so in the
+    copy."""
+    holder = [value]
+    copies: dict[int, Any] = {}
+    pending: list[Any] = [holder]
+    while pending:
+        container = pending.pop()
+        for slot, member in list(container.items() if isinstance(container, dict) else enumerate(container)):
+            # Not every tuple: MessagePack's ExtType is one, and a single value.
+            if isinstance(member, dict | list) or type(member) is tuple:
+                copy = copies.get(id(member))
+                if copy is None:
+                    copy = copies[id(member)] = dict(member) if isinstance(member, dict) else list(member)
+                    pending.append(copy)
+                container[slot] = copy
+    return holder
+
+
+def _apply(changes: list[_Change]) -> None:
+    for change in changes:
+        change.holder[change.slot] = change.shown
+
+
+# --- JSON ---
+
+# A byte-order mark names the encoding of what follows. UTF-32's little-endian
+# one starts as UTF-16's does.
+_BYTE_ORDER_MARKS = (
+    (codecs.BOM_UTF32_LE, "utf-32-le"),
+    (codecs.BOM_UTF32_BE, "utf-32-be"),
+    (codecs.BOM_UTF16_LE, "utf-16-le"),
+    (codecs.BOM_UTF16_BE, "utf-16-be"),
+    (codecs.BOM_UTF8, "utf-8"),
+)
+
+# What a JSON text starts with, for a large body that is none (a multipart
+# upload, HTML) not to be decoded first.
+_JSON_START = re.compile(rb"[ \t\n\r]*(?:[\[{\"0-9]|-[0-9I]|true|false|null|NaN|Infinity)")
+
+# The grammar `json.loads` reads, one token at a time.
+_SPACE = r"[ \t\n\r]*+"
+_STRING = r'"((?:[^"\\\x00-\x1f]++|\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4}))*+)"'
+_VALUE = re.compile(rf"{_SPACE}(?:{_STRING}|(-?(?:0|[1-9][0-9]*+)(?:\.[0-9]++)?+(?:[eE][-+]?[0-9]++)?+)|(true|false|null|NaN|-?Infinity)|([\[{{]))")
+_KEY = re.compile(rf"{_SPACE}{_STRING}{_SPACE}:")
+_NEXT = re.compile(rf"{_SPACE}([,\]}}])")
+_CLOSED = {"[": re.compile(rf"{_SPACE}\]"), "{": re.compile(rf"{_SPACE}\}}")}
+_END = re.compile(rf"{_SPACE}\Z")
+_CONSTANTS = {"true": True, "false": False, "null": None, "NaN": float("nan"), "Infinity": float("inf"), "-Infinity": float("-inf")}
+
+
+class _JsonText(NamedTuple):
+    """A body's text, and how to write one like it."""
+
+    text: str
+    mark: bytes
+    encoding: str
+    errors: str
+
+    def encoded(self, text: str) -> bytes:
+        return self.mark + text.encode(self.encoding, self.errors)
+
+
+def _json_text(content: bytes, content_type: str) -> _JsonText | None:
+    """A body that may be JSON, decoded: as `json.loads` decodes bytes, by a
+    byte-order mark or by where the zeros are, lone surrogates let through, for
+    a body a stage's checks can read to be one; else by the charset its
+    Content-Type names, as the report shows its text."""
+    mark, encoding = next((known for known in _BYTE_ORDER_MARKS if content.startswith(known[0])), (b"", ""))
+    encoding = encoding or json.detect_encoding(content)
+    if encoding == "utf-8" and _JSON_START.match(content, len(mark)) is None:
+        return None
+    try:
+        return _JsonText(content[len(mark) :].decode(encoding, "surrogatepass"), mark, encoding, "surrogatepass")
+    except UnicodeDecodeError:
+        pass
+    charset = _content_type(content_type).get_content_charset()
+    if charset is None:
+        return None
+    try:
+        return _JsonText(content.decode(charset), b"", charset, "strict")
+    except (LookupError, ValueError):
+        return None
+
+
+def _json_copy(content: bytes, content_type: str, redaction: Redaction) -> BodyCopy | None:
+    """The copy of a JSON body, or None for a body that is none."""
+    decoded = _json_text(content, content_type)
+    if decoded is None or (tree := _scan(decoded.text)) is None:
+        return None
+    changes = _changes(tree, redaction)
+    if not changes:
+        return BodyCopy(content)
+    pieces: list[str] = []
+    written: list[tuple[str, str]] = []
+    end = 0
+    for change in changes:
+        place = change.holder.places[change.slot]
+        original, replacement = decoded.text[slice(*place)], json.dumps(change.shown)
+        pieces += [decoded.text[end : place[0]], replacement]
+        end = place[1]
+        if original.startswith('"'):
+            written.append((original, replacement))
+    pieces.append(decoded.text[end:])
+    return BodyCopy(decoded.encoded("".join(pieces)), tuple((change.real, change.shown) for change in changes), tuple(written))
+
+
+def _scan(text: str) -> _Array | None:
+    """A JSON text as a tree of `_Array` and `_Object`, held in an `_Array` of
+    its own (`_changes`), or None at the first token that makes it none.
+
+    It takes what `json.loads` takes, and an integer past Python's digit limit
+    too, as its text: the checks cannot read that body, and the report shows
+    it. Its own stack holds what is open, so no depth is too much."""
+    tree = _Array()
+    tree.places = []
+    container: _Array | _Object = tree
+    outer: list[_Array | _Object] = []
+    is_object = False
+    key = ""
+    position = 0
+    while True:
+        found = _VALUE.match(text, position)
+        if found is None:
+            return None
+        position = found.end()
+        place: tuple[int, int] | None = None
+        opened: _Array | _Object | None = None
+        match found.lastindex:
+            case 1:
+                value: Any = _unescaped(found[1])
+                place = (found.start(1) - 1, position)
+            case 2:
+                value = _number(found[2])
+                place = found.span(2)
+            case 3:
+                value = _CONSTANTS[found[3]]
+                place = found.span(3)
+            case _:
+                value = opened = _Object() if found[4] == "{" else _Array()
+                opened.places = []
+        container.append((key, value) if is_object else value)
+        container.places.append(place)
+        if opened is not None:
+            closed = _CLOSED[found[4]].match(text, position)
+            if closed is None:
+                outer.append(container)
+                container, is_object = opened, isinstance(opened, _Object)
+                if is_object:
+                    if (found := _KEY.match(text, position)) is None:
+                        return None
+                    key, position = _unescaped(found[1]), found.end()
+                continue
+            position = closed.end()
+        while outer:
+            found = _NEXT.match(text, position)
+            if found is None:
+                return None
+            position = found.end()
+            if found[1] == ",":
+                if is_object:
+                    if (found := _KEY.match(text, position)) is None:
+                        return None
+                    key, position = _unescaped(found[1]), found.end()
+                break
+            if found[1] != ("}" if is_object else "]"):
+                return None
+            container = outer.pop()
+            is_object = isinstance(container, _Object)
+        else:
+            return tree if _END.match(text, position) else None
+
+
+def _unescaped(string: str) -> str:
+    """What a JSON string says, given without its quotes."""
+    return json.loads(f'"{string}"') if "\\" in string else string
+
+
+def _number(text: str) -> int | float | str:
+    if "." in text or "e" in text or "E" in text:
+        return float(text)
+    try:
+        return int(text)
+    except ValueError:
+        return text
+
+
+# --- the other kinds ---
+
+
+def _msgpack_copy(content: bytes, value: Any, redaction: Redaction) -> BodyCopy:
+    holder = [value]
+    changes = _changes(holder, redaction)
+    if not changes:
+        return BodyCopy(content)
+    _apply(changes)
+    return BodyCopy(_packed(holder[0]), tuple((change.real, change.shown) for change in changes))
+
+
+def _packed(value: Any) -> bytes:
+    """``value`` as MessagePack, whatever its depth: `pack_msgpack` stops at
+    fewer levels than `unpack_msgpack` reads."""
+    try:
+        return pack_msgpack(value)
+    except ValueError:
+        pass
+    packer = msgpack.Packer(use_bin_type=True, autoreset=False)
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            packer.pack_map_header(len(item))
+            pending.extend(part for member in reversed(item.items()) for part in reversed(member))
+        elif isinstance(item, list):
+            packer.pack_array_header(len(item))
+            pending.extend(reversed(item))
+        else:
+            packer.pack(item)
+    return packer.bytes()
+
+
+def _form_copy(content: bytes, redaction: Redaction) -> BodyCopy:
+    """The copy of a form: its fields judged as the members of one object, a
+    text ``true`` or ``false`` shown as JSON's own are. Bytes that are not
+    UTF-8 are carried through as they are."""
+    pieces = content.decode("utf-8", "surrogateescape").split("&")
+    fields = _Object()
+    for piece in pieces:
+        name, _, value = piece.partition("=")
+        fields.append((unquote_plus(name, errors="surrogateescape"), unquote_plus(value, errors="surrogateescape")))
+    changes = [change for change in _changes([fields], redaction) if not is_boolean_text(change.real)]
+    if not changes:
+        return BodyCopy(content)
+    written: list[tuple[str, str]] = []
+    for change in changes:
+        name, equals, value = pieces[change.slot].partition("=")
+        replacement = REDACTED if change.shown == REDACTED else quote_plus(change.shown, safe="[]", errors="surrogateescape")
+        pieces[change.slot] = f"{name}{equals}{replacement}"
+        written.append((value, replacement))
+    return BodyCopy("&".join(pieces).encode("utf-8", "surrogateescape"), tuple((change.real, change.shown) for change in changes), tuple(written))
+
+
+class MultipartPart(NamedTuple):
+    """Where one part of a multipart body stands in it: its headers, and its
+    content after the empty line that ends them."""
+
+    headers: int
+    headers_end: int
+    start: int
+    end: int
+
+
+def split_multipart(content: bytes, content_type: str) -> tuple[str, list[MultipartPart]] | None:
+    """A multipart body's boundary and parts, or None for a body that is not
+    multipart, or not delimited by the boundary its Content-Type names (a
+    stage's own header can name another, or none).
+
+    By offsets rather than split, so that a large upload is not copied: who
+    shows a part reads as much of it as it shows."""
+    header = _content_type(content_type)
+    boundary = header.get_boundary()
+    delimiter = f"--{boundary}".encode()
+    if header.get_content_maintype() != "multipart" or not boundary or not content.startswith(delimiter):
+        return None
+    # A part is its delimiter's CRLF, its headers, an empty line and its
+    # content, up to the CRLF before the next delimiter; after the last part
+    # the delimiter is followed by "--".
+    separator = b"\r\n" + delimiter
+    parts: list[MultipartPart] = []
+    start = len(delimiter)
+    while (end := content.find(separator, start)) != -1:
+        headers = start + 2 if content.startswith(b"\r\n", start) else start
+        headers_end = content.find(b"\r\n\r\n", headers, end)
+        if headers_end == -1:
+            return None
+        parts.append(MultipartPart(headers, headers_end, headers_end + 4, end))
+        start = end + len(separator)
+    return (boundary, parts) if content.startswith(b"--", start) else None
+
+
+def shown_part(content: bytes, part: MultipartPart, redaction: Redaction) -> str | None:
+    """What a part of the multipart body ``content`` shows as, or None when it
+    shows as sent. A part whose name hides nothing is read, to look for a JWT
+    or a URL, only up to `_MAX_UNNAMED_TEXT`."""
+    size = part.end - part.start
+    if not size or not redaction.message_keys:
+        return None
+    name = _part_name(content[part.headers : part.headers_end])
+    if redaction.shows_message_key(name):
+        return None
+    if redaction.redacts_message_key(name):
+        text = content[part.start : part.end].decode(errors="replace") if size <= len(REDACTED) else ""
+        return None if text == REDACTED or is_boolean_text(text) else REDACTED
+    if size > _MAX_UNNAMED_TEXT:
+        return None
+    try:
+        text = content[part.start : part.end].decode()
+    except UnicodeDecodeError:
+        return None
+    shown = redaction.string(text)
+    return None if shown == text else shown
+
+
+def _part_name(headers: bytes) -> str | None:
+    """The field a part's ``Content-Disposition`` names."""
+    name = email.message_from_string(headers.decode(errors="replace")).get_param("name", header="content-disposition")
+    return None if name is None else email.utils.collapse_rfc2231_value(name)
+
+
+def _multipart_copy(content: bytes, parts: list[MultipartPart], redaction: Redaction) -> BodyCopy:
+    pieces: list[bytes] = []
+    changes: list[tuple[Any, Any]] = []
+    end = 0
+    for part in parts:
+        shown = shown_part(content, part, redaction)
+        if shown is None:
+            continue
+        real = content[part.start : part.end]
+        pieces += [content[end : part.start], shown.encode()]
+        end = part.end
+        try:
+            changes.append((real.decode(), shown))
+        except UnicodeDecodeError:
+            changes.append((real, shown))
+    if not changes:
+        return BodyCopy(content)
+    pieces.append(content[end:])
+    return BodyCopy(b"".join(pieces), tuple(changes))
+
+
+def _content_type(value: str) -> email.message.Message:
+    """A Content-Type for its parameters to be read from."""
+    header = email.message.Message()
+    header["content-type"] = value
+    return header
