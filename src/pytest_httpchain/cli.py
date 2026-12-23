@@ -598,9 +598,10 @@ def import_har(
     """Write a starter scenario from a HAR file: a stage per entry, in order,
     verifying the status each response had.
 
-    Secrets (Authorization, cookies, and the headers and query parameters
-    reports redact) become placeholders the scenario reads from environment
-    variables, listed on stderr.
+    The secrets it recognizes (Authorization, cookies, and headers, query
+    parameters and body fields named as a token, password, secret or API key
+    is) become placeholders the scenario reads from environment variables,
+    listed on stderr. Read the rest over before you commit it.
     """
     included, excluded = _patterns(include, "--include"), _patterns(exclude, "--exclude")
     _refuse_existing(output, force)
@@ -635,10 +636,12 @@ def import_curl(
     sends, verifying a 2xx status.
 
     Give this command's own options first: everything from the curl command
-    on is the command's. Secrets (Authorization, -u passwords, cookies, and
-    the headers and query parameters reports redact) become placeholders the
-    scenario reads from environment variables, listed on stderr. An option the
-    import does not map is named in a warning.
+    on is the command's. The secrets it recognizes (Authorization, -u
+    passwords, cookies, and headers, query parameters and body fields named as
+    a token, password, secret or API key is) become placeholders the scenario
+    reads from environment variables, listed on stderr. Read the rest over
+    before you commit it. An option the import does not map is named in a
+    warning.
     """
     if command[0] == "-" and len(command) > 1:
         # Everything after the command's first word is the command's.

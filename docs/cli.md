@@ -530,9 +530,10 @@ out with a note.
 
 ### Secrets
 
-No credential is written into the scenario. These values become placeholders,
-each a `vars` entry the scenario reads from an environment variable, the way
-the docs pass a secret (see [Authentication](usage/requests.md#authentication)):
+The credentials the import recognizes are not written into the scenario. These
+values become placeholders, each a `vars` entry the scenario reads from an
+environment variable, the way the docs pass a secret (see
+[Authentication](usage/requests.md#authentication)):
 
 - a Bearer token (`api_token`), a password (`api_password`), and a user name
   given without a password (`api_user`, as curl's `-u key:` or a URL's
@@ -549,10 +550,19 @@ the docs pass a secret (see [Authentication](usage/requests.md#authentication)):
   number is read with `json_loads`, to be sent as the number it was), each of
   a list's under that name. An object under the name is judged by its own
   members, since a JSON Schema's `"password": {"type": "string"}` holds none;
+- the same, whatever the list says, when the name itself ends in a word for a
+  secret, however it is cased or joined: a token, secret, password, passphrase,
+  credential, signature, assertion, JWT, one-time password (`otp`), or an API,
+  access, private, subscription or similar key (`Private-Token`,
+  `X-Vault-Token`, `refreshToken`, `user[password_confirmation]`,
+  `X-Amz-Signature`). A page's token (`nextPageToken`) and what is said about a
+  secret (`token_type`, `accessKeyId`) are copied. The report does not hide
+  these names: list yours in its
+  [options](getting-started.md#secrets-in-reports);
 - a header whose value is a URL (`Referer`, `Location`, `Content-Location`)
-  when the report would redact a credential in that URL, such as the page a
-  browser's request came from, `/callback?access_token=...`: the whole header
-  (`referer`).
+  when a query parameter or fragment of that URL has such a name, such as the
+  page a browser's request came from, `/callback?access_token=...`: the whole
+  header (`referer`).
 
 The same value under the same name is one placeholder. The notes list each
 environment variable, what it stands for and the stages using it; set them
@@ -568,6 +578,9 @@ variable fails (`quote() takes text or bytes, not None`). A JSON member is
 sent as `null`, as a `json` body sends a `null`; in a JSON body written as
 `text`, it is rendered as JSON, `"password": {{ json_dumps(password) }}`,
 which sends an unset one as `null` too. A number is read with `json_loads`,
-which an unset one fails. Anything else a body holds is copied as recorded (a
-plain text body, one nested too deep to walk): read it over before you commit
-the scenario.
+which an unset one fails.
+
+Everything else is copied as recorded, and a secret can be among it: one under
+a name that does not say so (`key`, `code`, `session_id`), in a URL's path, in
+a plain text body or a GraphQL query's text, or in a body nested too deep to
+walk. Read the scenario over before you commit it.

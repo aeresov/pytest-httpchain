@@ -320,6 +320,45 @@ SECRETS = [
         [("PASSWORD", "multipart part 'password', base64-encoded")],
         id="multipart-base64-part",
     ),
+    # JSON that curl's -d sends under its default form type is no form: its
+    # members are the JSON body's, and the `=` of a URL in it separates no
+    # field.
+    pytest.param(
+        {
+            "headers": [("Content-Type", "application/x-www-form-urlencoded")],
+            "body": TextData('{"password": "s3cret-pw", "callback": "https://app.test/cb?token=t1", "n": 1}'),
+        },
+        {
+            "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+            "body": {"text": '{"password": {{ json_dumps(password) }}, "callback": "https://app.test/cb?token=t1", "n": 1}'},
+        },
+        [("PASSWORD", "JSON body member 'password'")],
+        id="json-as-form",
+    ),
+    # Names no redaction list holds, but whose words say what they are: a
+    # vendor's header, a camelCase member, a nested form field. The URL of a
+    # Referer is read by the same names.
+    pytest.param(
+        {
+            "url": "https://x.test/a?X-Amz-Signature=s3cret-s&page=1",
+            "headers": [("Private-Token", "s3cret-p"), ("Referer", "https://app.test/cb?accessToken=s3cret-a"), ("Content-Type", "application/json")],
+            "body": TextData('{"refreshToken": "s3cret-r", "user": {"newPassword": "s3cret-n", "otp": 834211}, "nextPageToken": "p2"}'),
+        },
+        {
+            "url": "/a?X-Amz-Signature={{ quote(x_amz_signature) }}&page=1",
+            "headers": {"Private-Token": "{{ private_token }}", "Referer": "{{ referer }}"},
+            "body": {"json": {"refreshToken": "{{ refreshtoken }}", "user": {"newPassword": "{{ newpassword }}", "otp": "{{ json_loads(otp) }}"}, "nextPageToken": "p2"}},
+        },
+        [
+            ("X_AMZ_SIGNATURE", "query parameter 'X-Amz-Signature'"),
+            ("PRIVATE_TOKEN", "the Private-Token header"),
+            ("REFERER", "the Referer header, whose URL holds a credential"),
+            ("REFRESHTOKEN", "JSON body member 'refreshToken'"),
+            ("NEWPASSWORD", "JSON body member 'newPassword'"),
+            ("OTP", "JSON body member 'otp'"),
+        ],
+        id="unlisted-names",
+    ),
 ]
 
 
@@ -540,6 +579,10 @@ def test_redacted_values_are_placeholders_of_their_own():
         pytest.param("type", "type_value", id="soft-keyword"),
         pytest.param("class", "class_value", id="keyword"),
         pytest.param("str", "str_value", id="built-in"),
+        # The shell sets PWD and OLDPWD to directories: a placeholder reading
+        # one would send the path as the password.
+        pytest.param("pwd", "pwd_value", id="shell-variable"),
+        pytest.param("oldPwd", "oldpwd_value", id="shell-variable-old"),
         pytest.param("response", "response_value", id="response"),
         pytest.param("2fa", "v_2fa", id="leading-digit"),
         pytest.param("---", "secret", id="no-word"),
@@ -550,6 +593,94 @@ def test_placeholder_names(name, var):
     template can read; its environment variable is that name uppercased."""
     result = build_scenario([RecordedRequest("GET", f"https://x.test/a?{name}=v")], description="t", redaction=Redaction(query_params=[name]))
     assert [(entry.var, entry.env) for entry in result.placeholders] == [(var, var.upper())]
+
+
+@pytest.mark.parametrize(
+    ("name", "secret"),
+    [
+        *(
+            (name, True)
+            for name in (
+                *(
+                    "X-Admin-Token",
+                    "garminToken",
+                    "X-Statuspage-Token",
+                    "adminToken",
+                    "async_token",
+                    "X-Vault-Token",
+                    "X-Amz-Security-Token",
+                    "X-Access-Token",
+                    "X-Session-Token",
+                    "X-CSRF-Token",
+                    "X-XSRF-TOKEN",
+                    "csrfmiddlewaretoken",
+                    "__RequestVerificationToken",
+                ),
+                *("X-Client-Secret", "clientSecret", "secret", "secret_key", "awsSecretAccessKey", "private_key", "accessKey", "X-Auth-Key"),
+                *("x-goog-api-key", "Ocp-Apim-Subscription-Key", "X-RapidAPI-Key", "X-MBX-APIKEY", "apikey", "APIKey", "DD-APPLICATION-KEY", "X-Functions-Key"),
+                *("accessToken", "idToken", "x-api-token", "tokenValue", "jwt", "id_jwt", "client_assertion", "credentials", "sig", "X-Hub-Signature-256"),
+                *("currentPassword", "password_confirmation", "passwordConfirm", "password2", "api_keys", "user[password]", "passwd", "pwd", "pass", "passphrase", "passcode"),
+            )
+        ),
+        *(
+            (name, False)
+            for name in (
+                # A place in a list of results, or a count.
+                *(
+                    "nextPageToken",
+                    "page_token",
+                    "NextToken",
+                    "continuationToken",
+                    "pagination_token",
+                    "nextSyncToken",
+                    "$skiptoken",
+                    "$deltatoken",
+                    "nextpagetoken",
+                    "x-next-token",
+                ),
+                *("max_tokens", "maxToken", "minToken", "tokens"),
+                # What is said about a secret, not the secret.
+                *(
+                    "token_type",
+                    "tokenExpiry",
+                    "password_hint",
+                    "secretName",
+                    "X-Amz-SignedHeaders",
+                    "signature_version",
+                    "accessKeyId",
+                    "credential_id",
+                    "assertions",
+                    "signatures",
+                ),
+                # Other keys, and words that merely end alike.
+                *("key", "public_key", "Idempotency-Key", "Sec-WebSocket-Key", "sort_key", "monkey", "bypass", "design", "laptop", "code", "email"),
+            )
+        ),
+    ],
+)
+def test_names_that_say_secret(name, secret):
+    """A name's own words tell a secret no redaction list names, however it
+    is cased or joined; what is said about one, and a page's token, stay as
+    recorded."""
+    result = build_scenario([RecordedRequest("GET", f"https://x.test/a?{name}=v")], description="t")
+    assert [entry.what for entry in result.placeholders] == ([f"query parameter {name!r}"] if secret else [])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param('{"callback":"https://app.test/cb?token=t1"}', id="json"),
+        pytest.param('{"a":1,"a":"https://app.test/cb?a=1&token=t1"}', id="json-with-a-duplicate-member"),
+        pytest.param('<req><auth token="t1"/></req>', id="xml"),
+    ],
+)
+def test_a_body_that_is_no_form_is_sent_as_recorded(text):
+    """curl's -d sends any text under the form type. Read as fields, text with
+    a `token=` in it had all that follows taken for the value, its quotes and
+    braces URL-encoded as it was sent."""
+    form = [("Content-Type", "application/x-www-form-urlencoded")]
+    result = build_scenario([RecordedRequest("POST", "https://x.test/a", headers=form, body=TextData(text))], description="t")
+    assert result.scenario["stages"][0]["request"]["body"] == {"text": text}
 
 
 # --- reference keys ---

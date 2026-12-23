@@ -22,12 +22,13 @@ them in the scenario dialect, one stage each, in order:
 - Basic and Bearer credentials become the ``basic`` and ``bearer`` auth
   shorthands, the scenario's ``auth`` when every request carries the same.
 
-No secret is written: an Authorization value, a password, the cookies, and a
-header, query parameter, form field or JSON member that the redaction rules
-hide (`redaction.DEFAULT_REDACTION`) become ``{{ name }}`` placeholders, each
+What is known for a secret is not written: an Authorization value, a password,
+the cookies, and a header, query parameter, form field or JSON member that the
+redaction rules hide (`redaction.DEFAULT_REDACTION`) or whose name says it is
+one (`_ImportRedaction`) become ``{{ name }}`` placeholders, each
 a scenario ``vars`` entry read from the environment (``{{ env('NAME') }}``,
 the docs' way of passing a secret), and each a whole value where it can be,
-so that one left unset fails the stage rather than send the text ``None``.
+so that one left unset fails the stage naming the field.
 Inside text kept as written (a query in the URL, a body sent as text), a
 placeholder is a call that fails the stage too (``{{ quote(name) }}``), or
 sends ``null`` as a JSON body member does (``{{ json_dumps(name) }}``).
@@ -56,7 +57,7 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit
 
 from pydantic import ValidationError
@@ -341,11 +342,12 @@ def _joined_text(pieces: list[tuple[str, str | None]], separator: str) -> str:
 def _var_name(base: str) -> str:
     """``base`` as a variable name a template can read: lowercase words
     joined by ``_``, never a keyword, a built-in's name or ``response``,
-    which would shadow what the engine provides."""
+    which would shadow what the engine provides, nor one whose environment
+    variable the shell sets itself (``PWD``, ``OLDPWD``: a directory)."""
     name = _NAME_WORD.sub("_", base).strip("_").lower() or "secret"
     if name[0].isdigit():
         name = f"v_{name}"
-    if keyword.iskeyword(name) or keyword.issoftkeyword(name) or name in TEMPLATE_BUILTINS or name == "response":
+    if keyword.iskeyword(name) or keyword.issoftkeyword(name) or name in TEMPLATE_BUILTINS or name in ("response", "pwd", "oldpwd"):
         name = f"{name}_value"
     return name
 
@@ -431,11 +433,54 @@ def _header_name(name: str) -> str:
     return name[:2].upper() + name[2:] if name in REF_KEYS else name
 
 
+# What the last words of a name that says it holds a secret are, the name
+# lowercased and its separators dropped, so that ``X-Vault-Token``,
+# ``refreshToken`` and ``user[password_confirmation]`` read alike. A token
+# that marks a place in a list of results (``nextPageToken``) or counts them
+# (``max_token``) is none (`_PLACE_TOKEN`), nor is what a name says about a
+# secret (``token_type``, ``accessKeyId``). ``key`` alone says nothing.
+_SECRET_NAME = re.compile(
+    r"(?:token|passwd|pwd|passphrase|passcode|authorization|signature|assertion|jwt|otp"
+    r"|(?:secret|password|credential|(?:api|access|private|secret|subscription|auth|application|signing|encryption|master|functions)key)s?"
+    r"|^(?:user|login)?pass|^sig"
+    r")(?:confirm(?:ation)?|repeat|again|value|new|old)?\d*$"
+)
+# The names of a place or a count, read as written: the word before ``token``
+# starts one of its own, as it does not in ``adminToken`` or ``garmin_token``.
+_PLACE_TOKEN = re.compile(
+    r"(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z]))"
+    r"(?i:(?:next)?page|next|prev|previous|continuation|pagination|cursor|skip|delta|sync|max|min)[^A-Za-z0-9]*(?i:token)[^A-Za-z]*$"
+)
+
+
+class _ImportRedaction(Redaction):
+    """The redaction rules an import leaves secrets out by: the listed names,
+    and any whose own words say secret (`_SECRET_NAME`).
+
+    Wider than what a report hides, since the scenario is a file to commit,
+    and a value taken for a secret wrongly costs a variable to set, which the
+    import lists. A report hiding by guess would hide data its reader needs."""
+
+    __slots__ = ()
+
+    @override
+    def redacts_header(self, name: str) -> bool:
+        return super().redacts_header(name) or _names_secret(name)
+
+    @override
+    def redacts_query_param(self, name: str) -> bool:
+        return super().redacts_query_param(name) or _names_secret(name)
+
+
+def _names_secret(name: str) -> bool:
+    return _PLACE_TOKEN.search(name) is None and _SECRET_NAME.search(re.sub(r"[^a-z0-9]", "", name.lower())) is not None
+
+
 class _Builder:
     """One import's state: the placeholders so far, and the files and notes."""
 
     def __init__(self, redaction: Redaction) -> None:
-        self.redaction = redaction
+        self.redaction = _ImportRedaction(redaction.headers, redaction.query_params)
         # By (the name it was found under, value): one secret every stage
         # sends is one placeholder, and so is each name's value a redacted
         # source hid, which is `[REDACTED]` for every secret alike.
@@ -770,6 +815,13 @@ class _Builder:
                         )
                         return {"text": self.json_text(text, value, stage)}, False
                 if media == _FORM:
+                    # What curl's -d sends is typed so whatever it is: JSON or
+                    # XML is no form, and an `=` in it separates no field.
+                    value = _loads_json(text)
+                    if isinstance(value, dict | list) and _json_shape(value)[0] <= _MAX_JSON_DEPTH:
+                        return {"text": self.json_text(text, value, stage)}, False
+                    if text.lstrip().startswith(("{", "[", "<")):
+                        return {"text": escape(text)}, False
                     if (pairs := _form_pairs(text)) is not None and _mappable([name for name, _ in pairs]) and not self.any_secret(pairs):
                         return {"form": _grouped([(name, escape(value)) for name, value in pairs])}, exact == _FORM
                     # Text sent as a form that no form body sends as it was
@@ -841,10 +893,9 @@ class _Builder:
             auth = self.credentials("digest" if recorded.digest else "basic", user, password, stage)
 
         if cookies:
-            # One placeholder for the whole header, not one per cookie: an
-            # unset variable renders None, which fails the stage for a whole
-            # template and would be sent as the text `None` inside a longer
-            # one, where the report's redaction hides it.
+            # One placeholder for the whole header, not one per cookie: a
+            # browser's session is one value to paste, and an unset variable,
+            # which renders None, then fails the stage naming the header.
             names = ", ".join(dict.fromkeys(name or "a nameless cookie" for name, _ in cookies))
             value = "; ".join(f"{name}={cookie}" if name else cookie for name, cookie in cookies)
             headers.append(("Cookie", self.secret("cookie", value, f"the cookies {names}", stage), False))
