@@ -286,7 +286,7 @@
                 }
               ],
               "title": "Timeout",
-              "description": "Timeout in seconds for requests that do not set request.timeout."
+              "description": "Seconds each wait may take, not the whole request, for requests that do not set request.timeout."
             },
             "follow_redirects": {
               "anyOf": [
@@ -2849,7 +2849,7 @@
                 }
               ],
               "title": "Timeout",
-              "description": "Request timeout in seconds. Not set, client.timeout applies (30 by default)."
+              "description": "Seconds each wait may take (to connect, to send, for more of the response), not the whole request. Not set, client.timeout applies (30 by default)."
             },
             "allow_redirects": {
               "anyOf": [

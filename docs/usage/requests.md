@@ -23,7 +23,7 @@
 | `headers` | object | `{}` | Request headers (over `client.headers`) |
 | `body` | object | `null` | Request body configuration |
 | `auth` | object/string/`false` | `null` | [Authentication](#authentication) over the scenario's: `basic`, `digest`, `bearer` or a user function; `false` for none |
-| `timeout` | number | `client.timeout` (`30.0`) | Request timeout in seconds |
+| `timeout` | number | `client.timeout` (`30.0`) | Seconds each wait may take, [not the whole request](#timeout-and-redirects) |
 | `allow_redirects` | boolean | `client.follow_redirects` (`true`) | Follow redirects |
 
 The defaults of `params`, `headers`, `timeout` and `allow_redirects` come from the scenario's
@@ -641,6 +641,12 @@ for writing an `httpx.Auth`.
     }
 }
 ```
+
+`timeout` limits each wait on its own: for a connection, for the server to take the next part of
+the request, and for the next part of the response. It does not limit the whole request, so a
+response that keeps arriving a little at a time can take longer, and one that never ends is never
+timed out. To fail a stage whose response took too long, check the time once it is in:
+`"verify": {"expressions": ["{{ response.elapsed_ms < 5000 }}"]}`.
 
 A stage that sets neither takes the scenario's `client.timeout` (30 seconds unless set) and
 `client.follow_redirects` (`true` unless set), and a stage's own value wins even where it equals

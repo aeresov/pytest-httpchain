@@ -86,35 +86,57 @@ Markers, fixtures, parametrization, and other plugins work as expected. You're n
 
 ## Quick Example
 
+Save this as `test_pypi.http.json`. It asks PyPI's public API for a project's latest version, then looks that version up:
+
 ```json
 {
+    "client": {
+        "base_url": "https://pypi.org/pypi"
+    },
     "substitutions": [
-        {"vars": {"user_id": 1}}
+        {"vars": {"project": "httpx"}}
     ],
-    "stages": {
-        "get_user": {
+    "stages": [
+        {
+            "name": "find the latest version",
             "request": {
-                "url": "https://api.example.com/users/{{ user_id }}"
+                "url": "/{{ project }}/json"
             },
             "response": [
                 {"verify": {"status": 200}},
-                {"save": {"jmespath": {"user_name": "name"}}}
+                {"save": {"jmespath": {"latest": "info.version"}}}
             ]
         },
-        "update_user": {
+        {
+            "name": "look that version up",
             "request": {
-                "url": "https://api.example.com/users/{{ user_id }}",
-                "method": "PUT",
-                "body": {
-                    "json": {"name": "{{ user_name }}_updated"}
-                }
+                "url": "/{{ project }}/{{ latest }}/json"
             },
             "response": [
-                {"verify": {"status": 200}}
+                {
+                    "verify": {
+                        "status": 200,
+                        "jmespath": {
+                            "info.name": "{{ project }}",
+                            "info.version": "{{ latest }}"
+                        }
+                    }
+                }
             ]
         }
-    }
+    ]
 }
+```
+
+Run it with pytest, like any other test:
+
+```bash
+pytest test_pypi.http.json -v
+```
+
+```text
+test_pypi.http.json::pypi::test 0 - find the latest version PASSED       [ 50%]
+test_pypi.http.json::pypi::test 1 - look that version up PASSED          [100%]
 ```
 
 ## Installation

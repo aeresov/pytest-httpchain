@@ -276,8 +276,9 @@ Or specify a custom CA bundle:
 
 ### Timeout Errors
 
-Increase the timeout for slow endpoints (or for every stage of a scenario, with
-[`client.timeout`](usage/scenarios.md#client-configuration)):
+The server let more than `timeout` seconds pass without sending anything, or could not be
+connected to in that time. Increase the timeout for slow endpoints (or for every stage of a
+scenario, with [`client.timeout`](usage/scenarios.md#client-configuration)):
 
 ```json
 {
@@ -287,6 +288,9 @@ Increase the timeout for slow endpoints (or for every stage of a scenario, with
     }
 }
 ```
+
+A stage that hangs without timing out receives a response that keeps arriving: the timeout limits
+[each wait, not the whole request](usage/requests.md#timeout-and-redirects).
 
 ## Connection Stages
 

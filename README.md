@@ -84,7 +84,70 @@ Markers, fixtures, parametrization, and other plugins work as expected. You're n
 
 ## Quick Start
 
-Create a JSON test file named like `test_<name>.<suffix>.json` (default suffix is `http`):
+Install the plugin (it needs Python 3.13 or newer):
+
+```bash
+pip install pytest-httpchain
+```
+
+Create a JSON test file named like `test_<name>.<suffix>.json` (default suffix is `http`). This one, `test_pypi.http.json`, asks PyPI's public API for a project's latest version, then looks that version up:
+
+```json
+{
+    "client": {
+        "base_url": "https://pypi.org/pypi"
+    },
+    "substitutions": [
+        {"vars": {"project": "httpx"}}
+    ],
+    "stages": [
+        {
+            "name": "find the latest version",
+            "request": {
+                "url": "/{{ project }}/json"
+            },
+            "response": [
+                {"verify": {"status": 200}},
+                {"save": {"jmespath": {"latest": "info.version"}}}
+            ]
+        },
+        {
+            "name": "look that version up",
+            "request": {
+                "url": "/{{ project }}/{{ latest }}/json"
+            },
+            "response": [
+                {
+                    "verify": {
+                        "status": 200,
+                        "jmespath": {
+                            "info.name": "{{ project }}",
+                            "info.version": "{{ latest }}"
+                        }
+                    }
+                }
+            ]
+        }
+    ]
+}
+```
+
+Run it with pytest, like any other test:
+
+```bash
+pytest test_pypi.http.json -v
+```
+
+```text
+test_pypi.http.json::pypi::test 0 - find the latest version PASSED       [ 50%]
+test_pypi.http.json::pypi::test 1 - look that version up PASSED          [100%]
+```
+
+The first stage saves `latest` from the response, and the second one uses it in its URL and its checks. If the first stage fails, the second is skipped.
+
+### A longer example
+
+Stages can also send a body, and clean up after the others. `api.example.com` stands for your own API here:
 
 ```json
 {
@@ -144,7 +207,14 @@ Create a JSON test file named like `test_<name>.<suffix>.json` (default suffix i
             "request": {
                 "url": "/cleanup",
                 "method": "POST"
-            }
+            },
+            "response": [
+                {
+                    "verify": {
+                        "status": 200
+                    }
+                }
+            ]
         }
     }
 }
@@ -245,7 +315,7 @@ The hosted schema at the unversioned URL tracks the `main` branch (it is redeplo
 
 ```json
 {
-    "$schema": "https://aeresov.github.io/pytest-httpchain/schema/v0.14.0/scenario.schema.json"
+    "$schema": "https://aeresov.github.io/pytest-httpchain/schema/v0.23.0/scenario.schema.json"
 }
 ```
 

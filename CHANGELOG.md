@@ -72,6 +72,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A pytest-xdist mode that splits a chain (`--dist=worksteal`, `load`, `each`) is refused only when
   the run is distributed. Set in a project's `addopts` for its runs with `-n`, it refused every
   multi-stage scenario of a run without.
+- Docs: `timeout` was described as the whole request's limit. It limits each wait (to connect, to
+  send, for more of the response), so a response that keeps arriving can take longer: see
+  [Timeout and Redirects](https://aeresov.github.io/pytest-httpchain/usage/requests/#timeout-and-redirects).
+  The README's Quick Start runs as written, against PyPI's public API.
 
 ## [0.22.0] - 2026-11-21
 

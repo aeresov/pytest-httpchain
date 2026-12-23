@@ -395,7 +395,7 @@ The options that shape the request are mapped as curl would send it:
 | `-A`/`--user-agent`, `-e`/`--referer`, `-b`/`--cookie` | the `User-Agent`, `Referer` and `Cookie` headers; `-A ''`, which removes curl's `User-Agent`, writes none (httpx sends its own); a `Cookie` header given with `-H` replaces `-b`'s cookies, as curl sends it, with a warning |
 | `-L`/`--location` | redirects followed; without it, as with curl, they are not (`client.follow_redirects: false`, and `allow_redirects: true` on the requests that had `-L`) |
 | `-k`/`--insecure` | `ssl.verify: false`, which is the scenario's: for every request, with a note when only some had `-k` |
-| `-m`/`--max-time` | `timeout`, the client's when every request has the same; `-m 0`, curl's no limit, which a scenario has no setting for, is ignored with a warning (the client's 30 seconds apply) |
+| `-m`/`--max-time` | `timeout`, the client's when every request has the same: the nearest setting, though curl limits the whole transfer and a scenario [each wait](usage/requests.md#timeout-and-redirects); `-m 0`, curl's no limit, which a scenario has no setting for, is ignored with a warning (the client's 30 seconds apply) |
 
 Options that change only curl's own output or connection are ignored without a
 word: `-s`, `-S`, `-v`, `-i`, `-f`, `-O`, `-w`, `-D`, `--trace`,
