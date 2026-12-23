@@ -1952,6 +1952,7 @@ class Carrier:
             try:
                 bindings = connection_bindings(**bound)
                 reserved = {name: what for name, what in _CONNECTION_RESERVED.items() if name in bindings}
+                subject = replace(subject, others=tuple(other for other in (record.connected, record.sent, record.sent_return) if other is not None))
                 saved_context = cls._run_response_steps(stage, iter_context, subject, functools.partial(connection_step_context, bindings=bindings), reserved)
             except (TemplatesError, ValidationError) as e:
                 raise StageExecutionError(str(e)) from e

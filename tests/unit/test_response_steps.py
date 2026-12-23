@@ -1806,6 +1806,37 @@ def test_verify_function_that_fails_is_named_as_the_scenario_names_it():
     assert str(_failure({"user_functions": [f"{HELPERS}:returns_false"]})) == f"Function '{HELPERS}:returns_false' verification failed"
 
 
+@pytest.mark.parametrize(
+    ("subject", "function"),
+    [
+        pytest.param(httpx.Response(200, json={"access_token": "s3cret"}), "quotes_the_token", id="response"),
+        pytest.param(MessageSubject({"access_token": "s3cret"}), "quotes_the_message_s_token", id="message"),
+        pytest.param(MessageSubject({"access_token": "s3cret", "id": 1}, others=({"password": "s3cret"},)), "quotes_the_message_s_token", id="message-and-others"),
+    ],
+)
+class TestExceptionThatQuotesASecret:
+    """The text is the function's, so it is searched for the values the
+    body's redacted copy hides."""
+
+    def test_verify(self, subject, function):
+        name = f"{HELPERS}:{function}"
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"user_functions": [name]}), subject)
+        assert str(failure.value) == f"Error calling user function '{name}': Error calling function '{name}': got '[REDACTED]'"
+
+    def test_listed(self, subject, function):
+        name = f"{HELPERS}:{function}"
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"user_functions": [name, name]}), subject)
+        assert "s3cret" not in str(failure.value)
+
+    def test_save(self, subject, function):
+        name = f"{HELPERS}:{function}"
+        with pytest.raises(SaveError) as failure:
+            process_save(UserFunctionsSave.model_validate({"user_functions": [name]}), subject, ChainMap())
+        assert str(failure.value) == f"Error calling user function '{name}': Error calling function '{name}': got '[REDACTED]'"
+
+
 class TestRender:
     """``render`` renders the step's values (the carrier renders templates),
     once, before the first check runs, given each where it is declared: a

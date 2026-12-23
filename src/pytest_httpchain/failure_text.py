@@ -8,22 +8,26 @@ another text or reversed, and hides a role ``admin`` because a password is
 results have in common is shown (`compared`): a value is right or hidden,
 never wrong.
 
+The text of an exception a user function raises is none of the plugin's, and can
+only be searched (`BodyView.exception_text`), for the values the copies hide.
+
 The copy is made when the first message asks for it: a step whose checks pass
 makes none.
 """
 
 import functools
 import json
-from collections.abc import Mapping
+import re
+from collections.abc import Iterator, Mapping
 from typing import Any, NamedTuple, Self
 
 import httpx
 import jmespath
 import jsonschema
 
-from pytest_httpchain.body_redaction import BodyCopy, copy_body, redacted_value
+from pytest_httpchain.body_redaction import BodyCopy, copy_body, redacted_value, shown_part, split_multipart
 from pytest_httpchain.redaction import REDACTED, SHOWN_BYTES, Redaction, cut, shown_bytes
-from pytest_httpchain.utils import response_text
+from pytest_httpchain.utils import request_content, response_text
 from pytest_httpchain.wire_codec import ResponseCodec, selected_codec, unpack_msgpack
 
 # What evaluating a JMESPath expression, compiled at validation, raises on
@@ -113,6 +117,135 @@ def _fits(shown: str, real: str) -> bool:
     return at <= len(real) - len(last)
 
 
+# A secret of fewer characters is searched for in quotes alone: bare, it is as
+# likely a word of the text's own. A number is one of four digits or more.
+_MIN_BARE = 12
+_MIN_NUMBER = 4
+
+# A number standing alone: no part of a longer one, of a name or a version.
+_NUMBER = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?!\w|\.\d)")
+
+# How many characters of a form `replace_all` looks it up by: no form is
+# shorter than a quoted character.
+_HEAD = 3
+
+
+def replace_all(text: str, forms: Mapping[str, str]) -> str:
+    """``text`` with each key of ``forms``, of three characters or more,
+    replaced by its value, the longest at each place, in one pass: a body can
+    hold thousands of secrets, each written several ways."""
+    sizes: dict[str, set[int]] = {}
+    for form in forms:
+        sizes.setdefault(form[:_HEAD], set()).add(len(form))
+    longest_first = {head: sorted(lengths, reverse=True) for head, lengths in sizes.items()}
+    pieces: list[str] = []
+    last = at = 0
+    while at <= len(text) - _HEAD:
+        for size in longest_first.get(text[at : at + _HEAD], ()):
+            if (shown := forms.get(text[at : at + size])) is not None:
+                pieces += (text[last:at], shown)
+                last = at = at + size
+                break
+        else:
+            at += 1
+    return "".join(pieces) + text[last:]
+
+
+class _Search:
+    """What to look for in a text that may quote a body, and what each shows
+    as: whole bodies, then the values hidden in them as a text may write
+    them."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._whole: dict[str, str] = {}
+        self._forms: dict[str, str] = {}
+        self._numbers: set[str] = set()
+
+    def may_hold(self, size: int) -> bool:
+        """Whether the text is long enough to quote ``size`` bytes: a
+        character is four at most."""
+        return size <= 4 * len(self._text)
+
+    def body(self, copy: BodyCopy, content: bytes, encoding: str) -> None:
+        """A body and its copy: whole, as text and as ``repr()`` writes that
+        or the bytes, and each value the copy hides."""
+        if not copy.changes:
+            return
+        if self.may_hold(len(content)):
+            real, shown = content.decode(encoding, "replace"), copy.content.decode(encoding, "replace")
+            self._whole |= {real: shown, repr(real): repr(shown), repr(content): repr(copy.content)}
+        for value, shown in copy.changes:
+            self.value(value, shown)
+        for written, shown in copy.written:
+            self._written(written, shown)
+
+    def value(self, value: Any, shown: str = REDACTED) -> None:
+        """A hidden value, as JSON and ``repr()`` write it: a string in
+        quotes, and a long one without them too."""
+        if isinstance(value, str):
+            for quoted, quoted_shown in (
+                (json.dumps(value), json.dumps(shown)),
+                (json.dumps(value, ensure_ascii=False), json.dumps(shown, ensure_ascii=False)),
+                (repr(value), repr(shown)),
+            ):
+                self.form(quoted, quoted_shown)
+                if len(value) >= _MIN_BARE:
+                    self.form(quoted[1:-1], quoted_shown[1:-1])
+            if len(value) >= _MIN_BARE:
+                self.form(value, shown)
+        elif isinstance(value, bytes):
+            self.form(shown_bytes(value), REDACTED)
+            self.form(repr(value), repr(REDACTED))
+        elif isinstance(value, int | float) and len(number := json.dumps(value)) >= _MIN_NUMBER:
+            self._numbers.add(number)
+
+    def _written(self, written: str, shown: str) -> None:
+        """A hidden string as the body itself writes it, which a part cut from
+        the body holds: a JSON string's own escapes, a form's encoding."""
+        ways = [(written, shown)] if written.startswith('"') else []
+        if len(written) >= _MIN_BARE:
+            ways.append((written.strip('"'), shown.strip('"')))
+        for way, way_shown in ways:
+            self.form(way, way_shown)
+            # Inside the repr() of a longer text, or of its bytes. The quote
+            # is what a JSON body always holds: with it, repr() writes the
+            # text between single ones.
+            self.form(repr('"' + way)[2:-1], repr('"' + way_shown)[2:-1])
+            self.form(repr(b'"' + way.encode("utf-8", "replace"))[3:-1], repr(b'"' + way_shown.encode("utf-8", "replace"))[3:-1])
+
+    def form(self, form: str, shown: str) -> None:
+        """Look for ``form``, to show as ``shown``. Of two ways to show it,
+        the one that shows less."""
+        if len(form) >= _HEAD and len(shown) <= len(self._forms.get(form, shown)):
+            self._forms[form] = shown
+
+    def shown(self) -> str:
+        """The text, with what was looked for replaced: whole bodies first,
+        then values in what is left between them, as nothing put in is
+        searched again."""
+        # Not with `replace_all`, which would slice a whole body off the text
+        # at every place that starts like one.
+        pieces: list[tuple[str, bool]] = [(self._text, False)]
+        for real, shown in sorted(self._whole.items(), key=lambda pair: len(pair[0]), reverse=True):
+            pieces = [split for piece in pieces for split in ([piece] if piece[1] else _split(piece[0], real, shown))]
+        return "".join(piece if done else self._values_replaced(piece) for piece, done in pieces)
+
+    def _values_replaced(self, text: str) -> str:
+        text = replace_all(text, self._forms) if self._forms else text
+        return _NUMBER.sub(lambda found: REDACTED if found[0] in self._numbers else found[0], text) if self._numbers else text
+
+
+def _split(text: str, real: str, shown: str) -> Iterator[tuple[str, bool]]:
+    """``text`` around each ``real``, and ``shown`` in its place, with whether
+    each piece is done."""
+    first, *rest = text.split(real)
+    yield first, False
+    for piece in rest:
+        yield shown, True
+        yield piece, False
+
+
 # The schema rules whose sentence, as jsonschema words it, quotes nothing but
 # the names of properties.
 _NAMING_RULES = frozenset({"required", "dependentRequired", "additionalProperties", "unevaluatedProperties"})
@@ -123,11 +256,12 @@ class BodyView:
     of a connection stage's message. With message keys switched off,
     everything."""
 
-    def __init__(self, redaction: Redaction, *, response: httpx.Response | None = None, codec: ResponseCodec = "auto", message: Any = None) -> None:
+    def __init__(self, redaction: Redaction, *, response: httpx.Response | None = None, codec: ResponseCodec = "auto", message: Any = None, others: tuple[Any, ...] = ()) -> None:
         self._redaction = redaction
         self._response = response
         self._codec = codec
         self._message = message
+        self._others = others
 
     @classmethod
     def of_response(cls, response: httpx.Response, redaction: Redaction, codec: ResponseCodec = "auto") -> Self:
@@ -135,10 +269,11 @@ class BodyView:
         return cls(redaction, response=response, codec=codec)
 
     @classmethod
-    def of_message(cls, message: Any, redaction: Redaction) -> Self:
+    def of_message(cls, message: Any, redaction: Redaction, others: tuple[Any, ...] = ()) -> Self:
         """A connection stage's ``message``, by the rules of one
-        (`Redaction.message`), but that a boolean is shown."""
-        return cls(redaction, message=message)
+        (`Redaction.message`), but that a boolean is shown. ``others`` are the
+        attempt's other messages, which an exception may quote."""
+        return cls(redaction, message=message, others=others)
 
     @functools.cached_property
     def _body_copy(self) -> BodyCopy:
@@ -232,6 +367,49 @@ class BodyView:
             real, shown = error.instance, Shown(error.instance, False)
         value = REDACTED if shown.hidden and shown.value == REDACTED else _shown(shown.value)
         return f"{sentence}, at {error.json_path}\nValue ({json_type(real)}): {value}"
+
+    def exception_text(self, text: str) -> str:
+        """The text of an exception a user function raised over the body, or
+        the message, as it may be shown: with each value hidden in it, in a
+        request that led to the response, or in the attempt's other messages,
+        replaced where the text quotes it, and the URLs of the requests and
+        redirects without their credentials."""
+        search = _Search(text)
+        if self._response is None:
+            for secret in self._redaction.message_secrets((self._message, *self._others)):
+                search.value(secret)
+            return search.shown()
+        for response in (*self._response.history, self._response):
+            urls = [response.headers.get("location", "")]
+            try:
+                request = response.request
+            except RuntimeError:
+                pass  # built by hand: it answers none
+            else:
+                urls.append(str(request.url))
+                self._search_request(request, search)
+            for url in urls:
+                if (shown := self._redaction.url(url)) != url:
+                    search.form(url, shown)
+        search.body(self._body_copy, self._response.content, self._response.encoding or "utf-8")
+        return search.shown()
+
+    def _search_request(self, request: httpx.Request, search: _Search) -> None:
+        content, content_type = request_content(request), request.headers.get("content-type", "")
+        if not content or not self._redaction.message_keys:
+            return
+        if not search.may_hold(len(content)) and (multipart := split_multipart(content, content_type)) is not None:
+            # An upload, which the text cannot quote whole, is not copied for
+            # the short fields beside its files.
+            for part in multipart[1]:
+                if search.may_hold(part.end - part.start) and (shown := shown_part(content, part, self._redaction)) is not None:
+                    real = content[part.start : part.end]
+                    try:
+                        search.value(real.decode(), shown)
+                    except UnicodeDecodeError:
+                        search.value(real, shown)
+            return
+        search.body(copy_body(content, content_type, self._redaction), content, "utf-8")
 
     def _says_secret(self, value: Any) -> bool:
         """Whether anything in a value names a secret, as a key or as a string

@@ -1,11 +1,17 @@
 """What a failure message may show of a body: `pytest_httpchain.failure_text`."""
 
+import json
 import math
+import time
+import tracemalloc
 from typing import Any
 
+import httpx
+import msgpack
 import pytest
 
-from pytest_httpchain.failure_text import Shown, compared
+from pytest_httpchain.failure_text import BodyView, Shown, compared, replace_all
+from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION
 from pytest_httpchain.redaction import REDACTED as R
 
 
@@ -76,3 +82,165 @@ def test_many_hidden_parts_finish():
     """No regular expression's job: one tries every way to split the text."""
     assert compared("ab" * 5_000 + "c", f"{R}b" * 5_000) == Shown(R, True)
     assert compared("ab" * 5_000, f"{R}b" * 5_000) == Shown(f"{R}b" * 5_000, True)
+
+
+_FORM = {"content-type": "application/x-www-form-urlencoded"}
+_LOGIN = httpx.Request("POST", "https://x.test/login?token=q-secret", headers=_FORM, content=b"user=u&password=p1")
+_TOKENS = httpx.Response(200, json={"access_token": "s3cret", "refresh_token": "s3cret-refresh-1", "id_token": "s3cret-refresh-10", "otp": 4711, "id": 1234}, request=_LOGIN)
+_COPY = f'{{"access_token":"{R}","refresh_token":"{R}","id_token":"{R}","otp":"{R}","id":1234}}'
+
+
+def _exception_text(text: str, response: httpx.Response = _TOKENS) -> str:
+    return BodyView.of_response(response, DEFAULT_REDACTION).exception_text(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        pytest.param(f"bad: {_TOKENS.text}", f"bad: {_COPY}", id="body"),
+        pytest.param(f"bad: {_TOKENS.text!r}", f"bad: {_COPY!r}", id="repr-of-the-body"),
+        pytest.param(f"bad: {_TOKENS.content!r}!", f"bad: {_COPY.encode()!r}!", id="repr-of-its-bytes"),
+        pytest.param(f"{_TOKENS.text} or {_TOKENS.text}", f"{_COPY} or {_COPY}", id="body-twice"),
+        pytest.param("got 's3cret'", f"got '{R}'", id="quoted"),
+        pytest.param('got "s3cret"', f'got "{R}"', id="quoted-as-json"),
+        pytest.param("got b's3cret'", f"got b'{R}'", id="quoted-as-bytes"),
+        # As likely an equal word of the text's own.
+        pytest.param("got s3cret", "got s3cret", id="short-and-bare"),
+        pytest.param("got s3cret-refresh-1!", f"got {R}!", id="long-and-bare"),
+        # Not the shorter one, with a 0 after it.
+        pytest.param("got s3cret-refresh-10", f"got {R}", id="starts-as-another"),
+        pytest.param("code 4711, 47110", f"code {R}, 47110", id="number"),
+        pytest.param("got 4711.", f"got {R}.", id="number-ending-a-sentence"),
+        pytest.param("got 4711.5, 1.4711, x4711, 1234", "got 4711.5, 1.4711, x4711, 1234", id="other-numbers"),
+        pytest.param("sent user=u&password=p1", f"sent user=u&password={R}", id="request-body"),
+        pytest.param("POST https://x.test/login?token=q-secret", f"POST https://x.test/login?token={R}", id="request-url"),
+        pytest.param("no secret in here", "no secret in here", id="nothing"),
+        pytest.param("", "", id="empty"),
+    ],
+)
+def test_exception_text(text, shown):
+    assert _exception_text(text) == shown
+
+
+def test_exception_text_searches_redirected_requests():
+    moved = httpx.Response(302, headers={"location": "/home"}, request=_LOGIN)
+    home = httpx.Response(200, json={"id": 1}, request=httpx.Request("GET", "https://x.test/home"), history=[moved])
+    assert _exception_text("sent 'p1' to https://x.test/login?token=q-secret", home) == f"sent '{R}' to https://x.test/login?token={R}"
+
+
+@pytest.mark.parametrize("response", [httpx.Response(200, json={"token": "s3cret"}), httpx.Response(204)], ids=["body", "empty"])
+def test_exception_text_without_a_request(response):
+    assert _exception_text("got 'x'", response) == "got 'x'"
+
+
+@pytest.mark.parametrize(
+    ("message", "others", "text", "shown"),
+    [
+        pytest.param({"id": 1}, ({"token": "s3cret"},), "got 's3cret'", f"got '{R}'", id="other-message"),
+        pytest.param({"id": 1}, ({"token": "s3cret-pw-123456"},), "t=s3cret-pw-123456", f"t={R}", id="long-and-bare"),
+        pytest.param({"token": 47110, "raw": {"key": b"\x01", "api_key": b"\x01\x02"}}, (), "got 47110, b'\\x01\\x02', 0x0102", f"got {R}, {R!r}, {R}", id="taken-message"),
+        pytest.param({"secret": True}, (), "got True", "got True", id="boolean"),
+    ],
+)
+def test_exception_text_of_a_message(message, others, text, shown):
+    assert BodyView.of_message(message, DEFAULT_REDACTION, others=others).exception_text(text) == shown
+
+
+def test_exception_text_of_other_bodies():
+    packed = httpx.Response(200, headers={"content-type": "application/msgpack"}, content=msgpack.packb({"token": "s3cret", "api_key": b"\x01\x01"}))
+    assert _exception_text("got 's3cret' and b'\\x01\\x01'", packed) == f"got '{R}' and '{R}'"
+
+    def answered(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, request=request)
+
+    form = httpx.Request("POST", "https://x.test/", headers=_FORM, content=b"password=p%40ss")
+    assert _exception_text("got 'p@ss'", answered(form)) == f"got '{R}'"
+
+    multipart = httpx.Request("POST", "https://x.test/", data={"password": "p1", "id": "7"}, files={"f": b"text"})
+    content = multipart.read()
+    assert _exception_text("got 'p1'", answered(multipart)) == f"got '{R}'"
+    assert _exception_text(f"sent {content!r}", answered(multipart)) == f"sent {content.replace(b'p1', R.encode())!r}"
+
+
+@pytest.mark.parametrize("quoted", [str, repr, lambda text: repr(text.encode())], ids=["text", "repr", "repr-of-bytes"])
+def test_exception_text_of_part_of_a_body(quoted):
+    """What a function cuts from a body holds its secrets as the body writes
+    them, not as they are parsed."""
+    body = '{"access_token":"s3cret\\/K9+abc\\/def123","password":"p\\/1","items":[' + "0," * 200 + "0]}"
+    shown = _exception_text(quoted(body[:80]), httpx.Response(200, text=body))
+    assert "s3cret" not in shown
+    assert "def123" not in shown
+    assert "p\\/1" not in shown
+    assert "p\\\\/1" not in shown
+    assert shown.count(R) == 2
+
+    form = "password=s3cret%2FK9%2Babc%2Fdef123&user=" + "u" * 200
+    request = httpx.Request("POST", "https://x.test/", headers=_FORM, content=form.encode())
+    shown = _exception_text(quoted(form[:60]), httpx.Response(200, request=request))
+    assert "s3cret" not in shown
+    assert R in shown
+
+
+def test_exception_text_of_a_redirect():
+    response = httpx.Response(302, headers={"location": "/cb?token=l-secret&page=2"}, request=_LOGIN)
+    with pytest.raises(httpx.HTTPStatusError) as failure:
+        response.raise_for_status()
+    shown = _exception_text(str(failure.value), response)
+    assert f"for url 'https://x.test/login?token={R}'" in shown
+    assert f"Redirect location: '/cb?token={R}&page=2'" in shown
+
+
+def test_exception_text_does_not_copy_an_upload():
+    request = httpx.Request("POST", "https://x.test/", data={"password": "p1"}, files={"file": bytes(16_000_000)})
+    request.read()
+    response = httpx.Response(400, request=request)
+    tracemalloc.start()
+    try:
+        shown = _exception_text("got 'p1'", response)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert shown == f"got '{R}'"
+    assert peak < 4_000_000
+
+
+def test_exception_text_off():
+    text = f"{_TOKENS.text} 's3cret' s3cret-refresh-1 4711 https://x.test/login?token=q-secret"
+    assert BodyView.of_response(_TOKENS, NO_REDACTION).exception_text(text) == text
+    assert BodyView.of_message({"token": "s3cret"}, NO_REDACTION).exception_text("got 's3cret'") == "got 's3cret'"
+
+
+def _tokens() -> tuple[bytes, str, str]:
+    body = [{"id": n, "access_token": f"{n:05}".ljust(50, "x")} for n in range(16_000)]
+    return json.dumps(body).encode(), repr(body), "xxxxx"
+
+
+def _codes() -> tuple[bytes, str, str]:
+    body = {"id": 0, "items": [{"id": n, "otp": 123456} for n in range(60_000)]}
+    return json.dumps(body, separators=(",", ":")).encode(), json.dumps(body), " 123456"
+
+
+@pytest.mark.parametrize("made", [_tokens, _codes])
+def test_search_does_not_grow_with_the_secrets(made):
+    """One pass over the text, not one for each secret: that took 28 s."""
+    content, text, secret = made()
+    started = time.process_time()
+    shown = _exception_text(text, httpx.Response(200, content=content))
+    assert time.process_time() - started < 5
+    assert secret in text
+    assert secret not in shown
+
+
+@pytest.mark.parametrize(
+    ("text", "forms", "replaced"),
+    [
+        pytest.param("abcd abc", {"abc": "1", "abcd": "2"}, "2 1", id="longest-first"),
+        # What is put in is not searched again.
+        pytest.param("abc", {"abc": "abcd", "bcd": "1"}, "abcd", id="once"),
+        pytest.param("xabc", {"abc": "1"}, "x1", id="at-the-end"),
+        pytest.param("ab", {"abc": "1"}, "ab", id="short-text"),
+        pytest.param("abc", {}, "abc", id="no-forms"),
+    ],
+)
+def test_replace_all(text, forms, replaced):
+    assert replace_all(text, forms) == replaced
