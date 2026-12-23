@@ -18,7 +18,7 @@ import httpx
 from pytest_httpchain.body_redaction import MultipartPart, copy_body, shown_part, split_multipart
 from pytest_httpchain.connections import LATE_WINDOW, Arrival, ConnectionExchange, count, dumped_match
 from pytest_httpchain.redaction import DEFAULT_REDACTION, REDACTED, Redaction
-from pytest_httpchain.utils import JSON_PARSE_ERRORS, request_content
+from pytest_httpchain.utils import JSON_PARSE_ERRORS, request_content, response_text
 from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, RESPONSE_CODEC_EXTENSION, is_msgpack_content_type, selected_codec, unpack_msgpack
 
 _MAX_BODY_CHARS = 1000
@@ -157,7 +157,7 @@ def format_response(response: httpx.Response, redaction: Redaction = DEFAULT_RED
             if is_msgpack:
                 body = _msgpack_body(shown, len(response.content))
             else:
-                body = _format_body_text(_response_text(response, shown))
+                body = _format_body_text(response_text(response, shown))
                 if "application/json" in content_type.lower():
                     try:
                         body = _format_encoded(_PRETTY_JSON, json.loads(shown))
@@ -167,11 +167,6 @@ def format_response(response: httpx.Response, redaction: Redaction = DEFAULT_RED
 
     http_version = response.http_version or "HTTP/1.1"
     return _message_lines(f"{http_version} {response.status_code} {response.reason_phrase}", response.headers, body, redaction)
-
-
-def _response_text(response: httpx.Response, shown: bytes) -> str:
-    """``response.text``, of the copy of its body the report shows."""
-    return response.text if shown is response.content else shown.decode(response.encoding or "utf-8", errors="replace")
 
 
 def _msgpack_body(shown: bytes, size: int) -> str:

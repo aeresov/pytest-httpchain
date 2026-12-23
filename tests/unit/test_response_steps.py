@@ -32,7 +32,7 @@ from pytest_httpchain.models import (
 )
 from pytest_httpchain.models.entities import ResponseBody
 from pytest_httpchain.models.types import convert_dict_to_namespace
-from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION
+from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, Redaction
 from pytest_httpchain.rendering import verify_renderer
 from pytest_httpchain.response_steps import (
     MATCH,
@@ -65,6 +65,8 @@ INT_TOO_LONG = httpx.Response(200, content=b'{"a": ' + b"1" * 5000 + b"}")
 # what comes over HTTP stays strict JSON: the server sent a broken body.
 COMMENTED_JSON = httpx.Response(200, content=b'{"a": 1 // c\n}', headers={"content-type": "application/json"})
 TRAILING_COMMA_JSON = httpx.Response(200, content=b'{"a": [1,]}', headers={"content-type": "application/json"})
+# Three parts, the first a JSON object's in base64: what a JWT looks like.
+JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl"
 
 
 def test_msgpack_save_and_verify_preserve_binary_with_content_type_or_override():
@@ -514,6 +516,118 @@ class TestBodySchema:
             process_verify(verify, response)
 
 
+class TestSchemaFailureHidesSecrets:
+    """jsonschema's words quote the value that failed and the schema it
+    failed: where either says a secret, the plugin's own words take their
+    place."""
+
+    @pytest.mark.parametrize(
+        ("schema", "body", "message"),
+        [
+            pytest.param(
+                {"required": ["access_token"]},
+                {"error": "invalid_grant"},
+                '\'access_token\' is a required property, at $\nValue (object): {"error": "invalid_grant"}',
+                id="required",
+            ),
+            pytest.param({"properties": {"token": {"type": "string"}}}, {"token": 5}, "the value does not satisfy 'type', at $.token\nValue (number): [REDACTED]", id="type"),
+            pytest.param(
+                {"type": "array"},
+                {"user": "ann", "token": "s3cret"},
+                'the value does not satisfy \'type\', at $\nValue (object): {"user": "ann", "token": "[REDACTED]"}',
+                id="holds-a-secret",
+            ),
+            pytest.param(
+                {"properties": {"password": {"const": "s3cret-2"}}},
+                {"password": "s3cret"},
+                "the value does not satisfy 'const', at $.password\nValue (string): [REDACTED]",
+                id="secret-in-the-schema",
+            ),
+            pytest.param(
+                {"additionalProperties": False},
+                {"password": "s3cret"},
+                'Additional properties are not allowed (\'password\' was unexpected), at $\nValue (object): {"password": "[REDACTED]"}',
+                id="additional-properties",
+            ),
+            # The value is a property's name, which is no secret.
+            pytest.param(
+                {"propertyNames": {"maxLength": 5}}, {"access_token": "s3cret"}, "'access_token' is too long, at $\nValue (string): \"access_token\"", id="property-names"
+            ),
+            pytest.param(
+                {"properties": {"propertyNames": {"properties": {"token": {"type": "integer"}}}}},
+                {"propertyNames": {"token": "s3cret"}},
+                "the value does not satisfy 'type', at $.propertyNames.token\nValue (string): [REDACTED]",
+                id="a-property-called-property-names",
+            ),
+            # Nothing in "value" says it is a secret: what is beside it does.
+            pytest.param(
+                {"properties": {"value": {"type": "integer"}}},
+                {"name": "DB_PASSWORD", "value": "s3cret"},
+                "the value does not satisfy 'type', at $.value\nValue (string): [REDACTED]",
+                id="labelled-value",
+            ),
+            # jsonschema puts a `false` schema's failure at the parent's path.
+            pytest.param(
+                {"properties": {"token": False}}, {"token": "s3cret"}, 'the value does not satisfy \'false\', at $\nValue (object): {"token": "[REDACTED]"}', id="false-schema"
+            ),
+            pytest.param(
+                {"properties": {"user": {"properties": {"note": False}}}},
+                {"user": {"note": JWT}},
+                'the value does not satisfy \'false\', at $.user\nValue (object): {"note": "[REDACTED]"}',
+                id="false-schema-of-a-jwt",
+            ),
+            # Draft 3's failure is at the property that is missing.
+            pytest.param(
+                {"$schema": "http://json-schema.org/draft-03/schema#", "properties": {"token": {"required": True}}},
+                {"id": 1},
+                "'token' is a required property, at $.token\nValue (object): {\"id\": 1}",
+                id="draft-3-required",
+            ),
+            pytest.param(
+                {"properties": {"reset": {"maxLength": 5}}},
+                {"reset": "https://a.test/r?token=s3cret"},
+                "the value does not satisfy 'maxLength', at $.reset\nValue (string): \"https://a.test/r?token=[REDACTED]\"",
+                id="hidden-in-part",
+            ),
+            pytest.param(
+                {"properties": {"ids": {"items": {"enum": [JWT]}}}}, {"ids": [7]}, "the value does not satisfy 'enum', at $.ids[0]\nValue (number): 7", id="jwt-in-the-schema"
+            ),
+        ],
+    )
+    def test_message(self, schema, body, message):
+        assert str(_failure({"body": {"schema": schema}}, httpx.Response(200, json=body))) == f"Body schema validation failed: {message}"
+
+    def test_msgpack_body_is_read_by_the_codec(self):
+        response = httpx.Response(200, content=msgpack.packb({"token": b"s3cret"}))
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"body": {"schema": {"properties": {"token": {"type": "string"}}}}}), response, codec="msgpack")
+        assert str(failure.value) == "Body schema validation failed: the value does not satisfy 'type', at $.token\nValue (binary): [REDACTED]"
+
+    def test_failure_of_a_message(self):
+        """A boolean of a message is shown, as in every failure message."""
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"body": {"schema": {"properties": {"secret": {"type": "integer"}}}}}), MessageSubject({"secret": True, "id": 1}))
+        assert str(failure.value) == "Body schema validation failed: the value does not satisfy 'type', at $.secret\nValue (boolean): true"
+
+    @pytest.mark.parametrize(
+        ("schema", "redaction", "start"),
+        [
+            pytest.param({"properties": {"id": {"type": "string"}}}, DEFAULT_REDACTION, "5 is not of type 'string'\n\nFailed validating 'type'", id="harmless"),
+            pytest.param({"properties": {"access_token": {"type": "integer"}}}, NO_REDACTION, "'s3cret' is not of type 'integer'\n\nFailed validating 'type'", id="off"),
+        ],
+    )
+    def test_reads_as_before(self, schema, redaction, start):
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"body": {"schema": schema}}), httpx.Response(200, json={"id": 5, "access_token": "s3cret"}), redaction=redaction)
+        assert str(failure.value).startswith(f"Body schema validation failed: {start}")
+
+    def test_secret_in_a_body_too_deep_to_show(self):
+        deep = httpx.Response(200, content=b'{"token": "s3cret", "deep": ' + b"[" * 2_500 + b"]" * 2_500 + b"}")
+        message = str(_failure({"body": {"schema": {"type": "array"}}}, deep))
+        assert message.startswith("Body schema validation failed: the value does not satisfy 'type', at $\nValue (object): ")
+        assert "s3cret" not in message
+
+
 class TestBodySchemaFileWithPointer:
     """A schema taken out of a document by a JSON pointer, its references
     resolved across the document and into local files (`body_schema`), each
@@ -835,6 +949,56 @@ class TestExpressions:
 def test_body_text_matcher_failure(matcher, message):
     with pytest.raises(VerificationError, match=message):
         process_verify(Verify(body=ResponseBody(**matcher)), httpx.Response(200, content=b"hello world"))
+
+
+@pytest.mark.parametrize(
+    ("matcher", "redaction", "message"),
+    [
+        pytest.param({"not_contains": ["s3cret"]}, DEFAULT_REDACTION, "Body contains '[REDACTED]' (not_contains[0]) while it shouldn't", id="not-contains"),
+        # Which one it is, the text no longer says.
+        pytest.param({"not_contains": ["x9", "s3cret"]}, DEFAULT_REDACTION, "Body contains '[REDACTED]' (not_contains[1]) while it shouldn't", id="not-contains-second"),
+        pytest.param({"not_matches": ["s3c.et"]}, DEFAULT_REDACTION, "Body matches '[REDACTED]' (not_matches[0]) while it shouldn't", id="not-matches"),
+        pytest.param({"not_contains": ["access_token"]}, DEFAULT_REDACTION, "Body contains 'access_token' while it shouldn't", id="not-contains-shown-part"),
+        # Not in the body, so it says nothing of it.
+        pytest.param({"contains": ["guess"]}, DEFAULT_REDACTION, "Body doesn't contain 'guess'", id="contains"),
+        pytest.param({"contains": [JWT]}, DEFAULT_REDACTION, "Body doesn't contain '[REDACTED]' (contains[0])", id="contains-jwt"),
+        pytest.param(
+            {"matches": ["x", JWT]},
+            DEFAULT_REDACTION,
+            "2 verification checks failed:\n  1. Body doesn't match 'x'\n  2. Body doesn't match '[REDACTED]' (matches[1])",
+            id="matches-jwt",
+        ),
+        pytest.param({"not_contains": ["s3cret"]}, NO_REDACTION, "Body contains 's3cret' while it shouldn't", id="off"),
+        pytest.param({"contains": [JWT]}, NO_REDACTION, f"Body doesn't contain '{JWT}'", id="off-jwt"),
+    ],
+)
+def test_body_text_checks_hide_secrets(matcher, redaction, message):
+    with pytest.raises(VerificationError) as failure:
+        process_verify(Verify.model_validate({"body": matcher}), httpx.Response(200, json={"access_token": "s3cret"}), redaction=redaction)
+    assert str(failure.value) == message
+
+
+def test_place_counts_operands_that_did_not_render():
+    """A hidden operand is named by its place in the scenario's list."""
+    verify = Verify.model_validate({"body": {"not_contains": ["{{ missing }}", "s3cret"]}})
+    with pytest.raises(VerificationError) as failure:
+        process_verify(verify, httpx.Response(200, json={"access_token": "s3cret"}), render=verify_renderer(verify, {}))
+    assert str(failure.value).split("\n")[-1] == "  2. Body contains '[REDACTED]' (not_contains[1]) while it shouldn't"
+
+
+@pytest.mark.parametrize(
+    ("redaction", "shown"),
+    [
+        pytest.param(DEFAULT_REDACTION, "[REDACTED]", id="hidden"),
+        pytest.param(NO_REDACTION, JWT, id="off"),
+        pytest.param(Redaction(headers=["!X-Id"]), JWT, id="shown-header"),
+    ],
+)
+@pytest.mark.parametrize(("key", "verb"), [("contains", "contain"), ("matches", "match")])
+def test_header_matcher_hides_a_jwt_operand(key, verb, redaction, shown):
+    with pytest.raises(VerificationError) as failure:
+        process_verify(Verify.model_validate({"headers": {"X-Id": {key: JWT}}}), _COOKIE_RESPONSE, redaction=redaction)
+    assert str(failure.value) == f"Header 'X-Id' (value: '7') doesn't {verb} '{shown}'"
 
 
 _COOKIE_RESPONSE = httpx.Response(200, headers=[("set-cookie", "sid=abc; Path=/"), ("set-cookie", "csrf=def; Path=/"), ("x-id", "7")])
@@ -1261,10 +1425,6 @@ class TestJmespath:
 
 
 HELPERS = "tests.unit.response_steps_test_helpers"
-
-
-# Three parts, the first a JSON object's in base64: what a JWT looks like.
-JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl"
 
 
 class TestJmespathHidesSecrets:
