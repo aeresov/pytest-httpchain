@@ -7,6 +7,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Generator, Iterable, Iterator, Sequence
+from collections.abc import Set as AbstractSet
 from typing import Any
 
 import pytest
@@ -239,7 +240,7 @@ def _template_refs(templates: Any, defined: DefinedNames) -> tuple[set[str], set
     return variables - stand_ins, stand_ins
 
 
-def _stand_in_diagnostic(where: str, names: set[str], location: str, *, scope_note: str = "") -> Diagnostic:
+def _stand_in_diagnostic(where: str, names: AbstractSet[str], location: str, *, scope_note: str = "") -> Diagnostic:
     """HTTPCHAIN036: built-ins' names the scenario defines too, used only as
     functions (`scoping.extract_builtin_stand_ins`) where the scenario's own
     definition is not in scope.

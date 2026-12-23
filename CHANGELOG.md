@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as the names a report redacts do. They were written into the scenario in clear, against what the
   docs promised. Those now say what is recognized, and what to read the scenario over for. What
   reports, HAR files and messages redact is unchanged.
+- The `httpx` requirement is capped below 1: its 1.0 pre-releases have no `httpx.Auth`, `Timeout`
+  or `Limits`, and with one installed pytest failed to start.
+- Development tooling: a test run with `-n` uses xdist's `--dist=worksteal` (in `addopts`), so that
+  an idle worker takes over tests waiting at another.
 
 ### Fixed
 

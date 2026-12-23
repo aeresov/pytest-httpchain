@@ -1217,7 +1217,7 @@ requires-dist = [
     { name = "attrs", specifier = ">=22.2.0" },
     { name = "deepmerge", specifier = ">=2.0" },
     { name = "graphql-core", specifier = ">=3.2.10" },
-    { name = "httpx", extras = ["http2"], specifier = ">=0.28.0" },
+    { name = "httpx", extras = ["http2"], specifier = ">=0.28.0,<1" },
     { name = "iniconfig", specifier = ">=1.0.1" },
     { name = "jmespath", specifier = ">=1.0.1" },
     { name = "jsonschema", specifier = ">=4.18.0" },
