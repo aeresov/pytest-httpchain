@@ -62,9 +62,11 @@ def test_class_preserving_modes_supported(run_scenario, mode):
     result.assert_outcomes(passed=2)
 
 
-def test_xdist_installed_but_inactive(run_scenario):
-    """With xdist installed but no -n, behavior is unchanged."""
-    result = run_xdist(run_scenario)
+@pytest.mark.parametrize("dist_args", [pytest.param((), id="no-dist"), pytest.param(("--dist", "worksteal"), id="splitting-dist")])
+def test_xdist_installed_but_inactive(run_scenario, dist_args):
+    """With xdist installed but no -n, behavior is unchanged: a --dist mode
+    (an `addopts` one, meant for the runs with -n) distributes nothing."""
+    result = run_xdist(run_scenario, *dist_args)
     result.assert_outcomes(passed=2)
 
 

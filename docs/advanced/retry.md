@@ -267,6 +267,29 @@ cap (see [Templates that render to `null`](../usage/substitutions.md#templates-t
   and the wait before the next: `Stage 'wait_for_job': attempt 2 of 10 failed, next in 1s: ...`
   (`--log-level=INFO` to see them).
 
+## Rerun plugins
+
+A plugin that runs failed tests again, such as
+[pytest-rerunfailures](https://github.com/pytest-dev/pytest-rerunfailures) (`--reruns 2`, or a
+stage's `"marks": ["flaky(reruns=2)"]`), `flaky` or `pytest-retry`, runs a failed stage again as
+a test of its own: the stage alone, on what the stages before it saved and the cookies they were
+given, its substitutions, fixtures of function scope and `retry` included. If the rerun passes,
+the stages after it run. If every rerun fails, the stage is reported as failed and the chain stops
+there. A stage that failed the scenario's initialization (its `substitutions`, `client`, `ssl`,
+`auth`) initializes it again.
+
+A [connection](../usage/connections.md) the failed stage opened itself is closed, and the rerun
+opens it anew. One an earlier stage opened stays as the failed stage left it: open, with the
+messages it had queued, or closed, if the stage closes it, and then the rerun fails unless the
+stage says `open: true`. Where the plugin ends the scenario's class between attempts, every
+connection is closed, and the rerun opens its own; the scenario's first stage then initializes it
+again, too. `pytest-retry` always does, `flaky` after the scenario's last stage, and
+pytest-rerunfailures when that one failed on a fixture's teardown.
+
+Prefer `retry` for what is known to take a few attempts: it waits as the scenario says, tells a
+failed check from a failed request, and does not need the plugin. The caveat on
+[non-idempotent requests](#non-idempotent-requests) holds for a rerun too.
+
 ## Factory fixtures
 
 A [factory fixture](../usage/scenarios.md#fixtures) called in the request or a response step is

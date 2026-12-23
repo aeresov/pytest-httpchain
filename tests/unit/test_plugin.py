@@ -19,12 +19,14 @@ from pytest_httpchain.plugin import (
     _CONNECTION_CLEANUP_INTERRUPT,
     _HAR_REDACTION,
     _HTTPX_LOG_FILTER,
+    _LAST_ITEM,
     _REDACTION,
     _apply_xdist_group_nodeids,
     _chain_args,
     _earlier_hops,
     _fixture_scopes,
     _format_section,
+    _LoggedAborts,
     _passed_sections_shown,
     _register_connection_finalizers,
     _regroup_carrier_items,
@@ -77,6 +79,7 @@ def connection_finalizers():
     )
     item = SimpleNamespace(
         cls=cls,
+        nodeid="test_x.http.json::x::test 0 - s",
         stash=pytest.Stash(),
         config=MagicMock(),
         getparent=lambda _: class_node,
@@ -85,6 +88,29 @@ def connection_finalizers():
     )
     item.config.stash = pytest.Stash()
     return SimpleNamespace(cls=cls, item=item, parent=parent, class_callbacks=class_callbacks, parent_callbacks=parent_callbacks, local_callbacks=local_callbacks)
+
+
+class TestAbortFromTheLoggedReport:
+    """pytest-retry reports its later attempts without `makereport`, which it
+    may wrap: the report it logs is then the first word of their failure."""
+
+    @staticmethod
+    def _logged(connection_finalizers, **report):
+        state = connection_finalizers
+        state.item.config.stash[_LAST_ITEM] = (state.item, MagicMock())
+        state.cls.aborted = False
+        _LoggedAborts(state.item.config).pytest_runtest_logreport(SimpleNamespace(**{"nodeid": state.item.nodeid, "failed": True, **report}))
+        return state.cls.aborted
+
+    def test_a_failed_report_of_the_running_item_aborts_its_chain(self, connection_finalizers):
+        assert self._logged(connection_finalizers)
+
+    @pytest.mark.parametrize("report", [pytest.param({"failed": False}, id="passed"), pytest.param({"nodeid": "test_y.py::test_other"}, id="another-item")])
+    def test_any_other_report_does_not(self, connection_finalizers, report):
+        assert not self._logged(connection_finalizers, **report)
+
+    def test_a_run_without_scenarios_has_none_to_abort(self, pytester):
+        _LoggedAborts(pytester.parseconfig()).pytest_runtest_logreport(SimpleNamespace(nodeid="t", failed=True))
 
 
 class TestConnectionFinalizers:

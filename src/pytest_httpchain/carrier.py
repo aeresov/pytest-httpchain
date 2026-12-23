@@ -470,6 +470,7 @@ def fresh_chain_state() -> dict[str, Any]:
         **fresh_stage_state(),
         "client": None,
         "connections": Connections(),
+        "_connections_lost": frozenset(),
         "aborted": False,
         "active_context_managers": [],
     }
@@ -493,6 +494,25 @@ def fresh_scenario_state() -> dict[str, Any]:
         "_client_config": None,
         "_chain_key": None,
     }
+
+
+@dataclass(frozen=True, slots=True)
+class ItemStart:
+    """What an item of a scenario starts from: the state its class has as it is
+    first set up (`Carrier.start_item`), which every further attempt a rerun
+    plugin makes at it starts from too (`Carrier.restart_item`). ``cookies``
+    are the client's, None before there is one; ``connections_opened`` names
+    the connections opened by then, ``connections_open`` those still open."""
+
+    aborted: bool
+    init_failed: str | None
+    initialized: bool
+    client_kwargs: dict[str, Any] | None
+    client_config: ClientConfig | None
+    global_context: ChainMap[str, Any]
+    cookies: httpx.Cookies | None
+    connections_opened: frozenset[str]
+    connections_open: frozenset[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -829,6 +849,9 @@ class Carrier:
     # The resolved `client` block, for what each request applies itself (params, the base_url check).
     _client_config: ClassVar[ClientConfig | None] = None
     _chain_key: ClassVar[Hashable | None] = None
+    # The connections open as the running item was first set up, and no longer
+    # as a rerun plugin runs it again (`restart_item`).
+    _connections_lost: ClassVar[frozenset[str]] = frozenset()
     _context_resolved_at_collection: ClassVar[bool] = False
 
     @classmethod
@@ -848,6 +871,55 @@ class Carrier:
         cls._chain_key = chain_key
 
     @classmethod
+    def start_item(cls) -> ItemStart:
+        """Enter an item, once `begin_chain` has entered its chain: what it
+        starts from, for `restart_item` to return to."""
+        cls._connections_lost = frozenset()
+        return ItemStart(
+            aborted=cls.aborted,
+            init_failed=cls._init_failed,
+            initialized=cls._initialized,
+            client_kwargs=cls._client_kwargs,
+            client_config=cls._client_config,
+            global_context=cls.global_context,
+            cookies=httpx.Cookies(cls.client.cookies) if cls.client is not None else None,
+            connections_opened=cls.connections.opened(),
+            connections_open=cls.connections.open_now(),
+        )
+
+    @classmethod
+    def restart_item(cls, start: ItemStart) -> None:
+        """Set the class back to ``start``, for a rerun plugin's next attempt
+        at the item that started from it.
+
+        What the failed attempt left is undone. On its abort, or the failed
+        initialization, the next one would skip, which a rerun plugin takes for
+        the item's final outcome: the failure would be lost. The saves and the
+        client's cookies are those of the stages before it: an attempt that
+        failed after its stage had passed (a fixture's teardown, a strict
+        xfail) has committed its own. An earlier item's abort stands.
+
+        The class may have been torn down in between: always by pytest-retry,
+        by flaky after the scenario's last item, and by pytest-rerunfailures
+        when that one failed on teardown. The initialization the item started
+        with is put back too, then, as the saves are, and the client is built
+        from it again. One the item's own attempt made is kept, unless the
+        teardown dropped it.
+        """
+        cls.aborted, cls._init_failed = start.aborted, start.init_failed
+        if start.initialized:
+            cls._initialized, cls._client_kwargs, cls._client_config = True, start.client_kwargs, start.client_config
+            cls.global_context = start.global_context
+        else:
+            cls.global_context = base_global_context(cls.global_context.maps[-1])
+        if cls.client is None and start.cookies is not None and start.client_kwargs is not None:
+            cls.client = httpx.Client(**start.client_kwargs)
+        if cls.client is not None:
+            cls.client.cookies = start.cookies or httpx.Cookies()
+        cls.connections.undo_opens(start.connections_opened)
+        cls._connections_lost = start.connections_open - cls.connections.open_now()
+
+    @classmethod
     def _ensure_initialized(cls) -> None:
         """Resolve scenario substitutions, ``ssl``, ``client`` and ``auth``, and
         build the shared client on first use.
@@ -856,8 +928,10 @@ class Carrier:
         run user code nor allocate a client per scenario. Runs at most once per
         scenario, success or failure: side-effectful substitutions and auth are
         never re-invoked, and after a failure every later stage skips, in every
-        chain. A later chain only gets a client of its own, built from the
-        arguments the first one resolved.
+        chain. Only a rerun plugin's next attempt at the item that ran it runs
+        it again, once it failed or the class was torn down (`restart_item`). A
+        later chain only gets a client of its own, built from the arguments the
+        first one resolved.
         """
         with _INIT_LOCK:
             if cls._init_failed is not None:
@@ -981,8 +1055,10 @@ class Carrier:
             if cls.aborted and not cls._resolve_always_run(stage, stage_fixtures):
                 pytest.skip(reason="Flow aborted")
             # An always_run stage after a failure can still use an open
-            # connection (a farewell message), but never connects.
-            if cls.aborted and stage.connection is not None and not cls.connections.is_open(stage.connection.name):
+            # connection (a farewell message), but never connects. One its
+            # own failed attempt lost, before a rerun plugin ran it again, is
+            # no reason to skip: the failure would be lost with it.
+            if cls.aborted and stage.connection is not None and not cls.connections.is_open(stage.connection.name) and stage.connection.name not in cls._connections_lost:
                 pytest.skip(reason=f"Flow aborted, and connection '{stage.connection.name}' is not open")
 
             # A literal reads no context, so the stage skips before the
@@ -2043,8 +2119,8 @@ class Carrier:
     @classmethod
     def teardown_class(cls) -> None:
         cls._end_chain()
-        # Reset the initialization too, so a re-run of this class (e.g. a rerun
-        # plugin) actually re-executes.
+        # Reset the initialization too, so a re-run of this class actually
+        # re-executes.
         cls._apply_state(fresh_scenario_state())
 
     @classmethod
