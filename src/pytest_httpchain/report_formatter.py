@@ -1,20 +1,21 @@
 """HTTP request/response formatting for the report sections, and a
 connection stage's exchange (`format_connection_exchange`).
 
-Header values and URL query values are shown through a `Redaction`, which
-defaults to the ``httpchain_redact_*`` ini defaults; bodies are shown as sent.
-A connection's messages are shown with the values of its listed message keys
-redacted (`Redaction.message`).
+Headers, URLs, bodies and a connection's messages are shown through a
+`Redaction`, which defaults to the ``httpchain_redact_*`` ini defaults: a body
+as its redacted copy (`body_redaction.copy_body`), which is the body itself
+where nothing is hidden, and a message as `Redaction.message` shows it. A size
+is always that of what was sent.
 """
 
 import codecs
-import email.message
 import json
 import shlex
 from typing import Any
 
 import httpx
 
+from pytest_httpchain.body_redaction import MultipartPart, copy_body, shown_part, split_multipart
 from pytest_httpchain.connections import LATE_WINDOW, Arrival, ConnectionExchange, count, dumped_match
 from pytest_httpchain.redaction import DEFAULT_REDACTION, REDACTED, Redaction
 from pytest_httpchain.utils import JSON_PARSE_ERRORS, request_content
@@ -60,14 +61,15 @@ def format_request(request: httpx.Request, redaction: Redaction = DEFAULT_REDACT
     body = None
     if content is None:
         body = "<Streaming body: not captured>"
-    elif (parts := _format_multipart(content, content_type)) is not None:
+    elif (parts := _format_multipart(content, content_type, redaction)) is not None:
         body = _format_body_text(parts)
     elif content:
+        shown = copy_body(content, content_type, redaction).content
         if is_msgpack_content_type(content_type):
-            body = _msgpack_body(content)
+            body = _msgpack_body(shown, len(content))
         else:
             try:
-                decoded = content.decode()
+                decoded = shown.decode()
             except UnicodeDecodeError:
                 body = _binary(len(content))
             else:
@@ -82,72 +84,62 @@ def format_request(request: httpx.Request, redaction: Redaction = DEFAULT_REDACT
     return _message_lines(f"{request.method} {redaction.url(request.url)}", request.headers, body, redaction)
 
 
-def _format_multipart(content: bytes, content_type: str) -> str | None:
+def _format_multipart(content: bytes, content_type: str, redaction: Redaction) -> str | None:
     """A multipart body shown part by part: each part's headers, then its
     content as text, or in place of binary content its size, which would
-    otherwise hide the text parts too behind one ``<Binary content>``.
+    otherwise hide the text parts too behind one ``<Binary content>``. A part
+    ``redaction`` hides (`shown_part`) shows as that, binary or not.
 
-    None for a body that is not multipart, or not delimited by the boundary
-    its Content-Type names (a stage's own header can name another, or none),
-    which is then shown as any other body is.
+    None for a body that `split_multipart` finds to be none, which is then
+    shown as any other body is.
 
-    Walked by offsets rather than split: the report shows ``_MAX_BODY_CHARS``
+    Read by its parts' offsets rather than split: the report shows ``_MAX_BODY_CHARS``
     of it, so a part past them is only found, not decoded (whether the body
     is multipart is still a question of all of it), and a part shown is
     decoded no further than it is shown (`_part_text`). Split and decoded, a
     large upload was copied four times over for a report of a thousand
     characters.
     """
-    header = email.message.Message()
-    header["content-type"] = content_type
-    boundary = header.get_boundary()
-    delimiter = f"--{boundary}".encode()
-    if header.get_content_maintype() != "multipart" or not boundary or not content.startswith(delimiter):
+    multipart = split_multipart(content, content_type)
+    if multipart is None:
         return None
-    # A part is its delimiter's CRLF, its headers, an empty line and its
-    # content, up to the CRLF before the next delimiter; after the last part
-    # the delimiter is followed by "--".
-    separator = b"\r\n" + delimiter
+    boundary, parts = multipart
     lines: list[str] = []
     shown = 0  # the lines' length so far, a newline after each
-    start = len(delimiter)
-    while (end := content.find(separator, start)) != -1:
-        headers_start = start + 2 if content.startswith(b"\r\n", start) else start
-        headers_end = content.find(b"\r\n\r\n", headers_start, end)
-        if headers_end == -1:
-            return None
+    for part in parts:
         # Each line of the part starts past `shown`, so its first `room`
         # characters reach past what is shown, and a part after them is not.
-        if (room := _MAX_BODY_CHARS + 1 - shown) > 0:
-            # Cut past any character shown: one takes 4 bytes at most, and
-            # one the cut splits (3 bytes at most) is replaced.
-            headers = content[headers_start : min(headers_end, headers_start + 4 * room + 8)]
-            part = [f"--{boundary}", headers.decode(errors="replace").replace("\r\n", "\n"), "", _part_text(content, headers_end + 4, end, room)]
-            lines += part
-            shown += sum(len(line) + 1 for line in part)
-        start = end + len(separator)
-    if not content.startswith(b"--", start):
-        return None
+        room = _MAX_BODY_CHARS + 1 - shown
+        if room <= 0:
+            break
+        # Cut past any character shown: one takes 4 bytes at most, and one
+        # the cut splits (3 bytes at most) is replaced.
+        headers = content[part.headers : min(part.headers_end, part.headers + 4 * room + 8)]
+        part_lines = [f"--{boundary}", headers.decode(errors="replace").replace("\r\n", "\n"), "", _part_text(content, part, room, redaction)]
+        lines += part_lines
+        shown += sum(len(line) + 1 for line in part_lines)
     lines.append(f"--{boundary}--")
     return "\n".join(lines)
 
 
-def _part_text(content: bytes, start: int, end: int, room: int) -> str:
-    """A multipart part's content, ``content[start:end]``, as its first
-    ``room`` characters of text, or in place of binary content its size.
+def _part_text(content: bytes, part: MultipartPart, room: int, redaction: Redaction) -> str:
+    """A multipart part's content as its first ``room`` characters of text, or
+    in place of binary content its size, or what ``redaction`` leaves of it.
 
     Whether it is text is still a question of all of it, as for any body, so
     it is decoded throughout, but a chunk at a time and keeping no more than
     it shows: decoded whole, a large file would be copied as a whole again.
     """
+    if (shown := shown_part(content, part, redaction)) is not None:
+        return shown
     decoder = codecs.getincrementaldecoder("utf-8")()
     text = ""
     try:
-        for offset in range(start, end, _DECODE_CHUNK):
-            text += decoder.decode(content[offset : min(offset + _DECODE_CHUNK, end)])[: room - len(text)]
+        for offset in range(part.start, part.end, _DECODE_CHUNK):
+            text += decoder.decode(content[offset : min(offset + _DECODE_CHUNK, part.end)])[: room - len(text)]
         decoder.decode(b"", final=True)
     except UnicodeDecodeError:
-        return _binary(end - start)
+        return _binary(part.end - part.start)
     return text
 
 
@@ -157,31 +149,39 @@ def format_response(response: httpx.Response, redaction: Redaction = DEFAULT_RED
     if response.content:
         content_type = response.headers.get("Content-Type", "")
         codec = response.extensions.get(RESPONSE_CODEC_EXTENSION, "auto")
-        if selected_codec(codec, content_type) == "msgpack":
-            body = _msgpack_body(response.content)
-        elif "application/json" in content_type.lower():
-            try:
-                body = _format_encoded(_PRETTY_JSON, response.json())
-            except JSON_PARSE_ERRORS:
-                # Undecodable or too deeply nested bodies show as text too.
-                body = _format_body_text(response.text)
-        elif _is_textual_content_type(content_type):
-            body = _format_body_text(response.text)
-        else:
+        is_msgpack = selected_codec(codec, content_type) == "msgpack"
+        if not is_msgpack and not _is_textual_content_type(content_type):
             body = _binary(len(response.content))
+        else:
+            shown = copy_body(response.content, content_type, redaction, codec).content
+            if is_msgpack:
+                body = _msgpack_body(shown, len(response.content))
+            else:
+                body = _format_body_text(_response_text(response, shown))
+                if "application/json" in content_type.lower():
+                    try:
+                        body = _format_encoded(_PRETTY_JSON, json.loads(shown))
+                    except JSON_PARSE_ERRORS:
+                        # Undecodable or too deeply nested bodies show as text.
+                        pass
 
     http_version = response.http_version or "HTTP/1.1"
     return _message_lines(f"{http_version} {response.status_code} {response.reason_phrase}", response.headers, body, redaction)
 
 
-def _msgpack_body(content: bytes) -> str:
-    """A MessagePack body, a request's or a response's, as pretty JSON (its
-    bytes as `_msgpack_display` shows them), or its size where it does not
-    decode."""
+def _response_text(response: httpx.Response, shown: bytes) -> str:
+    """``response.text``, of the copy of its body the report shows."""
+    return response.text if shown is response.content else shown.decode(response.encoding or "utf-8", errors="replace")
+
+
+def _msgpack_body(shown: bytes, size: int) -> str:
+    """The copy of a MessagePack body, a request's or a response's, as pretty
+    JSON (its bytes as `_msgpack_display` shows them), or the body's ``size``
+    where it does not decode."""
     try:
-        return _format_encoded(_PRETTY_MSGPACK, unpack_msgpack(content))
+        return _format_encoded(_PRETTY_MSGPACK, unpack_msgpack(shown))
     except MSGPACK_DECODE_ERRORS:
-        return _binary(len(content))
+        return _binary(size)
 
 
 def _binary(size: int) -> str:
@@ -368,7 +368,8 @@ _MAX_CURL_BODY_CHARS = 10_000
 
 def format_curl(request: httpx.Request, redaction: Redaction = DEFAULT_REDACTION) -> str:
     """A curl command sending ``request`` again, for a POSIX shell: its method,
-    its URL and headers as `format_request` shows them, and its body.
+    its URL and headers as `format_request` shows them, and the copy of its
+    body that one shows, spelled as it was sent (`copy_body`).
 
     Every value (the URL, each header, a body) is quoted with ``shlex.quote``,
     in single quotes even where it would leave a word bare, so that quotes,
@@ -435,7 +436,8 @@ def format_curl(request: httpx.Request, redaction: Redaction = DEFAULT_REDACTION
         # `Name:` would remove a header curl writes, `Name;` sends it empty.
         options.append(f"-H {_shell_word(f'{name}: {shown}' if shown else f'{name};')}")
 
-    data, body_note = _curl_body(content, content_type)
+    data, body_note, body_redacted = _curl_body(content, content_type, redaction)
+    redacted = redacted or body_redacted
     if body_note is not None:
         notes.append(body_note)
     if data is not None and content_type is None:
@@ -454,23 +456,27 @@ def format_curl(request: httpx.Request, redaction: Redaction = DEFAULT_REDACTION
     return "\n".join([*(f"# {note}" for note in notes), command])
 
 
-def _curl_body(content: bytes | None, content_type: str | None) -> tuple[str | None, str | None]:
+def _curl_body(content: bytes | None, content_type: str | None, redaction: Redaction) -> tuple[str | None, str | None, bool]:
     """The option sending a body, and a note on what the command cannot hold,
-    each None where there is none: a body `request_content` did not capture
-    gets a note alone, a binary one or one longer than `_MAX_CURL_BODY_CHARS`
-    an option reading it from a file and a note to save it there."""
+    each None where there is none, and whether the body given hides anything:
+    a body `request_content` did not capture gets a note alone, a binary one
+    or one longer than `_MAX_CURL_BODY_CHARS`, as sent, an option reading it
+    from a file and a note to save it there."""
     if content is None:
         if content_type is not None and content_type.lower().startswith("multipart/"):
-            return None, "The multipart body was not captured: add each part with -F 'name=@file'."
-        return None, "The streamed body was not captured: add it with --data-binary @file."
+            return None, "The multipart body was not captured: add each part with -F 'name=@file'.", False
+        return None, "The streamed body was not captured: add it with --data-binary @file.", False
     if not content:
-        return None, None
+        return None, None, False
     text = _curl_text(content)
     if text is None:
-        return "--data-binary @body.bin", f"The body is {len(content)} bytes of binary data: save it as body.bin to send it."
+        return "--data-binary @body.bin", f"The body is {len(content)} bytes of binary data: save it as body.bin to send it.", False
     if len(text) > _MAX_CURL_BODY_CHARS:
-        return "--data-binary @body.txt", f"The body, {len(text)} characters, is too long to show: save it as body.txt to send it."
-    return f"--data-raw {_shell_word(text)}", None
+        return "--data-binary @body.txt", f"The body, {len(text)} characters, is too long to show: save it as body.txt to send it.", False
+    shown = copy_body(content, content_type or "", redaction).content
+    if shown is content:
+        return f"--data-raw {_shell_word(text)}", None, False
+    return f"--data-raw {_shell_word(shown.decode())}", None, True
 
 
 def _is_default_accept_encoding(value: str) -> bool:
