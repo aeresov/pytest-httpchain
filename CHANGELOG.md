@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Heads-up:** a template inside text that renders to `null` is an error
+  (`Null value in expression '{{ user_id }}': it rendered to None inside text, ...`). It was written
+  as the word `None`: a save whose JMESPath matched nothing, or `env()` of a variable that is not
+  set, sent `/users/None` or `Authorization: Bearer None`, and the stage passed where the server
+  answered as expected. In a request it fails the stage before the request is sent, in a response
+  step once the response is in. At scenario level (`"https://{{ env('API_HOST') }}/v1"` in `vars`
+  with `API_HOST` unset) it fails the scenario's initialization, or its collection where a stage's
+  templated `parametrize` renders the scenario's substitutions then, even if no stage that runs
+  reads the variable. Where the value may be missing, write what to use instead:
+  `{{ user_id or 'me' }}`, `{{ env('API_HOST', 'localhost') }}`. A cleanup stage iterating a saved
+  list that may hold a `null` leaves those out: `{{ [i for i in ids if i is not null] }}`. A
+  template that is the whole value is unchanged: its `null` is judged by the field, or sent where
+  the field takes one.
+
 ### Fixed
 
 - With pytest-rerunfailures (`--reruns 2`) or flaky, a failed stage was skipped by its own rerun,

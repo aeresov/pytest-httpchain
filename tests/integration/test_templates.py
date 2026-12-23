@@ -53,6 +53,24 @@ def test_missing_key_fails_the_stage_naming_it(run_scenario):
     result.stdout.no_fnmatch_line("*Traceback*")
 
 
+def test_a_save_that_found_nothing_is_not_sent_as_text(run_scenario, har_dir):
+    """A misspelt JMESPath path saves null, which the next stage's URL would
+    hold as the word None: that stage fails before it sends the request."""
+    result = run_scenario(
+        {
+            "stages": [
+                stage("find", "/user/1", response=[{"save": {"jmespath": {"user_id": "ident"}}}]),
+                stage("read", "/user/{{ user_id }}"),
+            ]
+        },
+        args=HAR_ARGS,
+    )
+    result.assert_outcomes(passed=1, failed=1)
+    result.stdout.fnmatch_lines(["Null value in expression '{{ user_id }}': it rendered to None inside text, *"])
+    result.stdout.no_fnmatch_line("*Traceback*")
+    assert [path.name.partition("_-_")[2].partition("-")[0] for path in har_dir.glob("*.har")] == ["find"]
+
+
 def test_helper_without_parentheses_fails_the_stage(run_scenario):
     """`{{ now }}` for `{{ now() }}` would send `<function now at 0x...>`: the
     validator warns of it at collection (HTTPCHAIN035), and the request that

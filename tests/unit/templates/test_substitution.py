@@ -363,6 +363,37 @@ class TestEscapedBraces:
         assert walk([r"\{{ value }}", r"\\{{ value }}"], context) == ["{{ value }}", f"\\{value}"]
 
 
+class TestNullInsideText:
+    """None has no text form a request means: ``str()`` wrote the word ``None``,
+    so a save that found nothing sent ``/users/None`` and ``Bearer None``."""
+
+    @pytest.mark.parametrize("text", ["/users/{{ uid }}", "{{ uid }}/orders", "{{ name }}-{{ uid }}"])
+    def test_none_inside_text_is_refused(self, text):
+        with pytest.raises(TemplatesError) as failure:
+            walk(text, {"uid": None, "name": "bob"})
+        assert str(failure.value) == (
+            "Null value in expression '{{ uid }}': it rendered to None inside text, which would write the word None there; "
+            "where it may be null, say what to write instead, as in {{ value or '' }}"
+        )
+
+    def test_unset_environment_variable_is_refused(self, monkeypatch):
+        monkeypatch.delenv("HTTPCHAIN_TEST_UNSET", raising=False)
+        with pytest.raises(TemplatesError, match=r"Null value in expression '\{\{ env\('HTTPCHAIN_TEST_UNSET'\) \}\}'"):
+            walk("https://{{ env('HTTPCHAIN_TEST_UNSET') }}/v1", {})
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            pytest.param("/users/{{ uid or '' }}", "/users/", id="its-text-given"),
+            pytest.param("uid={{ str(uid) }}", "uid=None", id="the-word-asked-for"),
+            pytest.param("uids={{ [uid] }}", "uids=[None]", id="inside-a-value"),
+            pytest.param(" {{ uid }} ", None, id="whole-value"),
+        ],
+    )
+    def test_none_that_is_meant(self, text, expected):
+        assert walk(text, {"uid": None}) == expected
+
+
 class TestWalkErrorMessages:
     @pytest.mark.parametrize(
         ("expr", "context", "expected_match"),
