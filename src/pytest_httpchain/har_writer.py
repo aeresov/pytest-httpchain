@@ -1,7 +1,10 @@
 """HAR 1.2 export of a test's httpx request/response pairs.
 
 Unredacted unless a `Redaction` is passed (``httpchain_har_redact``): a HAR is
-usually replayed, which needs the real credentials. Bodies are never redacted.
+usually replayed, which needs the real credentials. With one, the bodies are
+written as their redacted copies (`body_redaction.copy_body`), like everything
+else that can hold a credential, and every size is still that of what went over
+the wire.
 """
 
 import base64
@@ -17,12 +20,15 @@ from urllib.parse import parse_qsl, urlparse
 
 import httpx
 
+from pytest_httpchain.body_redaction import copy_body
+
 # `Exchange` (a request, its response or None, and when it went on the wire)
 # is the one errors defines, where a failure carries those it saw; the name is
 # importable from here too, as what the HAR export writes.
 from pytest_httpchain.errors import Exchange as Exchange  # re-exported: the carrier imports it from here
 from pytest_httpchain.redaction import NO_REDACTION, Redaction
 from pytest_httpchain.utils import request_content
+from pytest_httpchain.wire_codec import RESPONSE_CODEC_EXTENSION
 
 
 @functools.cache
@@ -92,13 +98,14 @@ def _body_text(content: bytes) -> dict[str, str]:
         return {"text": base64.b64encode(content).decode("ascii"), "encoding": "base64"}
 
 
-def _format_post_data(content: bytes | None, content_type: str) -> dict[str, Any] | None:
+def _format_post_data(content: bytes | None, content_type: str, redaction: Redaction) -> dict[str, Any] | None:
     """HAR ``postData`` for a request body as `request_content` captured it,
-    sent as ``content_type``; None for no body, or one not captured."""
+    sent as ``content_type``, through ``redaction``; None for no body, or one
+    not captured."""
     if not content:
         return None
 
-    body_text = _body_text(content)
+    body_text = _body_text(copy_body(content, content_type, redaction).content)
     post_data: dict[str, Any] = {"mimeType": _mime_type(content_type), **body_text}
 
     if "application/x-www-form-urlencoded" in content_type.lower() and "encoding" not in body_text:
@@ -109,13 +116,15 @@ def _format_post_data(content: bytes | None, content_type: str) -> dict[str, Any
     return post_data
 
 
-def _format_response_content(response: httpx.Response) -> dict[str, Any]:
+def _format_response_content(response: httpx.Response, redaction: Redaction) -> dict[str, Any]:
+    content_type = response.headers.get("content-type", "")
     content: dict[str, Any] = {
         "size": len(response.content),
-        "mimeType": _mime_type(response.headers.get("content-type", "")),
+        "mimeType": _mime_type(content_type),
     }
     if response.content:
-        content |= _body_text(response.content)
+        codec = response.extensions.get(RESPONSE_CODEC_EXTENSION, "auto")
+        content |= _body_text(copy_body(response.content, content_type, redaction, codec).content)
     return content
 
 
@@ -146,8 +155,8 @@ def request_response_to_har_entry(
 
     ``response`` is None when none was received (timeout, connection error); the
     entry then carries a synthesized ``status: 0`` response, as browser exports
-    do for aborted requests. ``redaction`` applies to the URLs, headers, cookies
-    and query string, not to the bodies.
+    do for aborted requests. ``redaction`` applies to the URLs, headers, cookies,
+    query string and bodies.
     """
     if started_datetime is None:
         started_datetime = datetime.now(UTC)
@@ -163,7 +172,7 @@ def request_response_to_har_entry(
             "httpVersion": http_version,
             "cookies": _format_cookies(response.cookies, redaction),
             "headers": _format_headers(response.headers, redaction),
-            "content": _format_response_content(response),
+            "content": _format_response_content(response, redaction),
             "redirectURL": redaction.header("location", response.headers.get("location", "")),
             "headersSize": _calculate_headers_size(response.headers),
             "bodySize": len(response.content),
@@ -212,7 +221,7 @@ def request_response_to_har_entry(
     if response is None:
         entry["comment"] = "No response received (request failed or timed out)"
 
-    post_data = _format_post_data(content, request.headers.get("content-type", ""))
+    post_data = _format_post_data(content, request.headers.get("content-type", ""), redaction)
     if post_data:
         entry["request"]["postData"] = post_data  # ty: ignore[invalid-assignment]
 
