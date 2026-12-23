@@ -1003,6 +1003,28 @@ class Connections:
         errors = ([error] if error is not None else []) + cleanup_errors
         return f"Closing connection '{name}' failed: " + "\n".join(errors) if errors else None
 
+    def opened(self) -> frozenset[str]:
+        """The connections opened so far, whatever became of them since."""
+        return frozenset(name for name, entry in self._entries.items() if entry.generations)
+
+    def open_now(self) -> frozenset[str]:
+        """The connections that are open (`is_open`)."""
+        return frozenset(name for name in self._entries if self.is_open(name))
+
+    def undo_opens(self, opened: frozenset[str]) -> None:
+        """Close and forget each connection not in ``opened``: what a stage a
+        rerun plugin runs again opened, or closed, the next attempt at it opens
+        as the first one did. One whose reader does not stop stays, not to be
+        opened again."""
+        for name in [name for name in self._entries if name not in opened]:
+            if (error := self.close(name, "")) is not None:
+                logger.error("%s, before the stage that opened it runs again", error)
+            entry = self._entries[name]
+            if entry.stuck:
+                entry.closed_by, entry.failure = None, "its reader did not stop"
+            else:
+                del self._entries[name]
+
     def close_all(self) -> None:
         """End every session (`close_all`), and forget them all."""
         sessions = [entry.session for entry in self._entries.values() if entry.session is not None]

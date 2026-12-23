@@ -893,6 +893,19 @@ def fixture_teardown_error():
     raise RuntimeError("fixture teardown failed")
 
 
+_TEARDOWN_FAILED = pytest.StashKey[bool]()
+
+
+@pytest.fixture
+def fixture_teardown_error_once(request):
+    """The same on its first teardown of the run only: a rerun of the stage
+    passes."""
+    yield
+    if not request.config.stash.get(_TEARDOWN_FAILED, False):
+        request.config.stash[_TEARDOWN_FAILED] = True
+        raise RuntimeError("fixture teardown failed")
+
+
 # ============ Error Testing Endpoints ============
 
 

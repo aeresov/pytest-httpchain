@@ -21,7 +21,7 @@ import httpx
 import pytest
 
 from pytest_httpchain.body_schema import ReferenceBounds
-from pytest_httpchain.carrier import Carrier
+from pytest_httpchain.carrier import Carrier, ItemStart
 from pytest_httpchain.constants import DEFAULT_MAX_PARALLEL_ITERATIONS, DEFAULT_REF_PARENT_TRAVERSAL_DEPTH, DEFAULT_SUFFIX, ConfigOptions, check_suffix, scenario_file_pattern
 from pytest_httpchain.factory import create_test_class
 from pytest_httpchain.har_writer import write_har_file
@@ -152,7 +152,9 @@ class JsonModule(pytest.Module):
 
 
 def _dist_mode(config: pytest.Config) -> str:
-    """The pytest-xdist ``--dist`` mode of this run ("no" without xdist).
+    """The pytest-xdist ``--dist`` mode of this run: "no" without xdist, and
+    when it distributes nothing, as xdist decides it, by its workers (``tx``,
+    which ``-n`` sets): a mode in `addopts` says nothing of a run without ``-n``.
 
     Inside a worker the real mode is only visible via workerinput, seeded by
     `pytest_configure_node`.
@@ -160,7 +162,7 @@ def _dist_mode(config: pytest.Config) -> str:
     workerinput = getattr(config, "workerinput", None)
     if workerinput is not None:
         return workerinput.get("httpchain_dist", "no")
-    return config.getoption("dist", default="no")
+    return config.getoption("dist", default="no") if config.getoption("tx", default=None) else "no"
 
 
 # Collection order, recorded before any sorter runs: the regroup tiebreaker.
@@ -203,6 +205,11 @@ _CONNECTION_PARENT_FINALIZERS: pytest.StashKey[dict[object, tuple[object, object
 # A cleanup interrupt must leave pytest's native finalizer stack intact. Raise
 # it only after the surrounding setup/teardown hook has finished draining it.
 _CONNECTION_CLEANUP_INTERRUPT: pytest.StashKey[BaseException] = pytest.StashKey()
+
+# The scenario item set up last in the run, and what it started from. In the
+# config's stash, one for all scenarios: it outlives the class teardown a rerun
+# plugin may put between two attempts, and holds one item's saves at most.
+_LAST_ITEM: pytest.StashKey[tuple[pytest.Item, ItemStart]] = pytest.StashKey()
 
 # `_chain_args` over each scenario class's every stage, recorded by `JsonClass`
 # before any selection narrows them: which fixtures every stage requests is a
@@ -504,11 +511,20 @@ def pytest_runtest_setup(item: pytest.Item) -> Iterator[None]:
     """Start a scenario's next chain from fresh state, after the previous
     chain's last report (which may have aborted it). ``tryfirst`` puts this
     ahead of fixture setup: a setup error in a chain's first stage must abort
-    that chain, not be reset away when its second stage enters it. After
+    that chain, not be reset away when its second stage enters it. An item
+    set up again, right after itself, is a rerun plugin's next attempt at it,
+    which starts from what the first one did. After
     fixtures are set up, register connection cleanup ahead of their exits."""
     cls = _carrier_class(item)
     if cls is not None:
         cls.begin_chain(item.stash.get(_CHAIN_KEY, ()))
+        # The item itself, not its node id: pytest gives neighbours of a stage
+        # parametrized twice the same one.
+        last = item.config.stash.get(_LAST_ITEM, None)
+        if last is not None and last[0] is item:
+            cls.restart_item(last[1])
+        else:
+            item.config.stash[_LAST_ITEM] = (item, cls.start_item())
         cls.fixture_scopes = _fixture_scopes(item)
         # A stage marked xfail is reported failed when it passes (strict).
         cls.snapshot_passed_exchanges = _passed_sections_shown(item.config) or item.get_closest_marker("xfail") is not None
@@ -734,7 +750,32 @@ class _HttpxUrlRedaction(logging.Filter):
 _HTTPX_LOG_FILTER: pytest.StashKey[_HttpxUrlRedaction] = pytest.StashKey()
 
 
+class _LoggedAborts:
+    """Aborts a chain for a failure only the logged report tells of.
+
+    `pytest_runtest_makereport` aborts it for every attempt pytest reports on,
+    and a rerun plugin's next attempt undoes that (`Carrier.restart_item`).
+    pytest-retry makes its later attempts inside a `makereport` wrapper of its
+    own, without calling the hook, so where that wrapper is the outer one
+    (which of the two is depends on the order the plugins load in) nothing
+    said that the last attempt failed too, and the chain ran on. An object, to
+    know the config: the hook is given the report alone.
+    """
+
+    def __init__(self, config: pytest.Config) -> None:
+        self._config = config
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        last = self._config.stash.get(_LAST_ITEM, None)
+        if last is None or not report.failed or report.nodeid != last[0].nodeid:
+            return
+        if (cls := _carrier_class(last[0])) is not None:
+            cls.aborted = True
+
+
 def pytest_configure(config: pytest.Config) -> None:
+    config.pluginmanager.register(_LoggedAborts(config))
+
     # Through pytest 9, type="int" options are converted with a bare int() whose
     # ValueError is rendered as an INTERNALERROR; wrap it into a clean usage
     # error. pytest 10 raises a UsageError itself, so the except branch stops

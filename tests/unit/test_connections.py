@@ -388,6 +388,51 @@ class TestOpen:
             _open(registry, "stuck")
 
 
+class TestUndoOpens:
+    """What a rerun plugin's next attempt at a stage finds of the connections
+    the failed one opened (`Connections.undo_opens`)."""
+
+    def test_connections_opened_since_are_closed_and_forgotten(self, registry):
+        kept, used, closed = helpers.peer("kept"), helpers.peer("used"), helpers.peer("closed")
+        registry.open("kept", ADAPTER, {"peer": "kept"}, 3.0, 1000, label="UnitScenario")
+        opened = registry.opened()
+        for name in ("used", "closed"):
+            registry.open(name, ADAPTER, {"peer": name}, 3.0, 1000, label="UnitScenario")
+        registry.close("closed", "bye")
+        registry.undo_opens(opened)
+        assert registry.opened() == opened == {"kept"}
+        assert registry.is_open("kept")
+        assert registry.never_opened("used")
+        assert registry.never_opened("closed")
+        assert [peer.adapters[0].closed for peer in (kept, used, closed)] == [False, True, True]
+
+    def test_one_an_earlier_stage_opened_stays_closed(self, registry):
+        helpers.peer("early")
+        _open(registry, "early")
+        opened = registry.opened()
+        registry.close("dev", "bye")
+        registry.undo_opens(opened)
+        assert registry.not_open("dev") == "closed by stage 'bye'"
+
+    def test_a_close_that_fails_is_logged(self, registry, caplog):
+        peer = helpers.peer("failing")
+        _open(registry, "failing")
+        peer.close_error = OSError("reset")
+        registry.undo_opens(frozenset())
+        assert "Closing connection 'dev' failed: " in caplog.text
+        assert "before the stage that opened it runs again" in caplog.text
+        assert registry.never_opened("dev")
+
+    def test_a_stuck_reader_still_bars_reopening(self, registry, stuck_adapter, monkeypatch):
+        monkeypatch.setattr(connections_module, "JOIN_BUDGET", 0.05)
+        helpers.peer("stuck")
+        _open(registry, "stuck", adapter=stuck_adapter)
+        registry.undo_opens(frozenset())
+        assert registry.not_open("dev") == "failed: its reader did not stop"
+        with pytest.raises(RequestError, match="cannot be opened again in this chain"):
+            _open(registry, "stuck")
+
+
 class TestCloseAndState:
     def test_close_records_the_stage(self, registry):
         peer = helpers.peer("close")

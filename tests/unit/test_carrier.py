@@ -3344,6 +3344,83 @@ class TestScenarioRerunReset:
         # Saves are gone; the pristine scenario context survives.
         assert dict(cls.global_context) == {"base": 1}
 
+    def test_an_item_set_up_again_starts_as_its_first_attempt_did(self):
+        """A rerun plugin sets a failed item up again on the class its first
+        attempt left (pytest-rerunfailures: tests/integration/test_rerun.py).
+        The abort and the failed initialization of that attempt are undone; what
+        an earlier item left before it stands."""
+        cls = _make_carrier_subclass()
+        start = cls.start_item()
+        cls.aborted, cls._init_failed = True, "token service unreachable"
+        cls.restart_item(start)
+        assert (cls.aborted, cls._init_failed) == (False, None)
+
+        cls.aborted = True
+        start = cls.start_item()
+        cls._init_failed = "token service unreachable"
+        cls.restart_item(start)
+        assert (cls.aborted, cls._init_failed) == (True, None)
+
+    @pytest.mark.parametrize("torn_down", [False, True], ids=["class-kept", "class-torn-down"])
+    def test_an_item_set_up_again_has_the_saves_and_initialization_it_had(self, executed, monkeypatch, torn_down):
+        """An attempt can fail once its stage has saved (a fixture's teardown),
+        and the class may be torn down before the next (pytest-retry, or the
+        last item failing on teardown): neither its own saves nor a second
+        initialization, whose user functions must not run again, is what the
+        next one starts from."""
+        cls, stage = executed
+        start = cls.start_item()
+        cls.global_context = cls.global_context.new_child({"v": 2, "own": 1})
+        if torn_down:
+            cls.teardown_class()
+
+        def initialized_again(*args, **kwargs):
+            raise AssertionError("scenario substitutions rendered again")
+
+        monkeypatch.setattr("pytest_httpchain.carrier.process_substitutions", initialized_again)
+        cls.restart_item(start)
+        assert dict(cls.global_context) == {"base": 1, "v": 1}
+        cls._ensure_initialized()
+        assert not cls.client.is_closed
+
+    @pytest.mark.parametrize("torn_down", [False, True], ids=["class-kept", "class-torn-down"])
+    def test_an_item_set_up_again_has_the_cookies_it_had(self, executed, torn_down):
+        """Whether the client is the one the failed attempt changed (a logout
+        that answered 503 had its cookie deleted) or one built again."""
+        cls, _ = executed
+        cls.client.cookies.set("sid", "abc")
+        start = cls.start_item()
+        cls.client.cookies.clear()
+        cls.client.cookies.set("own", "1")
+        if torn_down:
+            cls.teardown_class()
+        for _attempt in range(2):
+            cls.restart_item(start)
+            cls._ensure_initialized()
+            assert dict(cls.client.cookies) == {"sid": "abc"}
+            cls.client.cookies.clear()
+
+    def test_the_first_item_set_up_again_has_no_cookies(self, executed):
+        cls, stage = executed
+        cls.teardown_class()
+        start = cls.start_item()
+        cls.execute_stage(stage, {})
+        cls.client.cookies.set("own", "1")
+        cls.restart_item(start)
+        cls._ensure_initialized()
+        assert dict(cls.client.cookies) == {}
+
+    def test_the_item_that_initialized_the_scenario_keeps_it_when_set_up_again(self, executed, monkeypatch):
+        """Its attempt's saves go, and the initialization it made stays: the
+        scenario's user functions have run."""
+        cls, stage = executed
+        cls.teardown_class()
+        start = cls.start_item()
+        cls.execute_stage(stage, {})
+        cls.global_context.maps[-1]["resolved_once"] = True
+        cls.restart_item(start)
+        assert (cls._initialized, dict(cls.global_context)) == (True, {"base": 1, "resolved_once": True})
+
     def test_changing_chain_resets_and_staying_in_it_does_not(self, executed):
         """A parametrized fixture splits a scenario into chains that share one
         class, so class teardown alone would hand the next chain the previous

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- With pytest-rerunfailures (`--reruns 2`) or flaky, a failed stage was skipped by its own rerun,
+  for the abort of its chain it had set itself, and the skip was taken for its result: the run
+  passed with a broken stage in it. pytest-retry, which tears the class down between attempts, ran
+  it without what the stages before it had saved. A rerun now starts the stage as its first attempt
+  did, on the same saves and cookies, opening again the connection that attempt opened. If it
+  passes, the stages after it run, and if every rerun fails, the stage is reported as failed. A
+  stage that failed the scenario's initialization initializes it again.
+- A pytest-xdist mode that splits a chain (`--dist=worksteal`, `load`, `each`) is refused only when
+  the run is distributed. Set in a project's `addopts` for its runs with `-n`, it refused every
+  multi-stage scenario of a run without.
+
 ## [0.22.0] - 2026-11-21
 
 ### Changed
