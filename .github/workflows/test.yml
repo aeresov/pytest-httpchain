@@ -117,8 +117,8 @@ jobs:
             #
             # `-n auto` distributes the suite over the runner's cores. Almost all of
             # the wall time is integration tests that each spawn a pytester session
-            # and its own HTTP server, and those are independent, so this roughly
-            # halves the Linux legs and helps the Windows one more. It does not
+            # and its own HTTP server, and those are independent; pyproject.toml's
+            # `--dist=worksteal` keeps every core busy to the end. It does not
             # change what is measured: `parallel = true` already writes pid-suffixed
             # data files for the pytester subprocesses, and the Combine step below
             # merges the worker files the same way.

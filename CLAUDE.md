@@ -18,7 +18,8 @@ uv run pytest tests/unit/test_foo.py::test_specific -v
 
 # Faster full run. Almost all the wall time is integration tests that each spawn
 # a pytester session and its own HTTP server, and they are independent, so the
-# suite parallelizes cleanly. CI passes `-n auto`.
+# suite parallelizes cleanly. CI passes `-n auto`; `addopts` has the workers
+# share out what is left (`--dist=worksteal`).
 uv run pytest -n auto
 
 # Faster feedback loop while iterating. The unit suite alone is ~5,500 tests in
