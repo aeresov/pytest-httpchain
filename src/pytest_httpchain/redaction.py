@@ -45,7 +45,7 @@ DEFAULT_REDACT_MESSAGE_KEYS = tuple(dict.fromkeys(name.lower() for name in (*DEF
 
 # Headers whose value is a URL, which can carry the same query credentials a
 # request URL does: a redirect's Location is how OAuth hands a code or token over.
-_URL_HEADERS = frozenset({"location", "content-location", "referer"})
+URL_HEADERS = frozenset({"location", "content-location", "referer"})
 
 # A folded Set-Cookie value ("a=1; Path=/, b=2", as `Headers.get` joins repeated
 # lines) splits before each "name=": the comma in an Expires date is followed by
@@ -182,7 +182,7 @@ class Redaction:
             return REDACTED if value and (by_name or not is_boolean_text(value)) else value
         if self.headers and not by_name and is_jwt(value):
             return REDACTED
-        if lowered in _URL_HEADERS:
+        if lowered in URL_HEADERS:
             return self.url(value, by_name=by_name)
         return value
 
