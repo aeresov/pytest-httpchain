@@ -263,10 +263,10 @@ DEBUG - updates for global context: {"user_ids": [1, 2, 3]}
 pytest-httpchain is built for **full visibility while debugging**, and part of that visibility extends to secrets:
 
 - **Logs** (`--log-cli-level=DEBUG`, as shown above) print the entire context as JSON — fixture values, substitution variables, and saved values such as auth tokens. At DEBUG, httpcore's connection trace also lists every response header as received, `Set-Cookie` included.
-- **Report sections** attach the HTTP request (also as a curl command) and response of a failing stage. The values of credential headers (`Authorization`, `Cookie`, `Set-Cookie`, API-key headers) and query parameters (`access_token`, `token`, ...) are shown as `[REDACTED]`, but bodies are shown as sent — see [Secrets in reports](../getting-started.md#secrets-in-reports).
+- **Report sections** attach the HTTP request (also as a curl command) and response of a failing stage. The values of credentials in their headers, URLs and bodies are shown as `[REDACTED]`, found by the names that hold them (`Authorization`, `access_token`, `password`, `clientSecret`, ...) — see [Secrets in reports](../getting-started.md#secrets-in-reports).
 - **HAR export** (`--httpchain-output-dir`) writes complete requests and responses — headers, cookies, and bodies — to disk, unredacted unless `httpchain_har_redact` is on.
 
-Redaction covers the usual credential carriers, not every place a secret can travel: a token in a response body, a custom header you have not listed, or anything logged at DEBUG still shows as it is. Treat logs, JUnit/terminal reports, and `.har` files produced against real credentials as sensitive:
+Redaction goes by names, so it does not cover every place a secret can travel: a field whose name says nothing (`pin`, `code`) and that you have not listed, a token in free text or in an XML body, or anything logged at DEBUG [still shows](../getting-started.md#what-still-shows) as it is. Treat logs, JUnit/terminal reports, and `.har` files produced against real credentials as sensitive:
 
 - **Scrub or avoid uploading** CI logs, test reports, and HAR artifacts that were produced against real credentials.
 - Prefer **throwaway/test credentials** in scenarios that run in shared CI.

@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Heads-up:** a failing stage's report hides the credentials in its request and response bodies,
+  in the curl command too, and in the failure messages about a body, which also go into a JUnit XML
+  report. A failed login printed its password twice and each token once. Fields are judged by name,
+  in JSON, MessagePack, forms and multipart: `"password": "[REDACTED]"`. See
+  [Secrets in reports](https://aeresov.github.io/pytest-httpchain/getting-started/#secrets-in-reports)
+  for the rules, and for what still shows. What to know when upgrading:
+  - More headers and URL parameters are hidden as well, CSRF tokens (`X-CSRF-Token`) and webhook
+    signatures (`X-Hub-Signature`) among them: in every place a name is now secret when it ends in
+    a word for a secret, not only when it is listed. So is a value that is wholly a JWT. `true`,
+    `false`, `null` and empty values always show.
+  - A list you set (`httpchain_redact_headers`, `httpchain_redact_query_params`,
+    `httpchain_redact_message_keys`) no longer limits what is hidden to its names. To show one,
+    add it with a `!`: `httpchain_redact_headers = ["!X-Hub-Signature"]`, which keeps the default
+    names.
+  - `httpchain_redact_message_keys` now covers HTTP bodies beside a connection stage's messages, so
+    a project that emptied it shows both whole. The command that empties all three lists still
+    shows everything.
+  - A HAR file written with `httpchain_har_redact` on hides the credentials in bodies too, so it
+    cannot be replayed as it is. Without the setting, HAR files are unchanged.
+- A connection stage's `verify` and `save` failure messages hide the credentials of its messages,
+  as its report section does.
 - **Heads-up:** a template inside text that renders to `null` is an error
   (`Null value in expression '{{ user_id }}': it rendered to None inside text, ...`). It was written
   as the word `None`: a save whose JMESPath matched nothing, or `env()` of a variable that is not
@@ -27,8 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   joined (`Private-Token`, `X-Vault-Token`, `X-CSRF-Token`, `X-Amz-Signature`, `refreshToken`,
   `clientSecret`, `user[password_confirmation]`), becomes a placeholder read from the environment,
   as the names a report redacts do. They were written into the scenario in clear, against what the
-  docs promised. Those now say what is recognized, and what to read the scenario over for. What
-  reports, HAR files and messages redact is unchanged.
+  docs promised. Those now say what is recognized, and what to read the scenario over for.
 - The `httpx` requirement is capped below 1: its 1.0 pre-releases have no `httpx.Auth`, `Timeout`
   or `Limits`, and with one installed pytest failed to start.
 - Development tooling: a test run with `-n` uses xdist's `--dist=worksteal` (in `addopts`), so that
@@ -36,6 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `import curl` and `import har` copied a value a report or a HAR file had hidden under a harmless
+  name (`{"access": "[REDACTED]"}`) as that text. It becomes a placeholder, whatever its name.
 - With pytest-rerunfailures (`--reruns 2`) or flaky, a failed stage was skipped by its own rerun,
   for the abort of its chain it had set itself, and the skip was taken for its result: the run
   passed with a broken stage in it. pytest-retry, which tears the class down between attempts, ran

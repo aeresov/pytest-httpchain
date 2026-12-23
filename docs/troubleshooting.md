@@ -199,12 +199,12 @@ curl -X POST 'https://api.example.com/users?access_token=[REDACTED]' \
   -H 'authorization: [REDACTED]' \
   -H 'content-type: application/json' \
   --compressed \
-  --data-raw '{"name":"Alice"}'
+  --data-raw '{"name":"Alice","password":"[REDACTED]"}'
 ```
 
--   Values the report [redacts](#redacted-in-a-report) stay `[REDACTED]`, and the comment says so: put the real ones in, or switch redaction off for a local run.
+-   Values the report [redacts](#redacted-in-a-report), in the body too, stay `[REDACTED]`, and the comment says so: put the real ones in, or switch redaction off for a local run.
 -   Every header the request carried is sent, bar those curl writes itself: `Host` (unless the request set its own), `Content-Length` (unless there is no body: a bodyless `POST`'s `Content-Length: 0` is kept, as curl would send none), `Transfer-Encoding` and `Connection`. The `Accept-Encoding` httpx sends on its own (`gzip, deflate`, with `br` and `zstd` where their decoders are installed) becomes `--compressed`, which asks for the encodings curl decodes; one the request set itself (`identity`, `br` alone) is kept, and curl sends it in place of its own. `--compressed` is there either way, so that curl decodes a compressed response, as httpx does whatever it asked for. A URL holding `[`, `]`, `{` or `}` (a `[REDACTED]` value, a `filter[id]` parameter) gets `--globoff`, or curl would read them as ranges of URLs to request.
--   A textual body is given as sent, quoted for the shell (a JSON body is not pretty-printed as the `HTTP Request` section shows it). A binary body, or one over 10,000 characters, is read from a file instead (`--data-binary @body.bin`, `@body.txt`), which the comment asks you to create: the [HAR export](getting-started.md#har-export) holds the body (base64 for a binary one). A multipart (`multipart` or `files`) body is given the same way, as sent: its `Content-Type` names the boundary between the parts, and the parts are separated by CRLF line breaks, which a command copied from a terminal can lose; when a part is binary, the body is read from `body.bin`.
+-   A textual body is given as sent, bar the values it hides, quoted for the shell (a JSON body is not pretty-printed as the `HTTP Request` section shows it). A binary body, or one over 10,000 characters, is read from a file instead (`--data-binary @body.bin`, `@body.txt`), which the comment asks you to create: the [HAR export](getting-started.md#har-export) holds the body (base64 for a binary one), its credentials included unless `httpchain_har_redact` is on. A multipart (`multipart` or `files`) body is given the same way, as sent: its `Content-Type` names the boundary between the parts, and the parts are separated by CRLF line breaks, which a command copied from a terminal can lose; when a part is binary, the body is read from `body.bin`.
 -   The scenario's `ssl` settings are not part of the request, so the command has none: add `-k` for `"verify": false`, `--cacert` for a CA bundle, `--cert`/`--key` for a client certificate. Nor does it pin the HTTP version; curl negotiates its own.
 -   Nor is the scenario's `client.proxy`: the command connects directly, or through the proxy curl's own environment variables (`https_proxy`, `http_proxy`) name. For an API reachable only through the proxy, add `-x <proxy url>`.
 -   A [digest-authenticated](usage/requests.md#authentication) request's `Authorization` answered one challenge, with its one-time nonce, so it cannot be sent again: the command leaves it out, and the comment says to add `--digest -u 'user:password'`, which answers a new challenge. A basic or bearer `Authorization` is sent (as `[REDACTED]` to fill in, while redacted).
@@ -213,7 +213,20 @@ curl -X POST 'https://api.example.com/users?access_token=[REDACTED]' \
 
 ### `[REDACTED]` in a Report
 
-The values of credential headers and query parameters are hidden in report sections and in header checks' failure messages (see [Secrets in reports](getting-started.md#secrets-in-reports)). A failed exact match on such a header can then read `expected session=[REDACTED]; Path=/, got session=[REDACTED]; Path=/`: the values differ, both are hidden. Likewise `contains '[REDACTED]' while it shouldn't` is a `not_contains` operand found in the hidden part of the value, and `Illegal header value b'[REDACTED]'` a header value the HTTP library refused, usually for a trailing newline in a token read from a file. A connection stage's messages hide the values of listed keys (`httpchain_redact_message_keys`) in its Connection Exchange section and in the failure messages that quote a message. To see them while debugging locally, switch redaction off for the run:
+The report hides the values of credentials: headers, URL parameters, and fields of a body or of a connection stage's message whose name is on a list or ends in a word for a secret (`password`, `clientSecret`, `X-Vault-Token`). See [Secrets in reports](getting-started.md#secrets-in-reports) for the rules. A failure message hides them too, so it can read:
+
+-   `JMESPath 'access_token' doesn't match: expected "[REDACTED]", got "[REDACTED]"`, or `expected session=[REDACTED]; Path=/, got session=[REDACTED]; Path=/` for a header: the values differ, both are hidden;
+-   `Body contains '[REDACTED]' (not_contains[1]) while it shouldn't`: an operand found in a hidden part of the body, named by its place in the scenario, counted from 0. For a header, which has few operands, the place is left out;
+-   `Body schema validation failed: the value does not satisfy 'type', at $.token`: jsonschema's own message would quote the value;
+-   `Illegal header value b'[REDACTED]'`: a header value the HTTP library refused, usually for a trailing newline in a token read from a file.
+
+If a hidden value is no secret, show that one name with a `!` entry in the list for its place (`httpchain_redact_headers`, `httpchain_redact_query_params`, `httpchain_redact_message_keys` for bodies and messages). The rest stays hidden:
+
+```bash
+pytest -o "httpchain_redact_message_keys=!signature"
+```
+
+To see every value while debugging locally, switch redaction off for the run:
 
 ```bash
 pytest -o httpchain_redact_headers= -o httpchain_redact_query_params= -o httpchain_redact_message_keys=

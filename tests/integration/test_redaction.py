@@ -41,6 +41,56 @@ def test_failing_stage_report_hides_credentials(run_scenario, name, args, leaks)
         assert "x-trace: trace-1" in output
 
 
+_LOGIN = {"username": "ann", "password": "s3cret-pass", "access_token": "s3cret-token"}
+_LOGIN_MUTATION = {
+    "query": "mutation($password: String!) { login(password: $password) { token } }",
+    "variables": {"password": "s3cret-pass"},
+}
+_WRONG_STATUS = [{"verify": {"status": 201}}]
+_WRONG_TYPE = {"properties": {"received": {"properties": {"access_token": {"type": "integer"}}}}}
+# Failing logins: the secrets are in the bodies alone, and the last three
+# checks are about one of them.
+_LEAKS = named(
+    ("json", "/echo/json", {"json": _LOGIN}, _WRONG_STATUS),
+    ("form", "/echo/form", {"form": _LOGIN}, _WRONG_STATUS),
+    ("graphql", "/graphql", {"graphql": _LOGIN_MUTATION}, _WRONG_STATUS),
+    ("jmespath", "/echo/json", {"json": _LOGIN}, [{"verify": {"jmespath": {"received.access_token": "s3cret-expected"}}}]),
+    ("not_contains", "/echo/json", {"json": _LOGIN}, [{"verify": {"body": {"not_contains": ["s3cret-token"]}}}]),
+    ("schema", "/echo/json", {"json": _LOGIN}, [{"verify": {"body": {"schema": _WRONG_TYPE}}}]),
+)
+_QUOTED_BY_THE_CHECK = ("jmespath", "not_contains", "schema")
+
+
+@pytest.mark.parametrize(("name", "path", "body", "response"), _LEAKS)
+def test_failing_login_leaks_nothing(run_scenario, har_dir, pytester, name, path, body, response):
+    """No secret of a body in the terminal, the JUnit XML, which holds the
+    failure message, or a HAR file written with ``httpchain_har_redact``."""
+    login = stage(name, path, request={"method": "POST", "body": body}, response=response)
+    result = run_scenario({"stages": [login]}, args=(*HAR_ARGS, "-o", "httpchain_har_redact=true", "--junitxml=report.xml"))
+
+    result.assert_outcomes(failed=1)
+    output, report, har = result.stdout.str(), (pytester.path / "report.xml").read_text(), json.dumps(har_entries(har_dir))
+    assert [where for where, text in (("output", output), ("report", report), ("har", har)) if "s3cret" in text] == []
+    assert "[REDACTED]" in output
+    assert "[REDACTED]" in har
+    # What names the login is no secret.
+    assert name == "graphql" or "ann" in output
+
+
+@pytest.mark.parametrize(("name", "path", "body", "response"), _LEAKS)
+def test_off_command_shows_every_value(run_scenario, pytester, name, path, body, response):
+    """The command the docs give to switch redaction off, all three lists
+    emptied, does so for bodies and the messages about them."""
+    off = ("-o", "httpchain_redact_headers=", "-o", "httpchain_redact_query_params=", "-o", "httpchain_redact_message_keys=")
+    login = stage(name, path, request={"method": "POST", "body": body}, response=response)
+    result = run_scenario({"stages": [login]}, args=("-s", *off, "--junitxml=report.xml"))
+
+    result.assert_outcomes(failed=1)
+    assert "s3cret" in result.stdout.str()
+    assert "[REDACTED]" not in result.stdout.str()
+    assert ("s3cret" in (pytester.path / "report.xml").read_text()) is (name in _QUOTED_BY_THE_CHECK)
+
+
 @pytest.mark.slow
 def test_rejected_header_value_is_redacted_in_the_failure_message(run_scenario):
     """h11 refuses a header value ending in a newline (a token read from a
