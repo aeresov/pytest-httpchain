@@ -62,10 +62,14 @@ from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, ResponseCodec, se
 class MessageSubject:
     """A connection stage's message, as its response steps' subject: what
     its ``expect`` took (or its ``open`` connected with), a decoded dict.
-    ``present`` is False for a stage that took none (`NO_MESSAGE`)."""
+    ``present`` is False for a stage that took none (`NO_MESSAGE`).
+    ``others`` are the attempt's other messages (what it sent, what ``send()``
+    and ``connect()`` returned), whose secrets a user function's exception may
+    quote too."""
 
     message: Any
     present: bool = True
+    others: tuple[Any, ...] = ()
 
 
 # A connection stage's subject when it took no message: no expect, or an
@@ -89,7 +93,7 @@ def _no_message(purpose: str) -> str:
 def _body_view(subject: Subject, redaction: Redaction, codec: ResponseCodec) -> BodyView:
     """What one step's failures may show of its subject."""
     if isinstance(subject, MessageSubject):
-        return BodyView.of_message(subject.message, redaction)
+        return BodyView.of_message(subject.message, redaction, subject.others)
     return BodyView.of_response(subject, redaction, codec)
 
 
@@ -161,7 +165,9 @@ def process_save(save_model: Save, response: Subject, context: ChainMap[str, Any
                 except UserFunctionError as e:
                     # By its import name alone: the call's kwargs are what its
                     # templates rendered, a credential among them.
-                    raise SaveError(f"Error calling user function '{call_target(func_item)[0]}': {e}", retryable=_raised_retryable(e)) from e
+                    # What the function raised can quote the body.
+                    why = _body_view(response, redaction, codec).exception_text(str(e))
+                    raise SaveError(f"Error calling user function '{call_target(func_item)[0]}': {why}", retryable=_raised_retryable(e)) from e
 
                 if not isinstance(func_result, dict):
                     raise SaveError(f"Save function must return dict, got {type(func_result).__name__}")
@@ -440,7 +446,8 @@ def process_verify(
                 continue
             result = call_user_function(func_item, **_function_subject(response))
         except UserFunctionError as e:
-            failures.add(f"Error calling user function '{name}': {e}", cause=e, listed=f"Error calling user function {named}: {e}", retryable=_raised_retryable(e))
+            why = view.exception_text(str(e))
+            failures.add(f"Error calling user function '{name}': {why}", cause=e, listed=f"Error calling user function {named}: {why}", retryable=_raised_retryable(e))
             continue
         except (pytest.skip.Exception, pytest.fail.Exception) as e:
             end_step(e, f"Function {named}", ("user_functions", i))

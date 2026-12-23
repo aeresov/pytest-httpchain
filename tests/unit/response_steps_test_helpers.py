@@ -114,3 +114,15 @@ def message_is_ack(message):
 
 def saves_from_message(message):
     return {"ack_of": message["ack_of"]}
+
+
+def quotes_the_token(response):
+    raise ValueError(f"got {response.json()['access_token']!r}")
+
+
+def quotes_the_echo(message):
+    raise ValueError(f"the device answered {message['echo']!r}")
+
+
+def quotes_the_message_s_token(message):
+    raise ValueError(f"got {message['access_token']!r}")

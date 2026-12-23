@@ -3527,6 +3527,24 @@ class TestConnectionStages:
         assert not readers()
         return outcomes
 
+    @pytest.mark.parametrize("step", ["verify", "save"])
+    def test_exception_quoting_a_sent_secret_hides_it(self, step):
+        """A reply can echo what the stage sent, under a name of its own."""
+        from tests.unit import connections_test_helpers as helpers
+
+        helpers.peer("carrier", reply=lambda message: [{"echo": message["token"]}])
+        carrier, scenario = self._carrier(
+            [
+                {
+                    "name": "login",
+                    "connection": {"name": "dev", "open": True, "send": {"token": "s3cret"}, "expect": {"timeout": 2}},
+                    "response": [{step: {"user_functions": ["tests.unit.response_steps_test_helpers:quotes_the_echo"]}}],
+                }
+            ]
+        )
+        [outcome] = self._run(carrier, scenario)
+        assert outcome.endswith("the device answered '[REDACTED]'")
+
     def test_open_send_expect_and_the_response_steps(self):
         from tests.unit import connections_test_helpers as helpers
 
