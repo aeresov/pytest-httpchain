@@ -434,7 +434,7 @@ class Redaction:
         write (past Python's digit limit) no line can show: it is left out.
 
         Each value, and each key, by its real type, which is how a line
-        writes it (`response_steps._shown`), never by what it claims to be,
+        writes it (`failure_text._shown`), never by what it claims to be,
         and a string, bytes or number kept as an exact copy made by its base
         type's own method: one posing as another type passes isinstance, and
         read as what it claims it is misread (json.dumps refuses a real int

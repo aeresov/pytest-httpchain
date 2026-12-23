@@ -1813,7 +1813,7 @@ class Carrier:
                     # derived text containing '{{ }}' would be executed as an
                     # expression.
                     save_model = step.save if isinstance(step.save, SubstitutionsSave) else render_save(step.save, context)
-                    step_saved = process_save(save_model, subject, context, codec=codec)
+                    step_saved = process_save(save_model, subject, context, codec=codec, redaction=cls.redaction)
                     # The static checks cannot see dynamically produced keys,
                     # so the shadowing is surfaced here too.
                     for name in sorted(reserved.keys() & step_saved.keys()):

@@ -276,6 +276,9 @@ layers = [
     # the carrier uses it.
     "rendering",
     "validation | har_writer | report_formatter | request_builder | response_steps | parallel_stats | stage_settings",
+    # failure_text says what a failure message may show of a body or a message,
+    # by body_redaction's copy, for response_steps to write.
+    "failure_text",
     # connections is the connection stages' sessions and readers, below
     # response_steps, which judges a message: the carrier injects the match.
     "connections",

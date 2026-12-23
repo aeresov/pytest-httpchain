@@ -1,0 +1,271 @@
+"""What a failure message may show of a response's body, or of a connection
+stage's message (`BodyView`), and how it writes a value (`_shown`).
+
+A message is built from the body's redacted copy, not searched for secrets
+once it is written: such a search misses a token an expression joined to
+another text or reversed, and hides a role ``admin`` because a password is
+``admin`` too. An expression is evaluated on the copy as well, and what the two
+results have in common is shown (`compared`): a value is right or hidden,
+never wrong.
+
+The copy is made when the first message asks for it: a step whose checks pass
+makes none.
+"""
+
+import functools
+import json
+from collections.abc import Mapping
+from typing import Any, NamedTuple, Self
+
+import httpx
+import jmespath
+
+from pytest_httpchain.body_redaction import BodyCopy, copy_body, redacted_value
+from pytest_httpchain.redaction import REDACTED, SHOWN_BYTES, Redaction, cut, shown_bytes
+from pytest_httpchain.wire_codec import ResponseCodec, selected_codec, unpack_msgpack
+
+# What evaluating a JMESPath expression, compiled at validation, raises on
+# what it reads. jmespath's own errors (JMESPathError is a ValueError): a
+# function given the wrong type, `length(id)` on a number, or an unknown
+# function or wrong argument count, found only when it is called. And
+# Python's, from what jmespath hands its functions unchecked: ceil() on
+# 1e400, which json reads as inf (OverflowError), or on NaN (ValueError);
+# contains() on a string, looking for a number (TypeError). Another response
+# or message may hold what the expression needs.
+_JMESPATH_EVALUATION_ERRORS = (ValueError, ArithmeticError, TypeError)
+
+
+class Shown(NamedTuple):
+    """What a message shows of a value."""
+
+    # A JSON value, ``"[REDACTED]"`` where it is hidden whole.
+    value: Any
+    # Whether any of it is hidden.
+    hidden: bool
+
+
+def compared(real: Any, copy: Any) -> Shown:
+    """``real`` as a message may show it, ``copy`` being what stands in its
+    place in the redacted copy, or what an expression made of that. Shown are
+    the members the two have in common, those that hide nothing whatever their
+    name (`_hides_nothing`), and a string the copy hides in part, as the copy
+    has it. Anything else is hidden, a whole object or list too, where the
+    copy's has other keys or another length. ``real`` itself where nothing is.
+
+    Iterative, and each pair of containers compared once: a value may be of
+    any depth, or hold itself."""
+    holder: list[Any] = [None]
+    hidden = False
+    made: dict[tuple[int, int], Any] = {}
+    # Where each value goes, and the two to compare.
+    pending: list[tuple[Any, Any, Any, Any]] = [(holder, 0, real, copy)]
+    while pending:
+        into, slot, value, other = pending.pop()
+        keys: Any = None
+        if _hides_nothing(value):
+            into[slot] = value
+            continue
+        if isinstance(value, Mapping):
+            if isinstance(other, Mapping) and value.keys() == other.keys():
+                keys = value.keys()
+        elif isinstance(value, list | tuple):
+            if isinstance(other, list | tuple) and len(value) == len(other):
+                keys = range(len(value))
+        elif type(value) is type(other) and (value == other or (value != value and other != other)):  # NaN is what NaN is
+            into[slot] = value
+            continue
+        if keys is None:
+            hidden = True
+            into[slot] = other if isinstance(value, str) and isinstance(other, str) and _fits(other, value) else REDACTED
+            continue
+        pair = (id(value), id(other))
+        if pair not in made:
+            made[pair] = dict.fromkeys(keys) if isinstance(value, Mapping) else [None] * len(value)
+            pending.extend((made[pair], key, value[key], other[key]) for key in keys)
+        into[slot] = made[pair]
+    return Shown(holder[0], True) if hidden else Shown(real, False)
+
+
+def _hides_nothing(value: Any) -> bool:
+    """Whether a value is shown whatever its name: null, a boolean, or an
+    empty string, bytes, list or object."""
+    return value is None or isinstance(value, bool) or (isinstance(value, str | bytes | list | tuple | Mapping) and not value)
+
+
+def _fits(shown: str, real: str) -> bool:
+    """Whether ``shown`` is ``real`` with parts of it hidden: the pieces around
+    each ``[REDACTED]`` stand in ``real`` in order, the first at its start, the
+    last at its end. No regular expression, which would try every way to split
+    a text with many hidden parts."""
+    if REDACTED not in shown:
+        # A function rewrote the marker itself: `reverse(token)`.
+        return False
+    first, *middle, last = shown.split(REDACTED)
+    if not (real.startswith(first) and real.endswith(last)):
+        return False
+    at = len(first)
+    for piece in middle:
+        if (at := real.find(piece, at)) == -1:
+            return False
+        at += len(piece)
+    return at <= len(real) - len(last)
+
+
+class BodyView:
+    """What the failure messages of one step may show of a response's body, or
+    of a connection stage's message. With message keys switched off,
+    everything."""
+
+    def __init__(self, redaction: Redaction, *, response: httpx.Response | None = None, codec: ResponseCodec = "auto", message: Any = None) -> None:
+        self._redaction = redaction
+        self._response = response
+        self._codec = codec
+        self._message = message
+
+    @classmethod
+    def of_response(cls, response: httpx.Response, redaction: Redaction, codec: ResponseCodec = "auto") -> Self:
+        """The body of ``response``, which the step reads by ``codec``."""
+        return cls(redaction, response=response, codec=codec)
+
+    @classmethod
+    def of_message(cls, message: Any, redaction: Redaction) -> Self:
+        """A connection stage's ``message``, by the rules of one
+        (`Redaction.message`), but that a boolean is shown."""
+        return cls(redaction, message=message)
+
+    @functools.cached_property
+    def _body_copy(self) -> BodyCopy:
+        assert self._response is not None
+        return copy_body(self._response.content, self._content_type, self._redaction, self._codec)
+
+    @property
+    def _content_type(self) -> str:
+        return "" if self._response is None else self._response.headers.get("content-type", "")
+
+    @functools.cached_property
+    def _copy(self) -> Any:
+        """The copy, as an expression reads it. Asked for only where the body
+        could be parsed, and the copy is one of the same kind."""
+        if self._response is None:
+            return self._redaction.message(self._message)
+        content = self._body_copy.content
+        return unpack_msgpack(content) if selected_codec(self._codec, self._content_type) == "msgpack" else json.loads(content)
+
+    @functools.cached_property
+    def hides(self) -> bool:
+        """Whether anything in the body is hidden."""
+        if not self._redaction.message_keys:
+            return False
+        return compared(self._message, self._copy).hidden if self._response is None else bool(self._body_copy.changes)
+
+    def found(self, expression: str, actual: Any) -> Shown:
+        """What may be shown of ``actual``, the value a JMESPath
+        ``expression`` found in the body."""
+        if not self.hides:
+            return Shown(actual, False)
+        try:
+            copy = jmespath.search(expression, self._copy)
+        except _JMESPATH_EVALUATION_ERRORS:
+            copy = REDACTED  # `abs()` of a number that is hidden
+        return compared(actual, copy)
+
+    def expected(self, expression: str, expected: Any, actual: Any, found: Shown) -> Any:
+        """What may be shown of ``expected``, a value the scenario wants the
+        ``expression`` to find, where it found ``actual`` (``found``, as it may
+        be shown).
+
+        The scenario holds it, so hiding too much costs little: it is hidden
+        whole where the value found is, in any part, and where the expression
+        names a secret and found none, neither a text nor a number that would
+        show it to be harmless (``errors.password``). Else its own names
+        judge it."""
+        if not self._redaction.message_keys or _hides_nothing(expected):
+            return expected
+        harmless = (isinstance(actual, str) and actual != "") or (isinstance(actual, int | float) and not isinstance(actual, bool))
+        if found.hidden or (not harmless and self._names_secret(expression)):
+            return REDACTED
+        copy = self._redaction.message(expected) if self._response is None else redacted_value(expected, self._redaction)
+        return compared(expected, copy).value
+
+    def _names_secret(self, expression: str) -> bool:
+        """Whether an expression says a secret's name anywhere: as a field, as
+        a key it gives, or as text it compares with
+        (``Parameters[?Name=='DB_PASSWORD'].Value``)."""
+        # Its syntax tree's nodes, and what the literals among them hold.
+        nodes: list[dict[str, Any]] = [jmespath.compile(expression).parsed]
+        values: list[Any] = []
+        while nodes:
+            node = nodes.pop()
+            nodes.extend(node.get("children", ()))
+            values.append(node.get("value"))
+        while values:
+            value = values.pop()
+            if isinstance(value, dict):
+                values.extend((*value.keys(), *value.values()))
+            elif isinstance(value, list):
+                values.extend(value)
+            elif self._redaction.redacts_message_key(value):
+                return True
+        return False
+
+
+def json_type(value: Any) -> str:
+    """The JSON type of a value as a message names it: an int and a float are
+    both a number here, whichever the ``type`` matcher's ``integer`` takes.
+
+    Only JSON gets here, the body as parsed and operands validated as JSON, and
+    one thing jmespath hands back that is not: an expression reference
+    (``&name``), from ``not_null(&a)`` or ``to_array(&a)``. That is an
+    ``expref``, as JMESPath names its type (`_evaluation_error`)."""
+    match value:
+        case None:
+            return "null"
+        case bool():
+            return "boolean"
+        case int() | float():
+            return "number"
+        case str():
+            return "string"
+        case bytes():
+            return "binary"
+        case list():
+            return "array"
+        case dict():
+            return "object"
+        case _:
+            return "expref"
+
+
+# Long enough for a small object, short enough to keep a failure one line.
+_SHOWN_MAX = 200
+
+
+def _shown(value: Any) -> str:
+    """A value as a failure message shows it: as JSON, which the scenario is
+    written in (``"5"`` is a string, ``null`` a null), cut at `_SHOWN_MAX`
+    (`redaction.cut`), and bytes as `redaction.shown_bytes` shows them: the
+    forms `Redaction.message_text` finds a listed key's value in.
+
+    JSON gets here, the body as parsed and operands validated as JSON, with
+    two exceptions. A template can render an int past Python's digit limit
+    (``10 ** 5000``), which no conversion to text takes. And jmespath hands
+    back an expression reference (``&name``) as it is, from ``not_null(&a)``
+    or ``to_array(&a)``, or names one in a type error (``length(&a)``).
+    """
+    if issubclass(type(value), bytes):
+        size = bytes.__len__(value)
+        suffix = f"... ({size} bytes)" if size > SHOWN_BYTES else ""
+        return f"{shown_bytes(value)}{suffix}"
+    try:
+        text = json.dumps(value, ensure_ascii=False, default=_shown_non_json)
+    except ValueError:
+        return f"(a {json_type(value)} too long to show)"
+    except TypeError:
+        return "(not JSON: holds a JMESPath expression reference)"
+    return cut(text, _SHOWN_MAX)
+
+
+def _shown_non_json(value: Any) -> str:
+    if issubclass(type(value), bytes):
+        return _shown(value)
+    raise TypeError(f"Cannot show {type(value).__name__} as JSON")
