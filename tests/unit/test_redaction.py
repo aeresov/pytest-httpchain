@@ -465,14 +465,12 @@ def test_message_text_passes_over_a_number_too_long_to_write():
     "posing",
     [
         *(Proxy(1234), Mock(spec=int), Proxy(12.5), Proxy("s3cret"), Mock(spec=str), Mock(spec=bytes), Mock(spec=dict), Mock(spec=list)),
-        # In a ParameterSet: pytest reads a bare value's __class__ itself.
-        pytest.param(Unreadable()),
         # A proxy forwards len() and iterating, which reading bytes or a list
         # needs, so these two read through before as well: they pin that
         # passing over a posing value does not make them raise either.
         *(Proxy(b"s3cret"), Proxy([1234])),
     ],
-    ids=["posing-int", "mock-int", "posing-float", "posing-str", "mock-str", "mock-bytes", "mock-dict", "mock-list", "unreadable", "posing-bytes", "posing-list"],
+    ids=["posing-int", "mock-int", "posing-float", "posing-str", "mock-str", "mock-bytes", "mock-dict", "mock-list", "posing-bytes", "posing-list"],
 )
 def test_message_text_passes_over_a_value_posing_as_one_it_hides(posing):
     """A value a listed key holds that poses as a string, bytes, a number or
@@ -485,6 +483,13 @@ def test_message_text_passes_over_a_value_posing_as_one_it_hides(posing):
     The real values beside it are hidden as ever."""
     text = "JMESPath 'kind' doesn't match: expected 1, got 5678"
     assert DEFAULT_REDACTION.message_text(text, {"token": posing, "api_key": 5678}) == "JMESPath 'kind' doesn't match: expected 1, got [REDACTED]"
+
+
+def test_message_text_passes_over_a_value_whose_class_cannot_be_read():
+    """Nor is one read whose ``__class__`` raises. No row above: pytest reads
+    a parametrized value's itself."""
+    text = "JMESPath 'kind' doesn't match: expected 1, got 5678"
+    assert DEFAULT_REDACTION.message_text(text, {"token": Unreadable(), "api_key": 5678}) == "JMESPath 'kind' doesn't match: expected 1, got [REDACTED]"
 
 
 @pytest.mark.parametrize(
