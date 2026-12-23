@@ -13,7 +13,8 @@ A value that says nothing shows whatever its name: an empty one, and in a
 header or a URL parameter the text ``true`` or ``false``. A value that is wholly
 a JWT (`is_jwt`) is hidden whatever its name.
 
-A connection stage's messages follow the same names, at any depth, in the
+An HTTP body is redacted by the same names in `body_redaction`, which walks it.
+A connection stage's messages follow them too, at any depth, in the
 Connection Exchange section and in the failure messages that quote a message
 (`Redaction.message`, `Redaction.message_text`). What the stage's checks and
 saves see is never redacted. A failure line `Redaction.message_text` redacts
@@ -178,7 +179,7 @@ class Redaction:
                 return ";".join(_redact_cookie_pair(pair) for pair in value.split(";"))
             if lowered == "set-cookie":
                 return _redact_set_cookie(value)
-            return REDACTED if value and (by_name or not _is_boolean_text(value)) else value
+            return REDACTED if value and (by_name or not is_boolean_text(value)) else value
         if self.headers and not by_name and is_jwt(value):
             return REDACTED
         if lowered in _URL_HEADERS:
@@ -207,7 +208,7 @@ class Redaction:
         if not value or not self.query_params or _in_names(name, self.shown_query_params):
             return False
         if self.redacts_query_param(name):
-            return by_name or not _is_boolean_text(value)
+            return by_name or not is_boolean_text(value)
         return not by_name and is_jwt(value)
 
     def url(self, url: str | httpx.URL, *, by_name: bool = False) -> str:
@@ -295,7 +296,7 @@ class Redaction:
                 return str.__str__(name)
         return None
 
-    def _shown_string(self, text: str) -> str:
+    def string(self, text: str) -> str:
         """A string no name hides, as it may be shown: a JWT hidden, a URL as
         `url` shows it, any other as it is."""
         if "eyJ" in text and is_jwt(text):
@@ -337,7 +338,7 @@ class Redaction:
                 return copy
             if not shown and issubclass(type(member), str):
                 text = str.__str__(member)
-                return member if (as_shown := self._shown_string(text)) == text else as_shown
+                return member if (as_shown := self.string(text)) == text else as_shown
             return member
 
         root = copied(value, False)
@@ -478,7 +479,7 @@ class Redaction:
                 seen.add((id(value), says))
                 pending.extend((member, says) for member in value)
             elif says != _HIDDEN:
-                if says != _SHOWN and issubclass(kind, str) and self._shown_string(exact := str.__str__(value)) != exact:
+                if says != _SHOWN and issubclass(kind, str) and self.string(exact := str.__str__(value)) != exact:
                     found.setdefault((str, exact), exact)
             elif issubclass(kind, str | bytes):
                 exact = str.__str__(value) if issubclass(kind, str) else bytes.__bytes__(value)
@@ -610,7 +611,7 @@ def _holds_secret(name: str, names: frozenset[str], shown: frozenset[str]) -> bo
     return _in_names(name, names) or names_secret(name)
 
 
-def _is_boolean_text(value: str) -> bool:
+def is_boolean_text(value: str) -> bool:
     """``true`` or ``false`` as text, which is no secret: every CORS response
     has an ``Access-Control-Allow-Credentials: true``."""
     return value.lower() in ("true", "false")

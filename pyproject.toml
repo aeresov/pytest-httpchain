@@ -282,6 +282,9 @@ layers = [
     "body_schema",
     # scoping reads stage marks with utils.parse_marker (scoping.SkipCause).
     "scoping",
+    # body_redaction makes the copy of an HTTP body that everything showing
+    # one shows, by redaction's rules and wire_codec's codecs.
+    "body_redaction",
     "utils | redaction",
     "userfunc",
     "models",
