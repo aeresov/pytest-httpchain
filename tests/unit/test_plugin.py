@@ -279,6 +279,10 @@ class TestPytestConfigure:
             pytest.param(ConfigOptions.REDACT_HEADERS, '"Authorization', "No closing quotation", id="redact-headers-unbalanced-quote"),
             pytest.param(ConfigOptions.REDACT_QUERY_PARAMS, "'token", "No closing quotation", id="redact-query-unbalanced-quote"),
             pytest.param(ConfigOptions.REDACT_MESSAGE_KEYS, '"token', "No closing quotation", id="redact-message-keys-unbalanced-quote"),
+            # An exception without a name shows nothing: a typo, or a space after it.
+            pytest.param(ConfigOptions.REDACT_HEADERS, "!", "httpchain_redact_headers: '!' must be followed by a name", id="redact-headers-bare-exception"),
+            pytest.param(ConfigOptions.REDACT_QUERY_PARAMS, "! token", "httpchain_redact_query_params: '!' must be followed by a name", id="redact-query-bare-exception"),
+            pytest.param(ConfigOptions.REDACT_MESSAGE_KEYS, "pin, !", "httpchain_redact_message_keys: '!' must be followed by a name", id="redact-message-keys-bare-exception"),
             # The same two wrappers as a non-integer above, around pytest's own
             # "invalid truth value" message.
             pytest.param(ConfigOptions.HAR_REDACT, "maybe", "invalid truth value 'maybe'", id="har-redact-not-a-boolean"),
@@ -319,6 +323,7 @@ _DEFAULT_QUERY_PARAMS = DEFAULT_REDACTION.query_params
         pytest.param("httpchain_redact_headers = Authorization, Cookie", {"authorization", "cookie"}, _DEFAULT_QUERY_PARAMS, False, id="comma-separated"),
         pytest.param("httpchain_redact_query_params =\n    sig\n    Session_Id", _DEFAULT_HEADERS, {"sig", "session_id"}, False, id="one-per-line"),
         pytest.param("httpchain_redact_headers =\nhttpchain_redact_query_params =", set(), set(), False, id="empty-disables"),
+        pytest.param("httpchain_redact_query_params = !signature", _DEFAULT_HEADERS, _DEFAULT_QUERY_PARAMS, False, id="exceptions-keep-the-default"),
         pytest.param("httpchain_har_redact = true", _DEFAULT_HEADERS, _DEFAULT_QUERY_PARAMS, True, id="har-redact"),
     ],
 )

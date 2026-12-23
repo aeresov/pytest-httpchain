@@ -652,20 +652,22 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         (ConfigOptions.MAX_PARALLEL_ITERATIONS, "Maximum number of parallel iterations allowed per stage.", "int", DEFAULT_MAX_PARALLEL_ITERATIONS),
         (
             ConfigOptions.REDACT_HEADERS,
-            "Headers (case-insensitive, separated by whitespace or commas) whose values report sections and failure messages show as [REDACTED]; empty disables.",
+            "Headers (case-insensitive, separated by whitespace or commas) whose values report sections and failure messages show as [REDACTED], "
+            "besides those whose name ends in a word for a secret; !name shows one; empty disables.",
             "args",
             list(DEFAULT_REDACT_HEADERS),
         ),
         (
             ConfigOptions.REDACT_QUERY_PARAMS,
-            "Query parameters (case-insensitive, separated by whitespace or commas) whose values URLs in report sections show as [REDACTED]; empty disables.",
+            "Query parameters (case-insensitive, separated by whitespace or commas) whose values URLs in report sections show as [REDACTED], "
+            "besides those whose name ends in a word for a secret; !name shows one; empty disables.",
             "args",
             list(DEFAULT_REDACT_QUERY_PARAMS),
         ),
         (
             ConfigOptions.REDACT_MESSAGE_KEYS,
-            "Connection message keys (case-insensitive, separated by whitespace or commas) whose values, at any depth, "
-            "the Connection Exchange section and failure messages show as [REDACTED]; empty disables.",
+            "Fields of HTTP bodies and keys of connection messages (case-insensitive, separated by whitespace or commas) whose values report sections "
+            "and failure messages show as [REDACTED], besides those whose name ends in a word for a secret; !name shows one; empty disables.",
             "args",
             list(DEFAULT_REDACT_MESSAGE_KEYS),
         ),
@@ -701,7 +703,7 @@ _HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 
 
 def _redaction_names(config: pytest.Config, option: ConfigOptions, *, header_names: bool) -> list[str]:
-    """A redaction list's names.
+    """A redaction list's entries: names, and ``!name`` exceptions.
 
     Split at commas too: shlex alone reads ``Authorization, Cookie`` as
     ``Authorization,`` and ``Cookie``, and a name that can never match would
@@ -710,7 +712,8 @@ def _redaction_names(config: pytest.Config, option: ConfigOptions, *, header_nam
 
     A native ``[tool.pytest]`` table has pytest check a TOML list's items;
     ``[tool.pytest.ini_options]`` hands the list over as written, so a
-    non-string item is refused here, in pytest's own words.
+    non-string item is refused here, in pytest's own words. So is a ``!`` that
+    names nothing (``! token`` is two entries): it would show nothing.
     """
     try:
         entries = config.getini(option)
@@ -720,10 +723,12 @@ def _redaction_names(config: pytest.Config, option: ConfigOptions, *, header_nam
         if not isinstance(entry, str):
             raise pytest.UsageError(f"{option}: expects a list of strings, but item at index {i} is {type(entry).__name__}: {entry!r}")
     names = [name.strip() for entry in entries for name in entry.split(",") if name.strip()]
-    if header_names:
-        for name in names:
-            if not _HEADER_NAME.fullmatch(name):
-                raise pytest.UsageError(f"{option}: {name!r} is not a header name")
+    for name in names:
+        shown = name.removeprefix("!")
+        if not shown:
+            raise pytest.UsageError(f"{option}: '!' must be followed by a name")
+        if header_names and not _HEADER_NAME.fullmatch(shown):
+            raise pytest.UsageError(f"{option}: {name!r} is not a header name")
     return names
 
 

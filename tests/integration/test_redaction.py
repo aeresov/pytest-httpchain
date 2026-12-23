@@ -75,15 +75,27 @@ def test_relative_url_failure_message_is_redacted(run_scenario):
 
 
 def test_configured_list_replaces_the_default(run_scenario):
-    """A list names every header to redact: Authorization is shown once the
-    list leaves it out."""
-    request = {"headers": {"Authorization": "Bearer visible", "X-Tenant-Secret": "s3cret-tenant"}}
+    """A list replaces the default names: Cookie, which only the default list
+    hides, is shown once the list leaves it out."""
+    request = {"headers": {"Cookie": "sid=visible", "X-Tenant-Secret": "s3cret-tenant"}}
     result = run_scenario({"stages": [stage("custom_list", "/bad", request=request)]}, args=("-s", "-o", "httpchain_redact_headers=X-Tenant-Secret"))
 
     result.assert_outcomes(failed=1)
     output = result.stdout.str()
     assert "x-tenant-secret: [REDACTED]" in output
-    assert "authorization: Bearer visible" in output
+    assert "cookie: sid=visible" in output
+
+
+def test_exception_shows_one_header(run_scenario):
+    """A ``!`` entry shows the one header it names, a webhook's signature a
+    test is about, and leaves the default names in force."""
+    request = {"headers": {"X-Hub-Signature": "visible", "Authorization": "Bearer s3cret"}}
+    result = run_scenario({"stages": [stage("one_shown", "/bad", request=request)]}, args=("-s", "-o", "httpchain_redact_headers=!X-Hub-Signature"))
+
+    result.assert_outcomes(failed=1)
+    output = result.stdout.str()
+    assert "x-hub-signature: visible" in output
+    assert "authorization: [REDACTED]" in output
 
 
 def test_redirect_location_query_is_redacted(run_scenario):

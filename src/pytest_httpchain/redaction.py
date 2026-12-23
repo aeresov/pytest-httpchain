@@ -1,28 +1,30 @@
 """Credential redaction for everything that shows an HTTP exchange or a
 connection's messages.
 
-One set of rules, shared by the report sections, the HAR export and the
-failure messages that echo a header (verification and request errors): the
-value of a listed header, and of a listed query parameter wherever a URL is
-shown, prints as ``[REDACTED]``. Names stay visible, so a report still says
-which credential was sent. Bodies are never touched: their shape is the
-scenario's own, and guessing at it would hide data without making the output
-safe.
+One set of rules, shared by the report sections, the HAR export, the failure
+messages and the importer: the value of a name that holds a secret prints as
+``[REDACTED]``. Names stay visible, so a report still says which credential was
+sent. A name holds a secret when the list for its kind (headers, URL
+parameters, message keys) has it, or when it ends in a word for one
+(`names_secret`), unless a ``!name`` entry of that list shows it. An empty list
+switches its kind off altogether.
 
-A connection stage's messages are the exception, by key name: they have no
-wire form the report shows, no headers or query to carry a credential apart
-from the data, so the value under a listed message key, at any depth, prints
-as ``[REDACTED]`` in the Connection Exchange section and in the failure
-messages that quote a message (`Redaction.message`, `Redaction.message_text`).
-What the stage's checks and saves see is never redacted. A failure line
-`Redaction.message_text` redacts shows bytes and long text as `shown_bytes` and
-`cut` write them: the forms it looks for a secret in, each value taken by its
-real type, as the line writes it.
+A value that says nothing shows whatever its name: an empty one, and in a
+header or a URL parameter the text ``true`` or ``false``. A value that is wholly
+a JWT (`is_jwt`) is hidden whatever its name.
+
+A connection stage's messages follow the same names, at any depth, in the
+Connection Exchange section and in the failure messages that quote a message
+(`Redaction.message`, `Redaction.message_text`). What the stage's checks and
+saves see is never redacted. A failure line `Redaction.message_text` redacts
+shows bytes and long text as `shown_bytes` and `cut` write them: the forms it
+looks for a secret in, each value taken by its real type, as the line writes it.
 """
 
 import json
 import re
 from collections.abc import Iterable, Mapping
+from functools import lru_cache
 from typing import Any, cast
 from urllib.parse import unquote_plus
 
@@ -31,7 +33,9 @@ import httpx
 REDACTED = "[REDACTED]"
 
 # The ini defaults (`httpchain_redact_headers`, `httpchain_redact_query_params`):
-# the credential carriers common enough that a report showing them is a leak.
+# the credential carriers common enough that a report showing them is a leak,
+# those that say so themselves (`names_secret`) included, for a reader of the
+# setting. A list of a user's own replaces these names, and only these.
 DEFAULT_REDACT_HEADERS = ("Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie", "X-API-Key", "API-Key", "X-Auth-Token")
 DEFAULT_REDACT_QUERY_PARAMS = ("access_token", "refresh_token", "id_token", "api_key", "apikey", "client_secret", "password", "token")
 # And `httpchain_redact_message_keys`: both lists, lowercased, as a message's
@@ -50,46 +54,113 @@ _SET_COOKIE_SEPARATOR = re.compile(r"(,\s*)(?=[^;,=\s]+=)")
 # "scheme://authority": the authority runs up to the first "/", "?" or "#".
 _URL_AUTHORITY = re.compile(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)(?P<authority>[^/?#]*)")
 
+# What the last words of a name that says it holds a secret are, the name
+# lowercased and its separators dropped, so that ``X-Vault-Token``,
+# ``refreshToken`` and ``user[password_confirmation]`` read alike. A token
+# that marks a place in a list of results (``nextPageToken``) or counts them
+# (``max_token``) is none (`_PLACE_TOKEN`), nor is what a name says about a
+# secret (``token_type``, ``accessKeyId``). ``key`` alone says nothing.
+_SECRET_NAME = re.compile(
+    r"(?:token|passwd|pwd|passphrase|passcode|authorization|signature|assertion|jwt|otp"
+    r"|(?:secret|password|credential|(?:api|access|private|secret|subscription|auth|application|signing|encryption|master|functions)key)s?"
+    r"|^(?:user|login)?pass|^sig"
+    r")(?:confirm(?:ation)?|repeat|again|value|new|old)?\d*$"
+)
+# The names of a place or a count, read as written: the word before ``token``
+# starts one of its own, as it does not in ``adminToken`` or ``garmin_token``.
+_PLACE_TOKEN = re.compile(
+    r"(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z]))"
+    r"(?i:(?:next)?page|next|prev|previous|continuation|pagination|cursor|skip|delta|sync|max|min"
+    r"|forward|backward|sequence|resume|resumption|rewrite|per|first|offset|start|starting|before|after|lock|consistency|idempotency)"
+    r"[^A-Za-z0-9]*(?i:token)[^A-Za-z]*$"
+)
+
+# A JWT, signed (three parts) or encrypted (five), any but the first perhaps
+# empty, alone or as a header carries it. Its header is a JSON object, whose
+# ``{"`` base64 writes ``eyJ``.
+_JWT = re.compile(r"\s*(?:(?i:bearer)\s+)?eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*){2,4}\s*")
+_URL = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*:/)?/\S*")
+# The bracketed parts of a form's nested name: ``user[pin][]``.
+_NAME_PART = re.compile(r"\[([^\[\]]*)\]")
+
+
+@lru_cache(maxsize=4096)
+def names_secret(name: str) -> bool:
+    """Whether ``name`` ends in a word for a secret: ``X-Vault-Token``,
+    ``clientSecret``, ``user[password_confirmation]``."""
+    return _PLACE_TOKEN.search(name) is None and _SECRET_NAME.search(re.sub(r"[^a-z0-9]", "", name.lower())) is not None
+
+
+def is_jwt(text: str) -> bool:
+    """Whether the whole of ``text`` is a JWT, after ``Bearer`` or not."""
+    return _JWT.fullmatch(text) is not None
+
+
+def is_url(text: str) -> bool:
+    """Whether the whole of ``text`` is a URL that may carry credentials: with
+    a scheme, or from a ``/`` on (a link the server gave relative)."""
+    return _URL.fullmatch(text) is not None
+
 
 class Redaction:
-    """Which header, query-parameter and message-key values to hide, by
-    case-insensitive name.
+    """Which header, query-parameter and message-key values to hide.
 
-    Empty sets redact nothing. An empty value is shown as it is: an empty
-    ``Authorization`` hides nothing, and is worth seeing when a template
-    rendered to "".
+    Each kind is given the entries of its list: names, which replace the
+    default ones, and ``!name`` exceptions, each matched case-insensitively
+    against a whole name or the last part of a nested one (``pin`` against
+    ``user[pin]``). Exceptions alone leave the default names in force. A name
+    in none of the two is judged by its words (`names_secret`). ``headers``,
+    ``query_params`` and ``message_keys`` are the names in force, the
+    ``shown_*`` sets the exceptions.
+
+    No entries redact nothing of that kind. An empty value is shown as it is:
+    an empty ``Authorization`` hides nothing, and is worth seeing when a
+    template rendered to "".
     """
 
-    __slots__ = ("headers", "message_keys", "query_params")
+    __slots__ = ("headers", "message_keys", "query_params", "shown_headers", "shown_message_keys", "shown_query_params")
 
     def __init__(self, headers: Iterable[str] = (), query_params: Iterable[str] = (), message_keys: Iterable[str] = ()) -> None:
-        self.headers = frozenset(name.lower() for name in headers)
-        self.query_params = frozenset(name.lower() for name in query_params)
-        self.message_keys = frozenset(name.lower() for name in message_keys)
+        self.headers, self.shown_headers = _listed_names(headers, DEFAULT_REDACT_HEADERS)
+        self.query_params, self.shown_query_params = _listed_names(query_params, DEFAULT_REDACT_QUERY_PARAMS)
+        self.message_keys, self.shown_message_keys = _listed_names(message_keys, DEFAULT_REDACT_MESSAGE_KEYS)
 
     def redacts_header(self, name: str) -> bool:
-        return name.lower() in self.headers
+        return _holds_secret(name, self.headers, self.shown_headers)
+
+    def shows_header(self, name: str) -> bool:
+        """Whether a ``!`` entry names the header, whose value then shows
+        whatever it looks like."""
+        return _in_names(name, self.shown_headers)
 
     def redacts_query_param(self, name: str) -> bool:
         """``name`` as decoded: ``api_key`` for a query's ``api%5Fkey``."""
-        return name.lower() in self.query_params
+        return _holds_secret(name, self.query_params, self.shown_query_params)
 
-    def header(self, name: str, value: str) -> str:
+    def header(self, name: str, value: str, *, by_name: bool = False) -> str:
         """One header's value as it may be shown.
 
         ``Cookie`` keeps each cookie's name and ``Set-Cookie`` its cookie's
-        name and attributes; any other listed header is hidden whole. A header
+        name and attributes; any other header holding a secret is hidden
+        whole, one whose value is ``true`` or ``false`` aside. A header
         carrying a URL has that URL's query redacted.
+
+        ``by_name`` judges by names alone, whatever the values look like: the
+        importer's way, which leaves a secret out of a file to commit.
         """
         lowered = name.lower()
+        if self.shows_header(name):
+            return value
         if self.redacts_header(name):
             if lowered == "cookie":
                 return ";".join(_redact_cookie_pair(pair) for pair in value.split(";"))
             if lowered == "set-cookie":
                 return _redact_set_cookie(value)
-            return REDACTED if value else value
+            return REDACTED if value and (by_name or not _is_boolean_text(value)) else value
+        if self.headers and not by_name and is_jwt(value):
+            return REDACTED
         if lowered in _URL_HEADERS:
-            return self.url(value)
+            return self.url(value, by_name=by_name)
         return value
 
     def header_items(self, headers: httpx.Headers) -> list[tuple[str, str]]:
@@ -105,23 +176,32 @@ class Redaction:
         return REDACTED if value and self.redacts_header(header) else value
 
     def query_param(self, name: str, value: str) -> str:
-        """One decoded query parameter's value as it may be shown."""
-        return REDACTED if value and self.redacts_query_param(name) else value
+        """One decoded query parameter's value as it may be shown, as `url`
+        shows it."""
+        return REDACTED if self._hides_param(name, value, by_name=False) else value
 
-    def url(self, url: str | httpx.URL) -> str:
+    def _hides_param(self, name: str, value: str, *, by_name: bool) -> bool:
+        """Whether a parameter's ``value`` is hidden, both as decoded."""
+        if not value or not self.query_params or _in_names(name, self.shown_query_params):
+            return False
+        if self.redacts_query_param(name):
+            return by_name or not _is_boolean_text(value)
+        return not by_name and is_jwt(value)
+
+    def url(self, url: str | httpx.URL, *, by_name: bool = False) -> str:
         """A URL as it may be shown, otherwise exactly as written.
 
-        The listed parameters' values are replaced in the query and in a
+        The hidden parameters' values are replaced in the query and in a
         ``key=value`` fragment (OAuth's implicit flow returns its token there).
         The userinfo is redacted along with ``Authorization``: httpx sends it
-        as that header's Basic credentials.
+        as that header's Basic credentials. ``by_name`` as in `header`.
         """
         text = str(url)
         before_fragment, hash_mark, fragment = text.partition("#")
         before_query, question_mark, query = before_fragment.partition("?")
-        if "authorization" in self.headers:
+        if self.redacts_header("authorization"):
             before_query = _URL_AUTHORITY.sub(_redact_userinfo, before_query, count=1)
-        return f"{before_query}{question_mark}{self._query(query)}{hash_mark}{self._query(fragment)}"
+        return f"{before_query}{question_mark}{self._query(query, by_name=by_name)}{hash_mark}{self._query(fragment, by_name=by_name)}"
 
     def error_text(self, text: str, headers: httpx.Headers) -> str:
         """An error message about a request with ``headers``, as it may be shown.
@@ -141,14 +221,20 @@ class Redaction:
         return text
 
     def redacts_message_key(self, key: object) -> bool:
-        """Whether ``key`` names a listed message key: a str by its real type,
-        read with str's own ``lower()``, whatever a subclass's says, so a
-        key posing as a str (its ``__class__`` naming str) is none."""
-        return issubclass(type(key), str) and str.lower(cast(str, key)) in self.message_keys
+        """Whether ``key`` names a message's secret: a str by its real type,
+        read as an exact copy str's own method makes, whatever a subclass's
+        says, so a key posing as a str (its ``__class__`` naming str) is
+        none."""
+        return issubclass(type(key), str) and _holds_secret(str.__str__(cast(str, key)), self.message_keys, self.shown_message_keys)
+
+    def shows_message_key(self, key: object) -> bool:
+        """Whether a ``!`` entry names ``key``, read as `redacts_message_key`
+        reads it: what is under it then shows whatever it looks like."""
+        return issubclass(type(key), str) and _in_names(str.__str__(cast(str, key)), self.shown_message_keys)
 
     def message(self, value: Any) -> Any:
         """A connection message (or what ``send()`` returned) as it may be
-        shown: a copy, in which the value of each listed key, at any depth,
+        shown: a copy, in which the value of each key naming a secret, at any depth,
         is ``[REDACTED]``, unless it is empty (null, ``""``, ``b""``, ``[]``
         or ``{}``), which hides nothing. With no key listed, ``value`` itself.
 
@@ -298,15 +384,15 @@ class Redaction:
                     pass
         return list(found.values())
 
-    def _query(self, query: str) -> str:
-        """``query`` with the listed parameters' values replaced, the rest (and
+    def _query(self, query: str, *, by_name: bool) -> str:
+        """``query`` with the hidden parameters' values replaced, the rest (and
         its encoding) left as written."""
         if "=" not in query:
             return query
         pairs = []
         for pair in query.split("&"):
             key, equals, value = pair.partition("=")
-            if value and self.redacts_query_param(unquote_plus(key)):
+            if self._hides_param(unquote_plus(key), unquote_plus(value), by_name=by_name):
                 pair = f"{key}{equals}{REDACTED}"
             pairs.append(pair)
         return "&".join(pairs)
@@ -379,6 +465,47 @@ def _hide_cut(text: str, written: str, hidden: str = REDACTED, *, shortest: int 
             at += len(hidden) - shown
         start = at + len(_CUT_MARKER)
     return text
+
+
+def _listed_names(entries: Iterable[str], default: Iterable[str]) -> tuple[frozenset[str], frozenset[str]]:
+    """A list's entries as (the names in force, the ``!`` exceptions), both
+    lowercased. Exceptions alone are to the ``default`` names."""
+    lowered = [entry.lower() for entry in entries]
+    shown = frozenset(entry[1:] for entry in lowered if entry.startswith("!"))
+    names = frozenset(entry for entry in lowered if not entry.startswith("!"))
+    if shown and not names:
+        names = frozenset(name.lower() for name in default)
+    return names, shown
+
+
+def _in_names(name: str, names: frozenset[str]) -> bool:
+    """Whether ``names`` holds ``name``, whole or its last part."""
+    if not names:
+        return False
+    lowered = name.lower()
+    return lowered in names or ("[" in lowered and _last_part(lowered) in names)
+
+
+def _last_part(name: str) -> str:
+    """What a nested name (``user[pin]``, ``user[pin][]``, ``pin[0]``) calls
+    its value: the last bracketed part that is neither empty nor an index,
+    else what comes before the brackets."""
+    parts = [part for part in _NAME_PART.findall(name) if part and not part.isdecimal()]
+    return parts[-1] if parts else name.partition("[")[0]
+
+
+def _holds_secret(name: str, names: frozenset[str], shown: frozenset[str]) -> bool:
+    """Whether what ``name`` names is hidden, by a list's names in force and
+    its exceptions. No names is a list switched off."""
+    if not names or _in_names(name, shown):
+        return False
+    return _in_names(name, names) or names_secret(name)
+
+
+def _is_boolean_text(value: str) -> bool:
+    """``true`` or ``false`` as text, which is no secret: every CORS response
+    has an ``Access-Control-Allow-Credentials: true``."""
+    return value.lower() in ("true", "false")
 
 
 def _empty(value: Any) -> bool:
