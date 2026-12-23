@@ -1893,6 +1893,13 @@ class TestRetry:
             carrier.execute_stage(stage, fixtures or {})
         return carrier, sent
 
+    def test_polls_with_a_slice(self, monkeypatch):
+        """The message of a check that fails is written at each attempt."""
+        self._waits(monkeypatch)
+        response = [{"verify": {"jmespath": {"jobs[:1].state": ["done"]}}}]
+        _cls, sent = self._run({"retry": {"attempts": 3}, "response": response}, lambda n, request: httpx.Response(200, json={"jobs": [{"state": "done" if n == 3 else "queued"}]}))
+        assert len(sent) == 3
+
     def test_polls_until_the_response_steps_pass(self, monkeypatch):
         """Each attempt renders its request anew, a uuid4() included, and runs
         every response step in a fresh context: the failed attempts' saves are

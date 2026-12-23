@@ -154,7 +154,7 @@ Each field of a body is judged by its own name, at any depth:
 
 That holds for JSON, whatever its `Content-Type`, a GraphQL request's `variables`, MessagePack, forms and multipart parts. Any other body is shown as sent. Hiding a value changes nothing around it, and a body with nothing to hide prints exactly as it was sent.
 
-A failed check on a body hides the same values in its message, which also goes into a JUnit XML report: see [JMESPath assertions](usage/responses.md#jmespath-assertions), [body text](usage/responses.md#body-content-checks) and [JSON Schema](usage/responses.md#json-schema-validation). An exception a user function raises is searched for them, quoted or, from 12 characters on, bare. A reason you write in `pytest.fail()` or `pytest.skip()` is printed as written.
+A failed check on a body hides the same values in its message, which also goes into a JUnit XML report: see [JMESPath assertions](usage/responses.md#jmespath-assertions), [body text](usage/responses.md#body-content-checks) and [JSON Schema](usage/responses.md#json-schema-validation). An exception a user function raises is searched for them, and for what the report hides in headers and URLs: in quotes or, from 12 characters on, without them. A reason you write in `pytest.fail()` or `pytest.skip()` is printed as written.
 
 A [connection stage](usage/connections.md#reports)'s messages follow the same names, in its Connection Exchange section and in its failure messages, with one difference: under a secret name the whole value is hidden, an object, a list or a sentence included, unless a `!name` entry opens it.
 
@@ -168,7 +168,7 @@ A name that is too vague to guess is not hidden: `key`, `code`, `pin`, `tokens`,
 -   the rejected value that Spring (`rejectedValue`) or express-validator (`value` beside `path`) repeats in a validation error;
 -   a token in a URL's path, or in free text;
 -   in a failure message: a failed `contains` or `matches` operand that is not a JWT; an expected value whose expression names no secret (`Parameter.Value`) or found a harmless string (`access_token || error`); a secret written in the expression itself; a save pattern or a template error that quotes a saved token;
--   in an exception from a user function: a secret of fewer than 12 characters that is not in quotes, the ends of a long one pytest shortened with `...`, and one cut off at the end of `response.text[:200]`;
+-   in an exception from a user function: a secret of fewer than 12 characters that is not in quotes, a cookie's value of fewer than 12 in quotes or not, the ends of a long one pytest shortened with `...`, and one cut off at the end of `response.text[:200]`;
 -   an exception from a connection adapter or from a function called in a template, and an adapter's `debug_info()`;
 -   in a HAR file, a MessagePack body whose map keys are not text;
 -   a parametrized value, which becomes part of the test's name;

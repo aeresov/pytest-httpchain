@@ -11,7 +11,7 @@ import msgpack
 import pytest
 
 from pytest_httpchain.failure_text import BodyView, Shown, compared, replace_all
-from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION
+from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, Redaction
 from pytest_httpchain.redaction import REDACTED as R
 
 
@@ -84,6 +84,34 @@ def test_many_hidden_parts_finish():
     assert compared("ab" * 5_000, f"{R}b" * 5_000) == Shown(f"{R}b" * 5_000, True)
 
 
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "@",
+        "*",
+        "a.b",
+        "a[0]",
+        "a[-1:]",
+        "a[1:9:2].b",
+        "a[]",
+        "a[*].b",
+        "a.*.b",
+        "a[?b == `1` && !c || d].e",
+        "[a, b]",
+        "{x: a}",
+        "a | b",
+        "sort_by(a, &b)",
+        '`{"x": [1, null]}`',
+        "'x'",
+    ],
+)
+def test_expected_reads_any_expression(expression):
+    """Whether an expression names a secret is read off its syntax tree,
+    whatever its nodes hold (a slice's bounds are none)."""
+    view = BodyView.of_response(httpx.Response(200, json={}), DEFAULT_REDACTION)
+    assert view.expected(expression, [1], None, view.found("@", None)) == [1]
+
+
 _FORM = {"content-type": "application/x-www-form-urlencoded"}
 _LOGIN = httpx.Request("POST", "https://x.test/login?token=q-secret", headers=_FORM, content=b"user=u&password=p1")
 _TOKENS = httpx.Response(200, json={"access_token": "s3cret", "refresh_token": "s3cret-refresh-1", "id_token": "s3cret-refresh-10", "otp": 4711, "id": 1234}, request=_LOGIN)
@@ -120,6 +148,48 @@ def _exception_text(text: str, response: httpx.Response = _TOKENS) -> str:
 )
 def test_exception_text(text, shown):
     assert _exception_text(text) == shown
+
+
+_SESSION = httpx.Response(
+    200,
+    headers=[("set-cookie", "sid=s3cret-cookie; Path=/"), ("set-cookie", "lang=en"), ("x-api-key", "k1"), ("x-trace", "t1")],
+    request=httpx.Request(
+        "GET",
+        "https://x.test/",
+        headers={"authorization": "Bearer s3cret-header", "cookie": "sid=s3cret-sent-1; theme=dark", "x-vault-token": "v1", "referer": "/a?token=t&page=2"},
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        pytest.param(
+            f"no: {_SESSION.headers}",
+            f"no: Headers([('set-cookie', 'sid={R}; Path=/'), ('set-cookie', 'lang={R}'), ('x-api-key', '{R}'), ('x-trace', 't1')])",
+            id="response-headers",
+        ),
+        pytest.param(
+            f"no: {_SESSION.request.headers}",
+            f"no: Headers({{'host': 'x.test', 'authorization': '[secure]', 'cookie': 'sid={R}; theme={R}', 'x-vault-token': '{R}', 'referer': '/a?token={R}&page=2'}})",
+            id="request-headers",
+        ),
+        pytest.param(f"no: {_SESSION.request.headers.raw[1:3]}", f"no: [(b'authorization', b'{R}'), (b'cookie', b'sid={R}; theme={R}')]", id="as-bytes"),
+        pytest.param(f"sent {_SESSION.request.headers['authorization']}!", f"sent {R}!", id="bare"),
+        pytest.param("token s3cret-header", f"token {R}", id="without-its-scheme"),
+        pytest.param(f"no: {_SESSION.cookies}", f"no: <Cookies[<Cookie sid={R} for x.test />, <Cookie lang=en for x.test />]>", id="cookies"),
+        # Many a short cookie is a plain word.
+        pytest.param("got 'k1', 'v1', k1, 'en', 'dark'", f"got '{R}', '{R}', k1, 'en', 'dark'", id="short"),
+    ],
+)
+def test_exception_text_hides_what_the_headers_hide(text, shown):
+    assert _exception_text(text, _SESSION) == shown
+
+
+@pytest.mark.parametrize("names", [["!authorization", "!set-cookie"], []], ids=["exceptions", "off"])
+def test_exception_text_shows_the_headers_the_report_shows(names):
+    text = "no: Bearer s3cret-header, 'sid=s3cret-cookie; Path=/', s3cret-cookie"
+    assert BodyView.of_response(_SESSION, Redaction(names)).exception_text(text) == text
 
 
 def test_exception_text_searches_redirected_requests():

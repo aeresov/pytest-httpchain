@@ -331,9 +331,10 @@ JMESPath 'errors.password' doesn't match: expected "blank", got "too_short"
 JMESPath 'has_password' doesn't match: expected true, got false
 ```
 
-What an expression works out from a hidden value is hidden as well
-(`length(access_token)`, `join('-', [user, token])`): a value shown is the real
-one, never one worked out from the text `[REDACTED]`.
+What an expression works out from a hidden value is hidden as well, whole
+(`length(access_token)`) or where the hidden value is in it
+(`join('-', [access_token, role])` shows `"[REDACTED]-admin"`): what is shown is
+real, never worked out from the text `[REDACTED]`.
 
 The body is parsed once per verify step, by the first check that reads it,
 `jmespath` or `body.schema`; one that is not JSON fails the stage, once for

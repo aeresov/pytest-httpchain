@@ -34,8 +34,6 @@ from collections.abc import Iterator
 from typing import Any, NamedTuple
 from urllib.parse import quote_plus, unquote_plus
 
-import msgpack
-
 from pytest_httpchain.redaction import REDACTED, Redaction, is_boolean_text, is_jwt
 from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, ResponseCodec, pack_msgpack, selected_codec, unpack_msgpack
 
@@ -303,7 +301,8 @@ def _json_text(content: bytes, content_type: str) -> _JsonText | None:
     """A body that may be JSON, decoded: as `json.loads` decodes bytes, by a
     byte-order mark or by where the zeros are, lone surrogates let through, for
     a body a stage's checks can read to be one; else by the charset its
-    Content-Type names, as the report shows its text."""
+    Content-Type names, as the report shows its text; else as UTF-8 with the
+    bytes that are none kept as they are, for the report shows the rest."""
     mark, encoding = next((known for known in _BYTE_ORDER_MARKS if content.startswith(known[0])), (b"", ""))
     encoding = encoding or json.detect_encoding(content)
     if encoding == "utf-8" and _JSON_START.match(content, len(mark)) is None:
@@ -312,13 +311,14 @@ def _json_text(content: bytes, content_type: str) -> _JsonText | None:
         return _JsonText(content[len(mark) :].decode(encoding, "surrogatepass"), mark, encoding, "surrogatepass")
     except UnicodeDecodeError:
         pass
-    charset = _content_type(content_type).get_content_charset()
-    if charset is None:
+    if charset := _content_type(content_type).get_content_charset():
+        try:
+            return _JsonText(content.decode(charset), b"", charset, "strict")
+        except (LookupError, ValueError):
+            pass
+    if encoding != "utf-8":
         return None
-    try:
-        return _JsonText(content.decode(charset), b"", charset, "strict")
-    except (LookupError, ValueError):
-        return None
+    return _JsonText(content[len(mark) :].decode(encoding, "surrogateescape"), mark, encoding, "surrogateescape")
 
 
 def _json_copy(content: bytes, content_type: str, redaction: Redaction) -> BodyCopy | None:
@@ -432,29 +432,7 @@ def _msgpack_copy(content: bytes, value: Any, redaction: Redaction) -> BodyCopy:
     if not changes:
         return BodyCopy(content)
     _apply(changes)
-    return BodyCopy(_packed(holder[0]), tuple((change.real, change.shown) for change in changes))
-
-
-def _packed(value: Any) -> bytes:
-    """``value`` as MessagePack, whatever its depth: `pack_msgpack` stops at
-    fewer levels than `unpack_msgpack` reads."""
-    try:
-        return pack_msgpack(value)
-    except ValueError:
-        pass
-    packer = msgpack.Packer(use_bin_type=True, autoreset=False)
-    pending = [value]
-    while pending:
-        item = pending.pop()
-        if isinstance(item, dict):
-            packer.pack_map_header(len(item))
-            pending.extend(part for member in reversed(item.items()) for part in reversed(member))
-        elif isinstance(item, list):
-            packer.pack_array_header(len(item))
-            pending.extend(reversed(item))
-        else:
-            packer.pack(item)
-    return packer.bytes()
+    return BodyCopy(pack_msgpack(holder[0]), tuple((change.real, change.shown) for change in changes))
 
 
 def _form_copy(content: bytes, redaction: Redaction) -> BodyCopy:
