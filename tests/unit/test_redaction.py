@@ -21,6 +21,9 @@ from pytest_httpchain.redaction import (
     REDACTED,
     Redaction,
     cut,
+    is_jwt,
+    is_url,
+    names_secret,
     shown_bytes,
 )
 from pytest_httpchain.response_steps import _shown
@@ -42,6 +45,100 @@ from tests.unit.helpers import (
 )
 
 _EXPIRES = "Expires=Wed, 21 Oct 2026 07:28:00 GMT"
+JWT = "eyJhbGciOiJI.eyJzdWIi.sig"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "X-Vault-Token",
+        "refreshToken",
+        "clientSecret",
+        "user[password_confirmation]",
+        "X-CSRF-Token",
+        "X-Amz-Signature",
+        "apiKeys",
+        "private_keys",
+        "API_TOKEN",
+        "otp",
+        # No place or count: the word before "token" says whose it is, and a
+        # password change token is a secret.
+        "adminToken",
+        "garmin_token",
+        "passwordChangeToken",
+    ],
+)
+def test_names_secret(name):
+    assert names_secret(name)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        # What a name says about a secret, and names too vague to say one.
+        *("token_type", "accessKeyId", "key", "code", "pin", "tokens", "session_id", "SecretString"),
+        # A place in a list of results, or a count.
+        *("nextPageToken", "max_token", "nextForwardToken", "nextBackwardToken", "expectedSequenceToken", "resumeToken", "resumptionToken"),
+        *("rewriteToken", "cost_per_token", "first_token", "offset_token", "startToken", "startingToken", "beforeToken", "after_token"),
+        *("lockToken", "consistencyToken", "idempotency_token"),
+    ],
+)
+def test_names_no_secret(name):
+    assert not names_secret(name)
+
+
+@pytest.mark.parametrize("text", [JWT, "eyJh..", "eyJh.b.c.d.e", f"Bearer {JWT}", f"bEARER {JWT}", f" {JWT}\n"])
+def test_is_jwt(text):
+    assert is_jwt(text)
+
+
+@pytest.mark.parametrize("text", ["eyJh.b", "eyJh.b.c.d.e.f", "a.b.c", f"token {JWT}", f"{JWT} x", ""])
+def test_is_no_jwt(text):
+    assert not is_jwt(text)
+
+
+@pytest.mark.parametrize("text", ["https://a.test/r?token=t", "redis://:pw@h/0", "/cb?token=t"])
+def test_is_url(text):
+    assert is_url(text)
+
+
+@pytest.mark.parametrize("text", ["see https://a.test/r?token=t", "https://a.test/r?token=t now", "a?token=t", "a/b", ""])
+def test_is_no_url(text):
+    assert not is_url(text)
+
+
+@pytest.mark.parametrize(
+    ("entries", "hidden", "shown"),
+    [
+        pytest.param(DEFAULT_REDACT_HEADERS, ["Cookie", "X-Vault-Token"], ["X-Trace"], id="default"),
+        # A list replaces the default names, never the test of a name's words.
+        pytest.param(["X-Tenant"], ["x-tenant", "Authorization", "X-Vault-Token"], ["Cookie"], id="list-replaces-default"),
+        pytest.param(["!X-Signature"], ["Cookie", "X-Vault-Token", "X-Hub-Signature"], ["x-signature"], id="only-exceptions"),
+        pytest.param(["X-Tenant", "!x-signature"], ["X-Tenant", "Authorization"], ["X-Signature", "Cookie"], id="list-and-exception"),
+        pytest.param([], [], ["Authorization", "Cookie", "X-Vault-Token"], id="empty"),
+    ],
+)
+def test_list_entries(entries, hidden, shown):
+    redaction = Redaction(headers=entries)
+    assert [name for name in hidden if not redaction.redacts_header(name)] == []
+    assert [name for name in shown if redaction.redacts_header(name)] == []
+
+
+@pytest.mark.parametrize("name", ["user[pin]", "user[pin][]", "pin[0]", "PIN"])
+def test_nested_names_match_by_their_last_part(name):
+    redaction = Redaction(message_keys=["pin"], query_params=["pin"])
+    assert redaction.redacts_message_key(name)
+    assert redaction.redacts_query_param(name)
+    assert not redaction.redacts_message_key("pin[id]")
+    assert not redaction.redacts_query_param("pin[id]")
+
+
+def test_exception_matches_a_nested_name_by_its_last_part():
+    redaction = Redaction(message_keys=["!token"], query_params=["!token"])
+    assert not redaction.redacts_message_key("user[token]")
+    assert not redaction.redacts_query_param("user[token]")
+    assert redaction.shows_message_key("user[token]")
+    assert not redaction.shows_message_key("password")
 
 
 @pytest.mark.parametrize(
@@ -74,6 +171,18 @@ _EXPIRES = "Expires=Wed, 21 Oct 2026 07:28:00 GMT"
         pytest.param(NO_REDACTION, "Cookie", "a=1", "a=1", id="disabled-cookie"),
         pytest.param(NO_REDACTION, "Set-Cookie", "sid=abc; Path=/", "sid=abc; Path=/", id="disabled-set-cookie"),
         pytest.param(NO_REDACTION, "Location", "/cb?access_token=t", "/cb?access_token=t", id="disabled-location"),
+        pytest.param(DEFAULT_REDACTION, "X-CSRF-Token", "abc", REDACTED, id="secret-by-its-words"),
+        # `true` and `false` are no secret: every CORS response has this one.
+        pytest.param(DEFAULT_REDACTION, "Access-Control-Allow-Credentials", "true", "true", id="boolean-shown"),
+        pytest.param(DEFAULT_REDACTION, "X-Auth-Token", "False", "False", id="boolean-shown-any-case"),
+        pytest.param(DEFAULT_REDACTION, "Cookie", "a=true; false", "a=[REDACTED]; [REDACTED]", id="boolean-cookie-hidden"),
+        # A JWT is one whatever its header is called, unless an entry shows it.
+        pytest.param(DEFAULT_REDACTION, "X-Session", JWT, REDACTED, id="jwt"),
+        pytest.param(Redaction(["!X-Session"]), "X-Session", JWT, JWT, id="jwt-under-an-exception"),
+        pytest.param(NO_REDACTION, "X-Session", JWT, JWT, id="disabled-jwt"),
+        pytest.param(Redaction(["!Authorization"]), "Authorization", "Bearer abc", "Bearer abc", id="exception-wins-over-the-default"),
+        # An entry shows the header as it is, the URL in it included.
+        pytest.param(Redaction(["!Location"], ["token"]), "Location", "https://x.test/?token=t", "https://x.test/?token=t", id="exception-shows-a-url"),
     ],
 )
 def test_header(redaction, name, value, expected):
@@ -107,6 +216,17 @@ def test_header(redaction, name, value, expected):
         pytest.param(DEFAULT_REDACTION, "https://@x.test/p", "https://@x.test/p", id="userinfo-empty"),
         pytest.param(Redaction(query_params=["token"]), "https://u:pw@x.test/p", "https://u:pw@x.test/p", id="userinfo-follows-authorization"),
         pytest.param(DEFAULT_REDACTION, "https://x.test/p", "https://x.test/p", id="no-query"),
+        pytest.param(
+            DEFAULT_REDACTION,
+            "https://x.test/?X-Amz-Signature=a&nextPageToken=p2&token=true",
+            "https://x.test/?X-Amz-Signature=[REDACTED]&nextPageToken=p2&token=true",
+            id="by-its-words-place-and-boolean-shown",
+        ),
+        pytest.param(DEFAULT_REDACTION, f"https://x.test/?state={JWT}", "https://x.test/?state=[REDACTED]", id="jwt"),
+        pytest.param(Redaction(query_params=["!sig"]), "https://x.test/?sig=a&token=b", "https://x.test/?sig=a&token=[REDACTED]", id="exception"),
+        # The userinfo is hidden whenever an Authorization header would be.
+        pytest.param(Redaction(["!Authorization"]), "https://u:pw@x.test/", "https://u:pw@x.test/", id="userinfo-follows-an-exception"),
+        pytest.param(Redaction(["X-Tenant"]), "https://u:pw@x.test/", "https://u:[REDACTED]@x.test/", id="userinfo-by-the-words"),
         pytest.param(NO_REDACTION, "https://u:pw@x.test/p?token=t#id_token=i", "https://u:pw@x.test/p?token=t#id_token=i", id="disabled"),
     ],
 )
@@ -153,10 +273,22 @@ def test_error_text(redaction, message, expected):
         pytest.param(DEFAULT_REDACTION, "page", "1", "1", id="unlisted"),
         pytest.param(DEFAULT_REDACTION, "token", "", "", id="empty"),
         pytest.param(NO_REDACTION, "token", "t", "t", id="disabled"),
+        # As `url` shows the same parameter: a HAR file has it in both places.
+        pytest.param(DEFAULT_REDACTION, "state", JWT, REDACTED, id="jwt"),
+        pytest.param(DEFAULT_REDACTION, "token", "true", "true", id="boolean-shown"),
+        pytest.param(Redaction(query_params=["!state"]), "state", JWT, JWT, id="jwt-under-an-exception"),
     ],
 )
 def test_query_param(redaction, name, value, expected):
     assert redaction.query_param(name, value) == expected
+
+
+def test_by_name_leaves_values_aside():
+    """How the importer judges: what a value looks like decides nothing."""
+    assert DEFAULT_REDACTION.header("X-Auth-Token", "true", by_name=True) == REDACTED
+    assert DEFAULT_REDACTION.header("X-Session", JWT, by_name=True) == JWT
+    assert DEFAULT_REDACTION.url(f"https://x.test/?token=true&state={JWT}", by_name=True) == f"https://x.test/?token=[REDACTED]&state={JWT}"
+    assert DEFAULT_REDACTION.header("Referer", f"/a?token=true&state={JWT}", by_name=True) == f"/a?token=[REDACTED]&state={JWT}"
 
 
 @pytest.mark.parametrize(
@@ -213,7 +345,7 @@ class TestMessage:
             pytest.param({"token": 0, "password": False, "api_key": b"\x00"}, {"token": REDACTED, "password": REDACTED, "api_key": REDACTED}, id="non-string-values"),
             # Empty values hide nothing, and are worth seeing when a template rendered to "".
             pytest.param({"token": "", "password": None, "api_key": b"", "apikey": [], "cookie": {}}, None, id="empty-values-kept"),
-            pytest.param({"tokens": "t", "my_token": "t"}, None, id="whole-key-only"),
+            pytest.param({"tokens": "t", "my_token": "t"}, {"tokens": "t", "my_token": REDACTED}, id="ends-in-a-secret-word"),
             pytest.param([{"token": "t"}], [{"token": REDACTED}], id="list-root"),
             pytest.param("token", None, id="not-a-container"),
         ],
@@ -229,7 +361,11 @@ class TestMessage:
         assert shown["body"]["items"] is not message["body"]["items"]
 
     def test_configured_keys(self):
-        assert Redaction(message_keys=["Session-ID"]).message({"session-id": "s", "token": "t"}) == {"session-id": REDACTED, "token": "t"}
+        """A list's names replace the default ones; a key whose words say
+        secret stays hidden without being listed."""
+        redaction = Redaction(message_keys=["Session-ID"])
+        assert redaction.message({"session-id": "s", "token": "t"}) == {"session-id": REDACTED, "token": REDACTED}
+        assert redaction.message({"cookie": "c"}) == {"cookie": "c"}
 
     def test_no_keys_is_the_value_itself(self):
         message = {"token": "t"}

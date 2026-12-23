@@ -24,8 +24,8 @@ them in the scenario dialect, one stage each, in order:
 
 What is known for a secret is not written: an Authorization value, a password,
 the cookies, and a header, query parameter, form field or JSON member that the
-redaction rules hide (`redaction.DEFAULT_REDACTION`) or whose name says it is
-one (`_ImportRedaction`) become ``{{ name }}`` placeholders, each
+redaction rules hide by its name (`redaction.DEFAULT_REDACTION`, whose lists
+and `redaction.names_secret` a report goes by too) become ``{{ name }}`` placeholders, each
 a scenario ``vars`` entry read from the environment (``{{ env('NAME') }}``,
 the docs' way of passing a secret), and each a whole value where it can be,
 so that one left unset fails the stage naming the field.
@@ -57,7 +57,7 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, override
+from typing import Any
 from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit
 
 from pydantic import ValidationError
@@ -433,54 +433,11 @@ def _header_name(name: str) -> str:
     return name[:2].upper() + name[2:] if name in REF_KEYS else name
 
 
-# What the last words of a name that says it holds a secret are, the name
-# lowercased and its separators dropped, so that ``X-Vault-Token``,
-# ``refreshToken`` and ``user[password_confirmation]`` read alike. A token
-# that marks a place in a list of results (``nextPageToken``) or counts them
-# (``max_token``) is none (`_PLACE_TOKEN`), nor is what a name says about a
-# secret (``token_type``, ``accessKeyId``). ``key`` alone says nothing.
-_SECRET_NAME = re.compile(
-    r"(?:token|passwd|pwd|passphrase|passcode|authorization|signature|assertion|jwt|otp"
-    r"|(?:secret|password|credential|(?:api|access|private|secret|subscription|auth|application|signing|encryption|master|functions)key)s?"
-    r"|^(?:user|login)?pass|^sig"
-    r")(?:confirm(?:ation)?|repeat|again|value|new|old)?\d*$"
-)
-# The names of a place or a count, read as written: the word before ``token``
-# starts one of its own, as it does not in ``adminToken`` or ``garmin_token``.
-_PLACE_TOKEN = re.compile(
-    r"(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z]))"
-    r"(?i:(?:next)?page|next|prev|previous|continuation|pagination|cursor|skip|delta|sync|max|min)[^A-Za-z0-9]*(?i:token)[^A-Za-z]*$"
-)
-
-
-class _ImportRedaction(Redaction):
-    """The redaction rules an import leaves secrets out by: the listed names,
-    and any whose own words say secret (`_SECRET_NAME`).
-
-    Wider than what a report hides, since the scenario is a file to commit,
-    and a value taken for a secret wrongly costs a variable to set, which the
-    import lists. A report hiding by guess would hide data its reader needs."""
-
-    __slots__ = ()
-
-    @override
-    def redacts_header(self, name: str) -> bool:
-        return super().redacts_header(name) or _names_secret(name)
-
-    @override
-    def redacts_query_param(self, name: str) -> bool:
-        return super().redacts_query_param(name) or _names_secret(name)
-
-
-def _names_secret(name: str) -> bool:
-    return _PLACE_TOKEN.search(name) is None and _SECRET_NAME.search(re.sub(r"[^a-z0-9]", "", name.lower())) is not None
-
-
 class _Builder:
     """One import's state: the placeholders so far, and the files and notes."""
 
     def __init__(self, redaction: Redaction) -> None:
-        self.redaction = _ImportRedaction(redaction.headers, redaction.query_params)
+        self.redaction = redaction
         # By (the name it was found under, value): one secret every stage
         # sends is one placeholder, and so is each name's value a redacted
         # source hid, which is `[REDACTED]` for every secret alike.
@@ -565,9 +522,10 @@ class _Builder:
         """What a header stands for as a secret, or None for one the
         redaction rules show as it is: they hide a listed header's whole
         value, and the credentials in a URL-valued one's URL (a Referer's
-        ``?access_token=``). A ``[REDACTED]`` counts as the value it hid."""
+        ``?access_token=``). By their names alone: what a value looks like
+        makes no variable to set. A ``[REDACTED]`` counts as the value it hid."""
         probe = value.replace(REDACTED, "x")
-        if self.redaction.header(name, probe) == probe:
+        if self.redaction.header(name, probe, by_name=True) == probe:
             return None
         if self.redaction.redacts_header(name):
             return f"the {name} header"

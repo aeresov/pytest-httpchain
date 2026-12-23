@@ -666,6 +666,16 @@ def test_names_that_say_secret(name, secret):
     assert [entry.what for entry in result.placeholders] == ([f"query parameter {name!r}"] if secret else [])
 
 
+def test_secrets_are_judged_by_name_alone():
+    """A report shows `true` under a secret's name and hides a JWT under any:
+    the import does neither. A recorded header it left out so far it still
+    leaves out, and what a value looks like makes no variable to set. A token
+    that marks a place (``nextForwardToken``) is copied."""
+    jwt = "eyJhbGciOiJI.eyJzdWIi.sig"
+    request = _request(url="https://x.test/a?nextForwardToken=p2", headers=[("X-Auth-Token", "true"), ("X-Session", jwt)])
+    assert (request["params"], request["headers"]) == ({"nextForwardToken": "p2"}, {"X-Auth-Token": "{{ x_auth_token }}", "X-Session": jwt})
+
+
 @pytest.mark.parametrize(
     "text",
     [
