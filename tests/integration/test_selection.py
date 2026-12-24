@@ -304,6 +304,42 @@ def test_warnings_as_errors(run_scenario):
     assert result.ret == pytest.ExitCode.USAGE_ERROR
 
 
+# Takes away what the plugin asks once pytest itself has selected by it.
+NO_MATCHER = """
+import _pytest.mark
+import pytest
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_collection_finish():
+    matcher = _pytest.mark.KeywordMatcher
+    del _pytest.mark.KeywordMatcher
+    try:
+        return (yield)
+    finally:
+        _pytest.mark.KeywordMatcher = matcher
+"""
+
+
+def test_only_the_picked_stages_run_if_pytest_renames_its_matcher(pytester, run_scenario):
+    """Any other might be one the expression excludes. What needs no matcher
+    works as ever."""
+    pytester.syspathinsert()
+    pytester.makepyfile(renamed=NO_MATCHER)
+    result = run_scenario(orders(), args=("-v", "-p", "renamed", "-k", "health"))
+    assert outcomes(result) == ["health PASSED"]
+    result.stdout.fnmatch_lines(
+        [f"*Scenario '{INLINE}': the chain runs without the earlier stage(s) 'login' (left out: with pytest *, the plugin cannot tell whether -k 'health' excludes it), *"]
+    )
+    by_id = pytester.runpytest("-v", "-p", "renamed", IDS["health"])
+    assert outcomes(by_id) == ["login PASSED", "create PASSED", "health PASSED", "delete PASSED"]
+
+
+@pytest.mark.slow
+def test_the_plugin_loads_if_pytest_renames_its_matchers(pytester):
+    result = pytester.runpython_c("import _pytest.mark as m, _pytest.mark.expression as e; del m.KeywordMatcher, m.MarkMatcher, e.Expression; import pytest_httpchain.plugin")
+    assert result.ret == 0, str(result.stderr)
+
+
 def test_a_cleanup_left_out_is_not_warned_about(run_scenario):
     """Nor is a stage put back."""
     run_scenario(orders(), args=("-W", "error", "-k", "read and not delete")).assert_outcomes(passed=4, deselected=1)
