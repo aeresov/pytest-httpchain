@@ -267,8 +267,9 @@ exhaustive = true
 layers = [
     "plugin | cli",
     # chains is the item side of a scenario's stage order, which the plugin's
-    # hooks call.
-    "factory | chains",
+    # hooks call; completion says which stages a selection must bring back, by
+    # dataflow's analysis.
+    "factory | chains | completion",
     # importers is the cli's `import` command, beside carrier and independent
     # of it: it builds on validation, templates and redaction, and nothing on
     # a lower layer, the domain packages included, may import it.
