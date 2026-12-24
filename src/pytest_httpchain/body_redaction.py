@@ -13,7 +13,7 @@ A field is judged by its own name, by the rules a connection's messages go by
   from the parts beside it, or else the one of the object or list they are in;
 - a secret hidden that way is hidden too where another string of the body
   quotes it, as a server's sentence about a value it refused does
-  (`_Repeated`);
+  (`Repeated`);
 - a sentence in a list under a secret name (``{"password": ["This field is
   required."]}``), and what is directly inside ``errors``, says why the field
   was refused, and is shown.
@@ -23,9 +23,10 @@ text, whatever its Content-Type, a form and a multipart body by theirs, and
 MessagePack as the stage's codec reads it. Any other body is shown as sent.
 
 JSON is edited in place (`_scan` keeps where each value stands), so all that is
-not hidden keeps its spelling, in a string hidden in part too (`_spelled`): parsed and written again, a repeated key would
-lose its first value, unseen, and a number its digits. No walk here recurses,
-so a deeply nested body raises nothing.
+not hidden keeps its spelling, in a string hidden in part too (`_spelled`):
+parsed and written again, a repeated key would lose its first value, unseen, and
+a number its digits. No walk here recurses, so a deeply nested body raises
+nothing.
 """
 
 import codecs
@@ -48,7 +49,7 @@ from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, ResponseCodec, pa
 _MAX_UNNAMED_TEXT = 1 << 16
 # The largest multipart part that is read to see whether it names a secret.
 _MAX_LABEL = 1 << 12
-# The shortest value the rest of a body is searched for (`_Repeated`): a
+# The shortest value the rest of a body is searched for (`Repeated`): a
 # shorter one is as likely a word or a count of its own, ``(off)``, ``(8)``.
 _MIN_REPEATED = 4
 # The quotes and brackets a sentence puts a value in, and what closes each:
@@ -60,6 +61,9 @@ _QUOTES: dict[str, tuple[str, ...]] = {
         " \u00ab\u00bb \u00bb\u00ab \u2039\u203a \u203a\u2039 \u300c\u300d \u300e\u300f \uff08\uff09".split()
     )
 }
+# How a validation error writes an empty value, or none, as text: Symfony's
+# ``{{ value }}``, mongoose's ``stringValue``.
+_BLANK_TEXTS = frozenset({'""', "''", "null"})
 _OPENING = re.compile(f"[{re.escape(''.join(_QUOTES))}]")
 # How much of its start a text is looked for by, where it has that much.
 _HEADS = (4096, 1024, 256, 64, 16)
@@ -375,7 +379,7 @@ def _shown_scalar(value: Any, name: _Name, excused: bool, *, in_list: bool, reda
     if value is None or value is True or value is False or name.shown:
         return value
     if isinstance(value, str):
-        if not value or value == REDACTED:
+        if not value or value == REDACTED or (name.borrowed and value in _BLANK_TEXTS):
             return value
         if name.hidden and not excused and not (in_list and name.sentences and _is_sentence(value)):
             return REDACTED

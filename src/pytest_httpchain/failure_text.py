@@ -20,6 +20,7 @@ import itertools
 import json
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from typing import Any, NamedTuple, Self
 
 import httpx
@@ -203,28 +204,30 @@ class _Values:
         quotes, whichever they are where it is hidden whole, and a long one
         without them too."""
         if isinstance(value, str):
-            for quoted, quoted_shown in (
-                (json.dumps(value), json.dumps(shown)),
-                (json.dumps(value, ensure_ascii=False), json.dumps(shown, ensure_ascii=False)),
-                (repr(value), repr(shown)),
-            ):
-                self.form(quoted, quoted_shown)
-                if len(value) >= _MIN_BARE:
-                    self.form(quoted[1:-1], quoted_shown[1:-1])
-            if shown == REDACTED:
-                self._secrets.add(value)
-                if (inner := unquoted(value)) != value:
-                    self.value(inner)
-                if len(value) >= _MIN_BARE:
-                    for way in writings(value, quoted=True):
-                        self.form(way, REDACTED)
-            elif len(value) >= _MIN_BARE:
-                self.form(value, shown)
+            for text in {value, unquoted(value)} if shown == REDACTED else (value,):
+                self._string(text, shown)
         elif isinstance(value, bytes):
             self.form(shown_bytes(value), REDACTED)
             self.form(repr(value), repr(REDACTED))
         elif isinstance(value, int | float) and len(number := json.dumps(value)) >= _MIN_NUMBER:
             self._numbers.add(number)
+
+    def _string(self, text: str, shown: str) -> None:
+        for quoted, quoted_shown in (
+            (json.dumps(text), json.dumps(shown)),
+            (json.dumps(text, ensure_ascii=False), json.dumps(shown, ensure_ascii=False)),
+            (repr(text), repr(shown)),
+        ):
+            self.form(quoted, quoted_shown)
+            if len(text) >= _MIN_BARE:
+                self.form(quoted[1:-1], quoted_shown[1:-1])
+        if shown == REDACTED:
+            self._secrets.add(text)
+            if len(text) >= _MIN_BARE:
+                for way in writings(text, quoted=True):
+                    self.form(way, REDACTED)
+        elif len(text) >= _MIN_BARE:
+            self.form(text, shown)
 
     def _written(self, written: str, shown: str) -> None:
         """A hidden string as the body itself writes it, which a part cut from
@@ -561,7 +564,20 @@ class BodyView:
         return False
 
 
-class _Sentences(NamedTuple):
+# More sentences, or secrets in them, than a message has room for: what was
+# expected is hidden whole then, for each of them is held against each text.
+_MAX_SENTENCES = 100
+# The fewest characters of a secret that are taken for a part of it: fewer may
+# be anything.
+_MIN_PART = 4
+# What stands before the value of a JSON object's member, also in JSON that is
+# a string of another; looked for in as much of the text as it takes.
+_MEMBER_LENGTH = 32
+_MEMBER = re.compile(r'(?<!\\)\\*"\s*:\s*\\*"\Z')
+
+
+@dataclass(frozen=True)
+class _Sentences:
     """Sentences an expression found that quote a secret, as one about a
     refused password does: as they show, and the secrets."""
 
@@ -570,22 +586,34 @@ class _Sentences(NamedTuple):
 
     def expected(self, value: Any, hidden_in: Callable[[str], str]) -> Any:
         """What may be shown of a value wanted where these were found. It says
-        more than the marker would: a text is hidden as far as ``hidden_in``
-        hides it, or has another value in the secret's place of a same
-        sentence, and whole where it is a secret or has one without quotes."""
+        more than the marker would: a text shows as a same sentence does,
+        which has another value in the secret's place, or is hidden as far as
+        ``hidden_in`` hides it, and where a secret is a word of it: not in
+        ``shorter``, where a server refused the password ``short``."""
         if not isinstance(value, str):
             return REDACTED if text_of(value) in self.secrets else value
-        if not value:
-            return value
-        hidden = hidden_in(value)
-        if any(secret in hidden or value in secret for secret in self.secrets):
+        if value in self.secrets or (len(value) >= _MIN_PART and any(value in secret for secret in self.secrets)):
             return REDACTED
-        return next((sentence for sentence in self.shown if _fits(sentence, value)), hidden)
+        if (same := next((sentence for sentence in self.shown if _fits(sentence, value)), None)) is not None:
+            return same
+        hidden = hidden_in(value)
+        return self._words.sub(REDACTED, hidden) if self.secrets else hidden
+
+    @functools.cached_property
+    def _words(self) -> re.Pattern[str]:
+        """The secrets, each no part of a longer word where it starts or ends
+        like one."""
+        words = []
+        for secret in sorted(self.secrets, key=len, reverse=True):
+            starts, ends = (r"\b" if re.match(r"\w", character) else "" for character in (secret[0], secret[-1]))
+            words.append(starts + re.escape(secret) + ends)
+        return re.compile("|".join(words))
 
 
 def _sentences(actual: Any, shown: Any) -> _Sentences | None:
     """The sentences in a value found, which shows as ``shown``, where all it
-    hides is what they quote. Else None."""
+    hides is what they quote. Else None, as where an expression made a text of
+    an object (`to_string(user)`), whose members JSON has in quotes."""
     sentences: list[str] = []
     secrets: set[str] = set()
     seen: set[tuple[int, int]] = set()
@@ -597,13 +625,29 @@ def _sentences(actual: Any, shown: Any) -> _Sentences | None:
                 seen.add(pair)
                 pending.extend((real[key], copy[key]) for key in (copy if isinstance(copy, Mapping) else range(len(copy))))
         elif isinstance(copy, str) and (not isinstance(real, str) or copy != real):
-            pieces = copy.split(REDACTED)
-            if not isinstance(real, str) or not all(in_quotes(before, after) for before, after in itertools.pairwise(pieces)):
+            if not isinstance(real, str) or not _is_quoting(copy) or _is_json_container(real):
                 return None
             cuts = shown_parts(real, copy)
-            secrets.update(real[start:end] for start, end in zip(cuts[1:-1:2], cuts[2:-1:2], strict=True))
+            secrets.update(real[start:end] for start, end in zip(cuts[1:-1:2], cuts[2:-1:2], strict=True) if start < end)
             sentences.append(copy)
+            if len(sentences) > _MAX_SENTENCES or len(secrets) > _MAX_SENTENCES:
+                return None
     return _Sentences(tuple(sentences), frozenset(secrets))
+
+
+def _is_quoting(shown: str) -> bool:
+    """Whether all that is hidden in a text stands in quotes, and as no
+    member's value."""
+    return all(in_quotes(before, after) and not _MEMBER.search(before[-_MEMBER_LENGTH:]) for before, after in itertools.pairwise(shown.split(REDACTED)))
+
+
+def _is_json_container(text: str) -> bool:
+    if text.lstrip()[:1] not in ("{", "["):
+        return False
+    try:
+        return isinstance(json.loads(text), dict | list)
+    except (ValueError, RecursionError):
+        return False
 
 
 def _each(value: Any, change: Callable[[Any], Any]) -> Any:
