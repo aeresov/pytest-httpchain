@@ -504,14 +504,16 @@ class TestMessage:
         be read as three. What an entry shows at its end stays shown."""
         setting = {"property": "stripe.api.key", "value": "p1"}
         assert DEFAULT_REDACTION.message(setting) == {"property": "stripe.api.key", "value": REDACTED}
-        assert DEFAULT_REDACTION.message({"property": "limits[api.key]x", "value": 8}) == {"property": "limits[api.key]x", "value": 8}
+        assert DEFAULT_REDACTION.message({"property": "limits[api].key", "value": 8}) == {"property": "limits[api].key", "value": 8}
         nested = {"field": "user.password", "value": "p1"}
         assert Redaction(message_keys=["!password"]).message(nested) == nested
 
     @pytest.mark.parametrize(
         ("name", "nothing"),
         [
-            *((name, True) for name in ("value", "Input", "rejectedValue", "rejected_value", "invalid-value", "BadValue", "stringValue", "{{ value }}", "oldValue", "NEW_VALUE")),
+            *((name, True) for name in ("value", "Input", "{{ value }}", "rejectedValue", "rejected_value", "rejected-value", "BadValue", "NEW_VALUE")),
+            *((f"{word}Value", True) for word in ("attempted", "attribute", "bad", "current", "dupe", "invalid", "new", "old", "original")),
+            *((f"{word}Value", True) for word in ("param", "parameter", "previous", "property", "rejected", "string", "submitted")),
             # A secret by its own words, a name that says more, which a count or a
             # setting may have, and one an entry lists.
             *((name, False) for name in ("tokenValue", "valueLength", "values", "valueType", "inputs", "userInput", "minValue", "usd_value", "validator_value", "value2", "")),
@@ -520,6 +522,7 @@ class TestMessage:
     )
     def test_name_that_says_a_value_is_one_and_no_more(self, name, nothing):
         assert Redaction(message_keys=["fieldValue", "!rawvalue"]).names_nothing(name) is nothing
+        assert DEFAULT_REDACTION.names_nothing(name) is (nothing or name in ("fieldValue", "rawValue"))
 
     def test_label_of_a_path_that_ends_in_what_an_exception_shows(self):
         patch = {"path": "/user/password", "value": "p1"}
