@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-24
+
 ### Fixed
 
 - **Heads-up:** `import har` and `import curl` wrote the secrets of some request bodies into the
@@ -25,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   type its `postData` gives. It was sent without one.
 - A JSON body that an import writes as `text` with a placeholder in it keeps the rest as recorded:
   its spacing, and its numbers and strings as they were spelled. It was written again as JSON.
+- `import har` no longer stops with a `UnicodeEncodeError` at a multipart body that holds half a
+  surrogate pair (`"\ud83d"` in the file's JSON). The part it is in is sent as bytes.
 - An import names the variable of a secret with a very long name after the end of that name, its last
   60 characters or so.
 
@@ -2371,7 +2375,8 @@ This release carries a test-suite and CI pass.
 - Configurable test file suffix (default: `http`)
 - Configurable `$ref` path traversal depth
 
-[Unreleased]: https://github.com/aeresov/pytest-httpchain/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/aeresov/pytest-httpchain/compare/v0.24.1...HEAD
+[0.24.1]: https://github.com/aeresov/pytest-httpchain/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/aeresov/pytest-httpchain/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/aeresov/pytest-httpchain/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/aeresov/pytest-httpchain/compare/v0.21.1...v0.22.0
