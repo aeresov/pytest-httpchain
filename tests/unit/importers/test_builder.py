@@ -335,6 +335,62 @@ SECRETS = [
         [("PASSWORD", "JSON body member 'password'")],
         id="json-as-form",
     ),
+    # JSON is told by its text, whatever its type says: each secret is a
+    # placeholder where it stood, and the rest is the text as recorded.
+    pytest.param(
+        {
+            "headers": [("Content-Type", "application/x-amz-json-1.1")],
+            "body": TextData('{"user":"ann",\n  "password" : "s3cret-pw", "n": 1.50, "auth": [{"token": 12345}]}'),
+        },
+        {
+            "headers": {"Content-Type": "application/x-amz-json-1.1"},
+            "body": {"text": '{"user":"ann",\n  "password" : {{ json_dumps(password) }}, "n": 1.50, "auth": [{"token": {{ json_loads(token) }}}]}'},
+        },
+        [("PASSWORD", "JSON body member 'password'"), ("TOKEN", "JSON body member 'token'")],
+        id="json-by-another-type",
+    ),
+    pytest.param(
+        {"body": TextData('[{"password": "s3cret-pw"}, {"api_key": ["s3cret-k"]}]')},
+        {"body": {"text": '[{"password": {{ json_dumps(password) }}}, {"api_key": [{{ json_dumps(api_key) }}]}]'}},
+        [("PASSWORD", "JSON body member 'password'"), ("API_KEY", "JSON body member 'api_key'")],
+        id="json-without-a-type",
+    ),
+    # JSON no json body can hold, sent as text under its own type: a member
+    # that stands twice, a number JSON has not, one past the largest float,
+    # a byte-order mark before it, and nesting too deep to write as one.
+    *(
+        pytest.param(
+            {"headers": [("Content-Type", "application/json")], "body": TextData(text)},
+            {"headers": {"Content-Type": "application/json"}, "body": {"text": expected}},
+            [(env, "JSON body member 'password'") for env in envs],
+            id=f"json-text-{name}",
+        )
+        for name, text, expected, envs in (
+            (
+                "repeated-member",
+                '{"password": "s3cret-1", "a": 1, "password": "s3cret-2"}',
+                '{"password": {{ json_dumps(password) }}, "a": 1, "password": {{ json_dumps(password_2) }}}',
+                ["PASSWORD", "PASSWORD_2"],
+            ),
+            ("nan", '{"a": NaN, "password": "s3cret-pw"}', '{"a": NaN, "password": {{ json_dumps(password) }}}', ["PASSWORD"]),
+            ("large-number", '{"a": 1e400, "password": "s3cret-pw"}', '{"a": 1e400, "password": {{ json_dumps(password) }}}', ["PASSWORD"]),
+            ("byte-order-mark", '\ufeff{"password": "s3cret-pw"}', '\ufeff{"password": {{ json_dumps(password) }}}', ["PASSWORD"]),
+            (
+                "too-deep",
+                TOO_DEEP_TO_WALK.decode().replace("[]", '[{"password": "s3cret-pw"}]'),
+                TOO_DEEP_TO_WALK.decode().replace("[]", '[{"password": {{ json_dumps(password) }}}]'),
+                ["PASSWORD"],
+            ),
+        )
+    ),
+    # A JSON string that curl's -d sends as a form is read as the form it is
+    # labelled as: its text names no JSON member.
+    pytest.param(
+        {"headers": [("Content-Type", "application/x-www-form-urlencoded")], "body": TextData('"a=1&password=s3cret-pw"')},
+        {"headers": {"Content-Type": "application/x-www-form-urlencoded"}, "body": {"text": '"a=1&password={{ quote(password) }}'}},
+        [("PASSWORD", "form field 'password'")],
+        id="json-string-as-form",
+    ),
     # Names no redaction list holds, but whose words say what they are: a
     # vendor's header, a camelCase member, a nested form field. The URL of a
     # Referer is read by the same names.
@@ -406,6 +462,28 @@ def test_an_unset_placeholder_sends_nothing(recorded, monkeypatch):
     # Set, it is sent (a JSON number's is read as JSON).
     monkeypatch.setenv(placeholder.env, "5")
     assert len(sent_requests(result.scenario)) == 1
+
+
+@pytest.mark.parametrize("content_type", ["application/json", "application/x-amz-json-1.1", "text/plain", "application/x-www-form-urlencoded"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param('{"password":"s3cret",  "n": 1.50, "n": 2E+3, "token": 5}\n', id="repeated-member"),
+        pytest.param('\t[ {"password": "s3cret"}, "\\u00e9\\/", "{{ x }}", "}}{{", {"a": {"token": -0.5}} ]', id="spelling-and-braces"),
+    ],
+)
+def test_json_kept_as_text_is_sent_as_recorded(text, content_type, monkeypatch):
+    """The placeholders filled in, the body goes out byte for byte: a
+    repeated member twice, a number and an escape as they were spelled."""
+    result = build_scenario([RecordedRequest("POST", "https://x.test/a", headers=[("Content-Type", content_type)], body=TextData(text))], description="t")
+    assert "s3cret" not in json.dumps(result.scenario)
+    for placeholder, value in zip(result.placeholders, ["s3cret", "5" if "2E+3" in text else "-0.5"], strict=True):
+        monkeypatch.setenv(placeholder.env, value)
+    [sent] = sent_requests(result.scenario)
+    if "json" not in result.scenario["stages"][0]["request"]["body"]:
+        assert sent.content.decode() == text
+    else:
+        assert json.loads(sent.content) == json.loads(text)
 
 
 def test_url_userinfo_without_either_holds_no_secret():
@@ -595,9 +673,8 @@ _JSON = "application/json"
         pytest.param(_text("[REDACTED]", "application/x-www-form-urlencoded"), {"body": {"text": "{{ body }}"}}, id="whole-form"),
         # A body whose text is JSON is judged value by value, whatever its type.
         pytest.param(_text('{"access": "[REDACTED]"}', "application/x-amz-json-1.1"), {"body": {"text": '{"access": {{ json_dumps(access) }}}'}}, id="json-by-another-type"),
-        pytest.param(
-            _text('{"password": "p1", "x": "[REDACTED] "}', "text/plain"), {"body": {"text": '{"password": "p1", "x": "[REDACTED] "}'}}, id="json-by-another-type-hiding-nothing"
-        ),
+        pytest.param(_text('{"x": "[REDACTED] "}', "text/plain"), {"body": {"text": '{"x": "[REDACTED] "}'}}, id="json-by-another-type-hiding-nothing"),
+        pytest.param(_text('"[REDACTED]"', "text/plain"), {"body": {"text": "{{ json_dumps(body) }}"}}, id="json-root-by-another-type"),
         # A text around it is a text: what it hides is nowhere to be sent.
         pytest.param(_text("see [REDACTED]", "text/plain"), {"body": {"text": "see [REDACTED]"}}, id="inside-a-text"),
         pytest.param(_text(_HTML, "text/html"), {"body": {"text": _HTML}}, id="inside-html"),

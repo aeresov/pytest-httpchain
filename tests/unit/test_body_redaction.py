@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from pytest_httpchain.body_redaction import BodyCopy, copy_body, redacted_value
+from pytest_httpchain.body_redaction import BodyCopy, copy_body, json_scalars, redacted_value
 from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, REDACTED, Redaction
 from pytest_httpchain.wire_codec import pack_msgpack, unpack_msgpack
 
@@ -298,6 +298,22 @@ def test_takes_for_json_what_json_loads_takes():
         hidden = copy_body(body, "application/json", DEFAULT_REDACTION).content
         assert hidden == (body.replace(b'"p1"', b'"[REDACTED]"') if accepted else body)
     assert outcomes == {True, False}
+
+
+def test_json_scalars():
+    """Every value that is no container, in the text's order: the member it
+    stands under, through the lists between them, what it is, and where."""
+    text = ' {"a": ["x", {"b": 1.50}, [-2]], "c": {}, "a": null, "\\u0064": "\\"" } '
+    assert [(name, value, text[start:end]) for name, value, start, end in json_scalars(text) or ()] == [
+        ("a", "x", '"x"'),
+        ("b", 1.5, "1.50"),
+        ("a", -2, "-2"),
+        ("a", None, "null"),
+        ("d", '"', '"\\""'),
+    ]
+    assert json_scalars("7") == [(None, 7, 0, 1)]
+    assert json_scalars("[]") == []
+    assert json_scalars('{"a": 1} {"a": 2}') is None
 
 
 def test_redacted_value():

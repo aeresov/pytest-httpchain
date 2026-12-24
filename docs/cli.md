@@ -553,7 +553,9 @@ environment variable, the way the docs pass a secret (see
   parameters are, at any depth of a JSON body: a string or a number there (a
   number is read with `json_loads`, to be sent as the number it was), each of
   a list's under that name. An object under the name is judged by its own
-  members, since a JSON Schema's `"password": {"type": "string"}` holds none;
+  members, since a JSON Schema's `"password": {"type": "string"}` holds none.
+  A body is told to be JSON by its text, whatever its `Content-Type`
+  (`application/x-amz-json-1.1`, `text/plain`, none);
 - the same when the name is on no list but ends in a word for a secret, as the
   report hides it too, however it is cased or joined: a token, secret, password, passphrase,
   credential, signature, assertion, JWT, one-time password (`otp`), or an API,
@@ -580,13 +582,15 @@ secret a placeholder inside it, URL-encoded as it renders:
 `/search?page=2&access_token={{ quote(access_token) }}`, which an unset
 variable fails (`quote() takes text or bytes, not None`). A JSON member is
 sent as `null`, as a `json` body sends a `null`; in a JSON body written as
-`text`, it is rendered as JSON, `"password": {{ json_dumps(password) }}`,
+`text` (one of another `Content-Type`, for one), it is rendered as JSON, `"password": {{ json_dumps(password) }}`,
 which sends an unset one as `null` too. A number is read with `json_loads`,
 which an unset one fails.
 
 Everything else is copied as recorded, and a secret can be among it: one under
 a name that does not say so (`key`, `code`, `session_id`), in a URL's path, in
 the query of a URL that a body field, a parameter or a header other than those
-three holds, in a plain text body or a GraphQL query's text, in JSON sent under
-a `Content-Type` that says neither JSON nor form (`application/x-amz-json-1.1`,
-`text/plain`), or in a body nested too deep to walk. Read the scenario over before you commit it.
+three holds, in a GraphQL query's text, in JSON that is itself the text of a
+JSON member, a form field or a multipart part, in bytes recorded as base64, or
+in a body that is neither JSON nor, by its `Content-Type`, a form or a multipart
+one (XML, plain text, JSON documents one per line). Read the scenario over
+before you commit it.
