@@ -13,7 +13,7 @@ A field is judged by its own name, by the rules a connection's messages go by
   from the parts beside it, or else the one of the object or list they are in;
 - a secret hidden that way is hidden too where another string of the body
   quotes it, as a server's sentence about a value it refused does
-  (`_quotes_hidden`);
+  (`_Repeated`);
 - a sentence in a list under a secret name (``{"password": ["This field is
   required."]}``), and what is directly inside ``errors``, says why the field
   was refused, and is shown.
@@ -23,7 +23,7 @@ text, whatever its Content-Type, a form and a multipart body by theirs, and
 MessagePack as the stage's codec reads it. Any other body is shown as sent.
 
 JSON is edited in place (`_scan` keeps where each value stands), so all that is
-not hidden keeps its spelling: parsed and written again, a repeated key would
+not hidden keeps its spelling, in a string hidden in part too (`_spelled`): parsed and written again, a repeated key would
 lose its first value, unseen, and a number its digits. No walk here recurses,
 so a deeply nested body raises nothing.
 """
@@ -34,13 +34,13 @@ import email.message
 import email.utils
 import json
 import re
-from collections.abc import Callable, Collection, Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from functools import cached_property
 from itertools import repeat
 from typing import Any, NamedTuple
-from urllib.parse import quote_plus, unquote_plus
+from urllib.parse import unquote_plus
 
-from pytest_httpchain.redaction import MIN_BARE, REDACTED, Redaction, is_boolean_text, is_jwt, replacer
+from pytest_httpchain.redaction import REDACTED, Redaction, is_boolean_text, is_jwt
 from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, ResponseCodec, pack_msgpack, selected_codec, unpack_msgpack
 
 # The largest text without a name of its own (a whole body, a multipart part)
@@ -48,10 +48,16 @@ from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, ResponseCodec, pa
 _MAX_UNNAMED_TEXT = 1 << 16
 # The largest multipart part that is read to see whether it names a secret.
 _MAX_LABEL = 1 << 12
-# The shortest value a sentence is searched for, in quotes or brackets
-# (`_quotes_hidden`): a shorter one is as likely a word of its own, ``(off)``.
-_MIN_QUOTED = 4
-_QUOTES = frozenset({'""', "''", "``", "()", "[]"})
+# The shortest value the rest of a body is searched for (`_Repeated`): a
+# shorter one is as likely a word or a count of its own, ``(off)``, ``(8)``.
+_MIN_REPEATED = 4
+# The quotes and brackets a sentence puts a value in, and what closes each:
+# also those of other languages, one of which opens with what another closes with.
+_QUOTES = frozenset(
+    "\"\" '' `` `' () [] {} <> \u201c\u201d \u201d\u201d \u201e\u201c \u201e\u201d \u2018\u2019 \u2019\u2019 \u201a\u2018 \u201a\u2019"
+    " \u00ab\u00bb \u00bb\u00ab \u2039\u203a \u203a\u2039 \u300c\u300d \u300e\u300f \uff08\uff09".split()
+)
+_OPENING = re.compile(f"[{re.escape(''.join({pair[0] for pair in _QUOTES}))}]")
 
 
 class BodyCopy(NamedTuple):
@@ -137,8 +143,11 @@ class _Name(NamedTuple):
     # What an object under it holds is about what the object around it is
     # about: a rule's ``params``, which Symfony puts the refused value in.
     details: bool = False
-    # An unnamed value's, which other strings may quote.
+    # An unnamed value's, which the rest of the body may repeat.
     borrowed: bool = False
+    # And nothing beside or around it says what it is, not a name that is no
+    # secret's either: equal to one that is hidden, it is that one.
+    nameless: bool = False
     # Its members say what is wrong with the field each is named after.
     errors: bool = False
     # A sentence in a list under it is about the field, not its value: no
@@ -157,17 +166,15 @@ class _Change(NamedTuple):
 
 _NO_NAME = _Name()
 _ERRORS = frozenset({"errors", "field_errors", "fielderrors"})
-_DETAILS = frozenset({"params", "parameters"})
 
 
 def _named(name: str, redaction: Redaction) -> _Name:
     lowered = name.lower()
-    hidden, shown = redaction.redacts_message_key(name), redaction.shows_message_key(name)
     return _Name(
-        hidden=hidden,
-        shown=shown,
+        hidden=redaction.redacts_message_key(name),
+        shown=redaction.shows_message_key(name),
         unnamed=redaction.names_nothing(name),
-        details=lowered in _DETAILS and not hidden and not shown,
+        details=redaction.names_details(name),
         errors=lowered in _ERRORS,
         sentences="authorization" not in lowered and "cookie" not in lowered,
     )
@@ -180,34 +187,72 @@ def _changes(holder: list[Any], redaction: Redaction, *, shared: bool = False) -
     it, or one holding itself, is walked once by each name it is met under.
 
     A second walk where the first hid a value that took its name from what is
-    around it, for the strings that quote one."""
+    around it, for what repeats one."""
     borrowed: set[str] = set()
     changes = _walked(holder, redaction, shared, borrowed)
-    return _walked(holder, redaction, shared, set(), _quotes_hidden(borrowed)) if borrowed else changes
+    return _walked(holder, redaction, shared, set(), repeated) if borrowed and (repeated := _Repeated(borrowed)).texts else changes
 
 
-def _quotes_hidden(values: Iterable[str]) -> Callable[[str], str]:
-    """What hides ``values`` in a string that quotes one: in quotes or
-    brackets, and a long one without them too, as in an exception's text
-    (`failure_text`). Each as it is, and as JSON and ``repr()`` write it."""
-    forms: dict[str, str] = {}
-    for value in values:
-        # Symfony's and mongoose's come in quotes, which the sentence may not have.
-        if len(value) > 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
-        if len(value) >= _MIN_QUOTED:
-            written = (value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1], repr(value)[1:-1])
-            forms |= dict.fromkeys(written, REDACTED)
-    return replacer(forms, lambda text, start, end: end - start >= MIN_BARE or text[max(start - 1, 0) : start] + text[end : end + 1] in _QUOTES)
+class _Repeated:
+    """The ``values`` a body hid by the name beside or around them, looked for
+    in the rest of it: whole, where nothing says what a value is, and in a
+    string that quotes one. Not in a string without the quotes: it is as
+    likely a word of its own, or another field's equal value."""
+
+    def __init__(self, values: Iterable[str]) -> None:
+        self.texts = {text for value in values for text in (value, unquoted(value)) if len(text) >= _MIN_REPEATED and not is_boolean_text(text)}
+        # How a sentence writes each: as it is, or as JSON or `repr()` does.
+        self._written: set[str] = set()
+        for text in map(unquoted, self.texts):
+            self._written |= {text, json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1], repr(text)[1:-1]}
+        # Their lengths, by how they start.
+        self._sizes: dict[str, set[int]] = {}
+        for written in self._written:
+            self._sizes.setdefault(written[:_MIN_REPEATED], set()).add(len(written))
+
+    def hidden_in(self, text: str) -> str:
+        """``text`` with each value it quotes hidden, in one pass: a body can
+        have refused thousands."""
+        pieces: list[str] = []
+        last = at = 0
+        while (opening := _OPENING.search(text, at)) is not None:
+            at = opening.end()
+            for size in self._sizes.get(text[at : at + _MIN_REPEATED], ()):
+                end = at + size
+                # The quote first: a long value is not compared at each place
+                # that starts like it.
+                if end < len(text) and opening[0] + text[end] in _QUOTES and text[at:end] in self._written:
+                    pieces += (text[last:at], REDACTED)
+                    last = at = end
+                    break
+        return "".join(pieces) + text[last:]
 
 
-def _walked(holder: list[Any], redaction: Redaction, shared: bool, borrowed: set[str], quotes_hidden: Callable[[str], str] | None = None) -> list[_Change]:
+def unquoted(value: str) -> str:
+    """A value without the quotes it is in, as Symfony and mongoose write the
+    one they refused: a sentence may have it in others."""
+    return value[1:-1] if len(value) > 2 and value[0] == value[-1] and value[0] in "\"'" else value
+
+
+def _text_of(value: Any) -> str:
+    """A string or a number as a sentence quotes it, any other value as none."""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value) if isinstance(value, int | float) else ""
+    except ValueError:  # past Python's digit limit
+        return ""
+
+
+def _walked(holder: list[Any], redaction: Redaction, shared: bool, borrowed: set[str], repeated: _Repeated | None = None) -> list[_Change]:
     """One walk of `_changes`, from the top down, since a label can stand
-    after the value it names. It adds the strings it hid that took their name
-    to ``borrowed``, and shows any other as ``quotes_hidden`` does."""
+    after the value it names. It adds what it hid that took its name to
+    ``borrowed``, as text, and hides what is ``repeated`` too."""
     changes: list[_Change] = []
     names: dict[str, _Name] = {}
-    labels: dict[int, _Name | None] = {}
+    # What the objects walked say of their unnamed values: the secret's name
+    # beside them, if there is one, and whether there is none of any kind.
+    labels: dict[int, tuple[_Name | None, bool]] = {}
     seen: set[tuple[int, _Name, bool, bool]] = set()
     # What is still to walk, the innermost last: a container, the rest of its
     # members, and what they are judged by. The name is an array's items' and
@@ -228,19 +273,25 @@ def _walked(holder: list[Any], redaction: Redaction, shared: bool, borrowed: set
                 inside_errors = name.errors
                 if name.unnamed or (name.details and isinstance(member, dict | _Object)):
                     if id(container) not in labels:
-                        label = redaction.label(container.items() if is_dict else container)
-                        labels[id(container)] = None if label is None else _named(label, redaction)
-                    name, excused = (labels[id(container)] or inherited)._replace(borrowed=True), False
+                        beside = container.items() if is_dict else container
+                        label = redaction.label(beside)
+                        labels[id(container)] = (None, not redaction.has_label(beside)) if label is None else (_named(label, redaction), False)
+                    label_name, nameless = labels[id(container)]
+                    nameless = nameless and (inherited.nameless or not inherited.borrowed)
+                    name, excused = (label_name or inherited)._replace(borrowed=True, nameless=nameless), False
             else:
                 slot, member = item
                 name, excused, inside_errors = inherited, all_excused, errors
             if not isinstance(member, dict | list):
                 shown = _shown_scalar(member, name, excused, in_list=not is_object, redaction=redaction)
                 if shown is REDACTED:
-                    if name.borrowed and isinstance(member, str):
-                        borrowed.add(member)
-                elif quotes_hidden is not None and isinstance(shown, str) and not name.shown and (hidden := quotes_hidden(shown)) != shown:
-                    shown = hidden
+                    if name.borrowed:
+                        borrowed.add(_text_of(member))
+                elif repeated is not None and not name.shown:
+                    if name.nameless and _text_of(member) in repeated.texts:
+                        shown = REDACTED
+                    elif isinstance(shown, str) and (hidden := repeated.hidden_in(shown)) != shown:
+                        shown = hidden
                 if shown is not member:
                     changes.append(_Change(container, slot, member, shown))
                 continue
@@ -384,13 +435,45 @@ def _json_copy(content: bytes, content_type: str, redaction: Redaction) -> BodyC
     end = 0
     for change in changes:
         place = change.holder.places[change.slot]
-        original, replacement = decoded.text[slice(*place)], json.dumps(change.shown)
+        original = decoded.text[slice(*place)]
+        if original.startswith('"') and change.shown != REDACTED:
+            replacement = f'"{_spelled(original[1:-1], _JSON_ESCAPE, change.real, change.shown)}"'
+        else:
+            replacement = json.dumps(change.shown)
         pieces += [decoded.text[end : place[0]], replacement]
         end = place[1]
         if original.startswith('"'):
             written.append((original, replacement))
     pieces.append(decoded.text[end:])
     return BodyCopy(decoded.encoded("".join(pieces)), tuple((change.real, change.shown) for change in changes), tuple(written))
+
+
+# What writes one character of a JSON string with more than one, and one byte of
+# a form's value.
+_JSON_ESCAPE = re.compile(r"\\(?:u[dD][89abAB][0-9A-Fa-f]{2}\\u[dD][c-fC-F][0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|.)")
+_FORM_ESCAPE = re.compile(r"%[0-9A-Fa-f]{2}")
+
+
+def _spelled(written: str, escape: re.Pattern[str], real: str, shown: str) -> str:
+    """``shown``, which is ``real`` with parts of it hidden, as a body that has
+    ``real`` ``written`` with each ``escape`` for one of its characters would
+    have it: what is not hidden keeps its spelling."""
+    first, *others = shown.split(REDACTED)
+    # Where each piece starts and ends in `real`, the last one at its end.
+    cuts = [0, len(first)]
+    for piece in others[:-1]:
+        start = real.index(piece, cuts[-1])
+        cuts += [start, start + len(piece)]
+    cuts += [len(real) - len(others[-1]), len(real)]
+    # And in `written`, where all after an escape is that much further on.
+    places: list[int] = []
+    further = 0
+    for found in escape.finditer(written):
+        while len(places) < len(cuts) and cuts[len(places)] <= found.start() - further:
+            places.append(cuts[len(places)] + further)
+        further += found.end() - found.start() - 1
+    places += [cut + further for cut in cuts[len(places) :]]
+    return REDACTED.join(written[start:end] for start, end in zip(places[::2], places[1::2], strict=True))
 
 
 class JsonScalar(NamedTuple):
@@ -410,7 +493,7 @@ def member_names(members: Collection[tuple[str, Any]], inherited: str | None, re
     ``value`` and the like, which name nothing, and an object of ``params``:
     the secret name beside them (`Redaction.label`), or else ``inherited``,
     what the object itself is judged by, when that is one."""
-    borrow = [redaction.names_nothing(name) or (name.lower() in _DETAILS and isinstance(value, dict | _Object)) for name, value in members]
+    borrow = [redaction.names_nothing(name) or (redaction.names_details(name) and isinstance(value, dict | _Object)) for name, value in members]
     secret = (redaction.label(members) or (inherited if redaction.redacts_message_key(inherited) else None)) if any(borrow) else None
     return [secret if secret and borrows else name for (name, _), borrows in zip(members, borrow, strict=True)]
 
@@ -544,10 +627,17 @@ def _form_copy(content: bytes, redaction: Redaction) -> BodyCopy:
     written: list[tuple[str, str]] = []
     for change in changes:
         name, equals, value = pieces[change.slot].partition("=")
-        replacement = REDACTED if change.shown == REDACTED else quote_plus(change.shown, safe="[]", errors="surrogateescape")
+        replacement = REDACTED if change.shown == REDACTED else _form_spelled(value, change.real, change.shown)
         pieces[change.slot] = f"{name}{equals}{replacement}"
         written.append((value, replacement))
     return BodyCopy("&".join(pieces).encode("utf-8", "surrogateescape"), tuple((change.real, change.shown) for change in changes), tuple(written))
+
+
+def _form_spelled(written: str, real: str, shown: str) -> str:
+    """What `_spelled` makes of a form's value, each byte of them a character:
+    an escape is one byte, and a character may take several."""
+    by_byte = [text.encode("utf-8", "surrogateescape").decode("latin-1") for text in (written, real, shown)]
+    return _spelled(by_byte[0], _FORM_ESCAPE, *by_byte[1:]).encode("latin-1").decode("utf-8", "surrogateescape")
 
 
 class MultipartPart(NamedTuple):

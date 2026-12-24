@@ -18,15 +18,15 @@ makes none.
 import functools
 import json
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any, NamedTuple, Self
 
 import httpx
 import jmespath
 import jsonschema
 
-from pytest_httpchain.body_redaction import BodyCopy, copy_body, redacted_value, split_multipart
-from pytest_httpchain.redaction import FORM_HEAD, MIN_BARE, REDACTED, SHOWN_BYTES, URL_HEADERS, Redaction, cut, replacer, shown_bytes
+from pytest_httpchain.body_redaction import BodyCopy, copy_body, redacted_value, split_multipart, unquoted
+from pytest_httpchain.redaction import REDACTED, SHOWN_BYTES, URL_HEADERS, Redaction, cut, shown_bytes
 from pytest_httpchain.utils import request_content, response_text
 from pytest_httpchain.wire_codec import ResponseCodec, selected_codec, unpack_msgpack
 
@@ -117,11 +117,48 @@ def _fits(shown: str, real: str) -> bool:
     return at <= len(real) - len(last)
 
 
-# A number is searched for from this many digits on.
+# A secret of fewer characters is searched for in quotes alone: bare, it is as
+# likely a word of the text's own. A number is one of four digits or more.
+_MIN_BARE = 12
 _MIN_NUMBER = 4
 
 # A number standing alone: no part of a longer one, of a name or a version.
 _NUMBER = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?!\w|\.\d)")
+
+# How many characters of a form `replacer` looks it up by: no form is shorter
+# than a quoted character.
+_HEAD = 3
+
+
+def replacer(forms: Mapping[str, str], shown_as: Callable[[str], str] = str) -> Callable[[str], str]:
+    """What replaces, in a text, each key of ``forms``, of three characters or
+    more, by its value, as ``shown_as`` shows that, the longest at each place,
+    in one pass: a body can hold thousands of secrets, each written several
+    ways."""
+    sizes: dict[str, set[int]] = {}
+    for form in forms:
+        sizes.setdefault(form[:_HEAD], set()).add(len(form))
+    longest_first = {head: sorted(lengths, reverse=True) for head, lengths in sizes.items()}
+
+    def replaced(text: str) -> str:
+        pieces: list[str] = []
+        last = at = 0
+        while at <= len(text) - _HEAD:
+            for size in longest_first.get(text[at : at + _HEAD], ()):
+                if (shown := forms.get(text[at : at + size])) is not None:
+                    pieces += (text[last:at], shown_as(shown))
+                    last = at = at + size
+                    break
+            else:
+                at += 1
+        return "".join(pieces) + text[last:]
+
+    return replaced
+
+
+def _hidden_whole(shown: str) -> bool:
+    """Whether what a form shows as is the marker alone, in quotes or not."""
+    return shown.strip("\"'\\") == REDACTED
 
 
 class _Search:
@@ -157,15 +194,17 @@ class _Search:
         """A hidden value, as JSON and ``repr()`` write it: a string in
         quotes, and a long one without them too."""
         if isinstance(value, str):
+            if (inner := unquoted(value)) != value and shown == REDACTED:
+                self.value(inner)
             for quoted, quoted_shown in (
                 (json.dumps(value), json.dumps(shown)),
                 (json.dumps(value, ensure_ascii=False), json.dumps(shown, ensure_ascii=False)),
                 (repr(value), repr(shown)),
             ):
                 self.form(quoted, quoted_shown)
-                if len(value) >= MIN_BARE:
+                if len(value) >= _MIN_BARE:
                     self.form(quoted[1:-1], quoted_shown[1:-1])
-            if len(value) >= MIN_BARE:
+            if len(value) >= _MIN_BARE:
                 self.form(value, shown)
         elif isinstance(value, bytes):
             self.form(shown_bytes(value), REDACTED)
@@ -177,7 +216,7 @@ class _Search:
         """A hidden string as the body itself writes it, which a part cut from
         the body holds: a JSON string's own escapes, a form's encoding."""
         ways = [(written, shown)] if written.startswith('"') else []
-        if len(written) >= MIN_BARE:
+        if len(written) >= _MIN_BARE:
             ways.append((written.strip('"'), shown.strip('"')))
         for way, way_shown in ways:
             self.form(way, way_shown)
@@ -190,7 +229,7 @@ class _Search:
     def form(self, form: str, shown: str) -> None:
         """Look for ``form``, to show as ``shown``. Of two ways to show it,
         the one that shows less."""
-        if len(form) >= FORM_HEAD and len(shown) <= len(self._forms.get(form, shown)):
+        if len(form) >= _HEAD and len(shown) <= len(self._forms.get(form, shown)):
             self._forms[form] = shown
 
     def shown(self) -> str:
@@ -205,7 +244,11 @@ class _Search:
         return "".join(piece if done else self._values_replaced(piece) for piece, done in pieces)
 
     def _values_replaced(self, text: str) -> str:
-        text = replacer(self._forms)(text) if self._forms else text
+        if self._forms:
+            # A string hidden in part shows as the copy has it, which may hold
+            # another body's secret: that is searched for what is hidden whole.
+            whole = replacer({form: shown for form, shown in self._forms.items() if _hidden_whole(shown)})
+            text = replacer(self._forms, lambda shown: shown if _hidden_whole(shown) else whole(shown))(text)
         return _NUMBER.sub(lambda found: REDACTED if found[0] in self._numbers else found[0], text) if self._numbers else text
 
 
@@ -378,7 +421,7 @@ class BodyView:
             # take out of any text that quotes it.
             if name in ("cookie", "set-cookie"):
                 for pair in value.split(";") if name == "cookie" else [value.partition(";")[0]]:
-                    if len(cookie := pair.partition("=")[2].strip()) >= MIN_BARE:
+                    if len(cookie := pair.partition("=")[2].strip()) >= _MIN_BARE:
                         search.value(cookie)
             else:
                 search.value(value.partition(" ")[2])  # after ``Bearer``
