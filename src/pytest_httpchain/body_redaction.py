@@ -157,6 +157,7 @@ class _Change(NamedTuple):
 
 _NO_NAME = _Name()
 _ERRORS = frozenset({"errors", "field_errors", "fielderrors"})
+_DETAILS = frozenset({"params", "parameters"})
 
 
 def _named(name: str, redaction: Redaction) -> _Name:
@@ -166,7 +167,7 @@ def _named(name: str, redaction: Redaction) -> _Name:
         hidden=hidden,
         shown=shown,
         unnamed=redaction.names_nothing(name),
-        details=lowered in ("params", "parameters") and not hidden and not shown,
+        details=lowered in _DETAILS and not hidden and not shown,
         errors=lowered in _ERRORS,
         sentences="authorization" not in lowered and "cookie" not in lowered,
     )
@@ -406,13 +407,12 @@ class JsonScalar(NamedTuple):
 
 def member_names(members: Collection[tuple[str, Any]], inherited: str | None, redaction: Redaction) -> list[str]:
     """The name each of an object's members is judged by: its own, but for a
-    ``value`` and the like, which name nothing: the secret name beside them
-    (`Redaction.label`), or else ``inherited``, what the object itself is
-    judged by, when that is one."""
-    names = [name for name, _ in members]
-    if any(map(redaction.names_nothing, names)) and (secret := redaction.label(members) or (inherited if redaction.redacts_message_key(inherited) else None)):
-        return [secret if redaction.names_nothing(name) else name for name in names]
-    return names
+    ``value`` and the like, which name nothing, and an object of ``params``:
+    the secret name beside them (`Redaction.label`), or else ``inherited``,
+    what the object itself is judged by, when that is one."""
+    borrow = [redaction.names_nothing(name) or (name.lower() in _DETAILS and isinstance(value, dict | _Object)) for name, value in members]
+    secret = (redaction.label(members) or (inherited if redaction.redacts_message_key(inherited) else None)) if any(borrow) else None
+    return [secret if secret and borrows else name for (name, _), borrows in zip(members, borrow, strict=True)]
 
 
 def json_scalars(text: str, redaction: Redaction) -> list[JsonScalar] | None:
