@@ -583,7 +583,7 @@ _SHORT_WITHOUT_VALUE = "GILkgsSviOJf#N0qaBjlMnpRVZ12346"
 
 @pytest.mark.parametrize(
     ("letter", "takes_value"),
-    [pytest.param(letter, letter in _SHORT_WITH_VALUE, id=f"-{letter}") for letter in _SHORT_WITH_VALUE + _SHORT_WITHOUT_VALUE],
+    [pytest.param(letter, letter in _SHORT_WITH_VALUE, id="hash" if letter == "#" else letter) for letter in _SHORT_WITH_VALUE + _SHORT_WITHOUT_VALUE],
 )
 def test_short_options_read_their_value_as_curl_does(letter, takes_value):
     """Every short option of curl's is known, mapped or not, and takes the

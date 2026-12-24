@@ -86,7 +86,8 @@ def test_substitutions_run_at_most_once_after_init_failure(pytester, run_scenari
 def test_template_ids_do_not_force_collection_context(pytester, run_scenario):
     """Templates in parametrize `ids` are never walked, so they must not trigger
     collection-time resolution of scenario substitutions (the `tok` sentinel)."""
-    result = run_scenario("lazy_init/test_lazy_ids.http.json", SENTINEL, args=("--collect-only", "-q"))
+    # -W default: from pytest 10 on, an id -k cannot select is warned about.
+    result = run_scenario("lazy_init/test_lazy_ids.http.json", SENTINEL, args=("--collect-only", "-q", "-W", "default"))
     assert result.ret == 0
     result.stdout.fnmatch_lines(["*2 tests collected*"])
     assert not Path(pytester.path, "token_called.txt").exists()
