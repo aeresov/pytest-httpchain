@@ -588,21 +588,32 @@ class _Sentences:
 
     def expected(self, value: Any, hidden_in: Callable[[str], str]) -> Any:
         """What may be shown of a value wanted where these were found. It says
-        more than the marker would: a text is hidden as far as ``hidden_in``
-        hides it, where a secret is a word of it (not in ``shorter``, where a
-        server refused the password ``short``), and where it is one of the
-        sentences with another value in the secret's place. One that is found
-        and shown is shown."""
+        more than the marker would: a text that starts with one of the
+        sentences shows as that does, whatever it has in the secret's place.
+        The rest, or any other text, is hidden as far as ``hidden_in`` hides
+        it, and where a secret is a word of it: not in ``shorter``, where a
+        server refused the password ``short``. A text found that shows is
+        shown."""
         if not isinstance(value, str):
             return REDACTED if text_of(value) in self.secrets else value
         if value in self.plain:
             return value
         if value in self.secrets or (len(value) >= _MIN_PART and any(value in secret for secret in self.secrets)):
             return REDACTED
-        hidden = hidden_in(value)
-        if self.secrets:
-            hidden = self._words.sub(REDACTED, hidden)
-        return next((same for sentence in self.shown if (same := _same_sentence(sentence, hidden)) is not None), hidden)
+        for start, pieces in self._around:
+            if value.startswith(start) and (quoted := _quoted_between(value, len(start), pieces)) is not None:
+                values, end = quoted
+                same = start + "".join((text and REDACTED) + piece for text, piece in zip(values, pieces, strict=True))
+                return same + Repeated(values).hidden_in(self._without_words(hidden_in(value[end:])))
+        return self._without_words(hidden_in(value))
+
+    def _without_words(self, text: str) -> str:
+        return self._words.sub(REDACTED, text) if self.secrets else text
+
+    @functools.cached_property
+    def _around(self) -> list[tuple[str, list[str]]]:
+        """What each sentence starts with, and what follows each secret in it."""
+        return [(start, pieces) for start, *pieces in (sentence.split(REDACTED) for sentence in self.shown)]
 
     @functools.cached_property
     def _words(self) -> re.Pattern[str]:
@@ -615,21 +626,29 @@ class _Sentences:
         return re.compile("|".join(words))
 
 
-def _same_sentence(shown: str, text: str) -> str | None:
-    """``text`` as ``shown`` is, a sentence with what it quotes hidden, where
-    it starts with that sentence, whatever it has in those quotes. Else None:
-    the rest may be what a check failed for, so none of it is left out."""
-    first, *others = shown.split(REDACTED)
-    if not text.startswith(first):
-        return None
-    at = len(first)
-    for piece in others:
-        # Up to where the quotes close: `it's` does not close them.
-        quoted = re.compile(rf"{re.escape(REDACTED)}|.+?(?={re.escape(piece[0])}(?!\w))", re.DOTALL).match(text, at)
-        if quoted is None or not text.startswith(piece, quoted.end()):
+def _quoted_between(text: str, at: int, pieces: list[str]) -> tuple[list[str], int] | None:
+    """What ``text`` has in the quotes of a sentence, and where that ends in
+    it: ``at`` the first quoted, and with the sentence's own ``pieces`` after
+    each. None where it is another sentence. More may follow, and be what a
+    check failed for, so a value ends where the piece after it first stands,
+    and holds no closing quote that a text goes on after (``ab' is odd, 'cd``)."""
+    values: list[str] = []
+    for number, piece in enumerate(pieces, 1):
+        quote = re.escape(piece[0])
+        # What may stand between a quote that closes and the space after it,
+        # which tell it from one in a value. A few, for a text may be all signs.
+        signs = rf"[^\w\s{quote}]{{0,3}}"
+        if number < len(pieces) or re.search(r"\w", piece):
+            end = text.find(piece, at)
+        else:
+            # Quotes alone, which a value may hold: these close it.
+            closing = re.compile(rf"{re.escape(piece)}{signs}(?:\s|\Z)").search(text, at)
+            end = -1 if closing is None else closing.start()
+        if end == -1 or re.compile(rf"{quote}{signs}\s").search(text, at, end):
             return None
-        at = quoted.end() + len(piece)
-    return shown + text[at:]
+        values.append(text[at:end])
+        at = end + len(piece)
+    return values, at
 
 
 def _sentences(actual: Any, shown: Any) -> _Sentences | None:

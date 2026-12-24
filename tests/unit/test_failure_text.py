@@ -411,13 +411,65 @@ def test_expected_of_a_sentence_that_quotes_very_many_secrets():
         pytest.param("Path `password` (`p`2`) is short.", f"Path `password` (`{R}`) is short.", id="another-value-with-the-quote"),
         pytest.param("Path `password` (`p2\ny`) is short.", f"Path `password` (`{R}`) is short.", id="another-value-of-two-lines"),
         pytest.param("Path `password` (`p1-x`) is short. Not p1-x", f"Path `password` (`{R}`) is short. Not {R}", id="the-value-again"),
+        pytest.param("Path `password` (`p2`-y`) is short.", f"Path `password` (`{R}`) is short.", id="another-value-with-the-quote-and-a-sign"),
+        pytest.param("Path `password` (`p2-y``) is short.", f"Path `password` (`{R}`) is short.", id="another-value-that-ends-in-the-quote"),
+        pytest.param("Path `password` (`p1-x-y`) is short.", f"Path `password` (`{R}`) is short.", id="another-value-that-starts-with-it"),
+        pytest.param(
+            "Path `password` (`p2-y`) is short., again: Path `again` (`p2-y`) is short.",
+            f"Path `password` (`{R}`) is short., again: Path `again` (`{R}`) is short.",
+            id="another-value-twice",
+        ),
         pytest.param("Path `password` (``) is short.", "Path `password` (``) is short.", id="no-value"),
+        pytest.param(
+            "Path `password` (``) is short., name: Path `name` (`ab`) is short.", "Path `password` (``) is short., name: Path `name` (`ab`) is short.", id="no-value-and-more"
+        ),
+        # Not the same sentence: only its end is.
+        pytest.param(
+            "Path `password` (`ab`) is odd, name: Path `name` (`cd`) is short.", "Path `password` (`ab`) is odd, name: Path `name` (`cd`) is short.", id="more-of-another-kind"
+        ),
     ],
 )
 def test_expected_of_the_same_sentence(expected, shown):
     message = "Path `password` (`p1-x`) is short."
     view = BodyView.of_response(httpx.Response(200, json={"path": "password", "value": "p1-x", "message": message}), DEFAULT_REDACTION)
     assert view.expected("message", expected, message, view.found("message", message)) == shown
+
+
+@pytest.mark.parametrize(
+    ("expected", "shown"),
+    [
+        pytest.param("not allowed: 'p2-y'", f"not allowed: '{R}'", id="another-value"),
+        pytest.param("not allowed: 'p2'-y'", f"not allowed: '{R}'", id="another-value-with-the-quote-and-a-sign"),
+        pytest.param("not allowed: 'p2-y'!'", f"not allowed: '{R}'", id="another-value-that-ends-in-the-quote"),
+        pytest.param("not allowed: 'p2-y', 'ab'", f"not allowed: '{R}', 'ab'", id="another-value-and-more"),
+        pytest.param("not allowed: 'it's me'", f"not allowed: '{R}'", id="another-value-with-an-apostrophe"),
+    ],
+)
+def test_expected_of_the_same_sentence_that_ends_in_quotes(expected, shown):
+    message = "not allowed: 'p1-x'"
+    view = BodyView.of_response(httpx.Response(200, json={"path": "password", "value": "p1-x", "message": message}), DEFAULT_REDACTION)
+    assert view.expected("message", expected, message, view.found("message", message)) == shown
+
+
+@pytest.mark.parametrize("password", ["password", "short"])
+def test_expected_of_the_same_sentence_that_has_the_password_as_a_word(password):
+    errors = [{"field": "password", "value": password, "message": f"The password '{password}' is short"}, {"field": "name", "value": "ab", "message": "'ab' is odd"}]
+    view = BodyView.of_response(httpx.Response(200, json=errors), DEFAULT_REDACTION)
+    actual = [error["message"] for error in errors]
+    shown = f"The password '{R}' is short"
+    found = view.found("[].message", actual)
+    assert found.value == [shown, "'ab' is odd"]
+    assert view.expected("[].message", ["The password 'p2-y' is short", "'cd' is odd"], actual, found) == [shown, "'cd' is odd"]
+    assert view.expected("[].message", [actual[0], "'cd' is odd"], actual, found) == [shown, "'cd' is odd"]
+
+
+def test_expected_of_the_same_sentence_that_goes_on():
+    """In its last word, and with another secret of the body."""
+    body = {"path": "password", "value": "p1-x", "message": "'p1-x' is bad", "token": "tok-9-z"}
+    view = BodyView.of_response(httpx.Response(200, json=body), DEFAULT_REDACTION)
+    found = view.found("message", body["message"])
+    assert view.expected("message", "'p2-y' is badly formed", body["message"], found) == f"'{R}' is badly formed"
+    assert view.expected("message", "'p2-y' is bad for 'tok-9-z'", body["message"], found) == f"'{R}' is bad for '{R}'"
 
 
 def test_expected_of_the_same_sentence_that_quotes_two():
