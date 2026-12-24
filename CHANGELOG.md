@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Where a report hides a part of a body's string, such as a token in a URL, the rest of that string
   keeps its spelling. In JSON its letters beyond ASCII were written as `\u` escapes, and a form's value
   was encoded anew.
+- An exception from a user function showed a password of fewer than 12 characters where it quotes a part
+  of a body whose message has the password in quotes, as `assert response.ok, response.text[:200]` does.
+  What a body of its own hides no longer keeps the exception from being searched for the request's
+  password and token, where it quotes the body whole.
 
 ## [0.24.2] - 2026-12-24
 

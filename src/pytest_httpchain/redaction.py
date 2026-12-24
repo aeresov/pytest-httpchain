@@ -110,11 +110,12 @@ _DETAILS_NAMES = frozenset({"params", "parameters"})
 
 # The members that name what an object's ``value`` is, their separators
 # dropped, in the order they are asked (`Redaction.label`): those that hold a
-# name, those that hold a field's, which may be a path to it, and those that
-# hold a path. ``type`` is asked last.
+# name, those that hold a path, and those that hold a field's name, which may
+# be a path to it. ``type`` is asked last.
 _NAMES = ("name", "key")
-_FIELDS = ("field", "fieldname", "failedfield", "property", "propertyname", "param", "paramname", "parameter", "parametername", "attribute", "attributename")
 _PATHS = ("loc", "path", "location", "propertypath")
+_FIELDS = ("field", "fieldname", "failedfield", "property", "propertyname", "param", "paramname", "parameter", "parametername", "attribute", "attributename")
+_SEPARATORS = str.maketrans("", "", "_- ")
 _LABELS = {label: order for order, label in enumerate((*_NAMES, *_PATHS, *_FIELDS, "type"))}
 
 # A step of a path written with dots and brackets (`_path_names`): what a
@@ -367,12 +368,6 @@ class Redaction:
             if self.redacts_message_key(name):
                 return str.__str__(name)
         return None
-
-    @staticmethod
-    def has_label(members: Iterable[tuple[Any, Any]]) -> bool:
-        """Whether one of the ``members`` says what their object's ``value``
-        is, a secret or not (`label`)."""
-        return any((label := _label_name(key)) in _LABELS and label != "type" for key, _ in members)
 
     def _path_end(self, path: Any) -> str | None:
         """The name that what is at the end of ``path`` goes by in a body: the
@@ -742,7 +737,7 @@ def _plainly_shown(value: Any) -> bool:
 def _label_name(key: Any) -> str | None:
     """A member's name as `_LABELS` has them: in lowercase, its separators
     dropped. None for a key that is no str."""
-    return str.lower(key).replace("_", "") if issubclass(type(key), str) else None
+    return str.lower(key).translate(_SEPARATORS) if issubclass(type(key), str) else None
 
 
 def _empty(value: Any) -> bool:

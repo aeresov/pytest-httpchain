@@ -331,6 +331,13 @@ JMESPath 'errors.password' doesn't match: expected "blank", got "too_short"
 JMESPath 'has_password' doesn't match: expected true, got false
 ```
 
+Where a server's sentence [quotes the password](../getting-started.md#secrets-in-reports)
+it refused, that is all the message hides, in both of them:
+
+```
+JMESPath 'message' doesn't match: expected "`password` is required", got "`password` (`[REDACTED]`) is too short"
+```
+
 What an expression works out from a hidden value is hidden as well, whole
 (`length(access_token)`) or where the hidden value is in it
 (`join('-', [access_token, role])` shows `"[REDACTED]-admin"`): what is shown is

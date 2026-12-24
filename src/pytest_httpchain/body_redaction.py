@@ -32,6 +32,7 @@ import codecs
 import email
 import email.message
 import email.utils
+import itertools
 import json
 import re
 from collections.abc import Collection, Iterable, Iterator
@@ -53,11 +54,16 @@ _MAX_LABEL = 1 << 12
 _MIN_REPEATED = 4
 # The quotes and brackets a sentence puts a value in, and what closes each:
 # also those of other languages, one of which opens with what another closes with.
-_QUOTES = frozenset(
-    "\"\" '' `` `' () [] {} <> \u201c\u201d \u201d\u201d \u201e\u201c \u201e\u201d \u2018\u2019 \u2019\u2019 \u201a\u2018 \u201a\u2019"
-    " \u00ab\u00bb \u00bb\u00ab \u2039\u203a \u203a\u2039 \u300c\u300d \u300e\u300f \uff08\uff09".split()
-)
-_OPENING = re.compile(f"[{re.escape(''.join({pair[0] for pair in _QUOTES}))}]")
+_QUOTES: dict[str, tuple[str, ...]] = {
+    pairs[0]: tuple(pairs[1:])
+    for pairs in (
+        "\"\" '' ``' () [] {} <> \u201c\u201d \u201d\u201d \u201e\u201c\u201d \u2018\u2019 \u2019\u2019 \u201a\u2018\u2019"
+        " \u00ab\u00bb \u00bb\u00ab \u2039\u203a \u203a\u2039 \u300c\u300d \u300e\u300f \uff08\uff09".split()
+    )
+}
+_OPENING = re.compile(f"[{re.escape(''.join(_QUOTES))}]")
+# How much of its start a text is looked for by, where it has that much.
+_HEADS = (4096, 1024, 256, 64, 16)
 
 
 class BodyCopy(NamedTuple):
@@ -145,9 +151,6 @@ class _Name(NamedTuple):
     details: bool = False
     # An unnamed value's, which the rest of the body may repeat.
     borrowed: bool = False
-    # And nothing beside or around it says what it is, not a name that is no
-    # secret's either: equal to one that is hidden, it is that one.
-    nameless: bool = False
     # Its members say what is wrong with the field each is named after.
     errors: bool = False
     # A sentence in a list under it is about the field, not its value: no
@@ -187,28 +190,49 @@ def _changes(holder: list[Any], redaction: Redaction, *, shared: bool = False) -
     it, or one holding itself, is walked once by each name it is met under.
 
     A second walk where the first hid a value that took its name from what is
-    around it, for what repeats one."""
+    around it, for the sentences that quote one."""
     borrowed: set[str] = set()
     changes = _walked(holder, redaction, shared, borrowed)
-    return _walked(holder, redaction, shared, set(), repeated) if borrowed and (repeated := _Repeated(borrowed)).texts else changes
+    return _walked(holder, redaction, shared, set(), repeated) if (repeated := Repeated(borrowed)) else changes
 
 
-class _Repeated:
-    """The ``values`` a body hid by the name beside or around them, looked for
-    in the rest of it: whole, where nothing says what a value is, and in a
-    string that quotes one. Not in a string without the quotes: it is as
-    likely a word of its own, or another field's equal value."""
+class ByStart:
+    """What to look for in a text, none shorter than ``least``, by how it
+    starts: by as much of that as there is, for thousands may start alike, as
+    JSON texts do, each of a length of its own."""
+
+    def __init__(self, texts: Collection[str], least: int) -> None:
+        self._least = least
+        self._starts = {text[:least] for text in texts}
+        by_head: dict[int, dict[str, set[int]]] = {}
+        for text in texts:
+            head = next((head for head in _HEADS if head <= len(text)), least)
+            by_head.setdefault(head, {}).setdefault(text[:head], set()).add(len(text))
+        self._levels = [(head, {start: sorted(sizes, reverse=True) for start, sizes in by_head[head].items()}) for head in sorted(by_head, reverse=True)]
+
+    def sizes(self, text: str, at: int) -> Iterable[int]:
+        """The lengths of those that may stand ``at`` a place of ``text``, the
+        longest first."""
+        if text[at : at + self._least] not in self._starts:
+            return ()
+        return itertools.chain.from_iterable(sizes.get(text[at : at + head], ()) for head, sizes in self._levels)
+
+
+class Repeated:
+    """Hidden ``values``, as text, looked for where a sentence quotes one. Not
+    where it stands without quotes: it is as likely a word of its own, or
+    another field's equal value."""
 
     def __init__(self, values: Iterable[str]) -> None:
-        self.texts = {text for value in values for text in (value, unquoted(value)) if len(text) >= _MIN_REPEATED and not is_boolean_text(text)}
         # How a sentence writes each: as it is, or as JSON or `repr()` does.
         self._written: set[str] = set()
-        for text in map(unquoted, self.texts):
-            self._written |= {text, json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1], repr(text)[1:-1]}
-        # Their lengths, by how they start.
-        self._sizes: dict[str, set[int]] = {}
-        for written in self._written:
-            self._sizes.setdefault(written[:_MIN_REPEATED], set()).add(len(written))
+        for text in {unquoted(value) for value in values}:
+            if len(text) >= _MIN_REPEATED and not is_boolean_text(text):
+                self._written |= {text, json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1], repr(text)[1:-1]}
+        self._by_start = ByStart(self._written, _MIN_REPEATED)
+
+    def __bool__(self) -> bool:
+        return bool(self._written)
 
     def hidden_in(self, text: str) -> str:
         """``text`` with each value it quotes hidden, in one pass: a body can
@@ -217,15 +241,31 @@ class _Repeated:
         last = at = 0
         while (opening := _OPENING.search(text, at)) is not None:
             at = opening.end()
-            for size in self._sizes.get(text[at : at + _MIN_REPEATED], ()):
-                end = at + size
+            closing = None
+            for size in self._by_start.sizes(text, at):
+                closing = closing or _closing(text, opening.start())
                 # The quote first: a long value is not compared at each place
                 # that starts like it.
-                if end < len(text) and opening[0] + text[end] in _QUOTES and text[at:end] in self._written:
+                if text.startswith(closing, end := at + size) and text[at:end] in self._written:
                     pieces += (text[last:at], REDACTED)
                     last = at = end
                     break
         return "".join(pieces) + text[last:]
+
+
+def _closing(text: str, at: int) -> tuple[str, ...]:
+    """What closes the quote or bracket ``at`` a place of a text: escaped as
+    it is, where the text is part of a JSON text or a `repr()`, or not."""
+    start = at
+    while start and text[start - 1] == "\\":
+        start -= 1
+    closing = _QUOTES[text[at]]
+    return closing if start == at else (*closing, *(text[start:at] + quote for quote in closing))
+
+
+def in_quotes(before: str, after: str) -> bool:
+    """Whether what stands between two texts is in quotes or brackets."""
+    return before[-1:] in _QUOTES and after.startswith(_closing(before, len(before) - 1))
 
 
 def unquoted(value: str) -> str:
@@ -244,15 +284,14 @@ def _text_of(value: Any) -> str:
         return ""
 
 
-def _walked(holder: list[Any], redaction: Redaction, shared: bool, borrowed: set[str], repeated: _Repeated | None = None) -> list[_Change]:
+def _walked(holder: list[Any], redaction: Redaction, shared: bool, borrowed: set[str], repeated: Repeated | None = None) -> list[_Change]:
     """One walk of `_changes`, from the top down, since a label can stand
     after the value it names. It adds what it hid that took its name to
-    ``borrowed``, as text, and hides what is ``repeated`` too."""
+    ``borrowed``, as text, and hides what is ``repeated`` in quotes too."""
     changes: list[_Change] = []
     names: dict[str, _Name] = {}
-    # What the objects walked say of their unnamed values: the secret's name
-    # beside them, if there is one, and whether there is none of any kind.
-    labels: dict[int, tuple[_Name | None, bool]] = {}
+    # What the objects walked say of their unnamed values.
+    labels: dict[int, _Name | None] = {}
     seen: set[tuple[int, _Name, bool, bool]] = set()
     # What is still to walk, the innermost last: a container, the rest of its
     # members, and what they are judged by. The name is an array's items' and
@@ -273,12 +312,9 @@ def _walked(holder: list[Any], redaction: Redaction, shared: bool, borrowed: set
                 inside_errors = name.errors
                 if name.unnamed or (name.details and isinstance(member, dict | _Object)):
                     if id(container) not in labels:
-                        beside = container.items() if is_dict else container
-                        label = redaction.label(beside)
-                        labels[id(container)] = (None, not redaction.has_label(beside)) if label is None else (_named(label, redaction), False)
-                    label_name, nameless = labels[id(container)]
-                    nameless = nameless and (inherited.nameless or not inherited.borrowed)
-                    name, excused = (label_name or inherited)._replace(borrowed=True, nameless=nameless), False
+                        label = redaction.label(container.items() if is_dict else container)
+                        labels[id(container)] = None if label is None else _named(label, redaction)
+                    name, excused = (labels[id(container)] or inherited)._replace(borrowed=True), False
             else:
                 slot, member = item
                 name, excused, inside_errors = inherited, all_excused, errors
@@ -287,11 +323,8 @@ def _walked(holder: list[Any], redaction: Redaction, shared: bool, borrowed: set
                 if shown is REDACTED:
                     if name.borrowed:
                         borrowed.add(_text_of(member))
-                elif repeated is not None and not name.shown:
-                    if name.nameless and _text_of(member) in repeated.texts:
-                        shown = REDACTED
-                    elif isinstance(shown, str) and (hidden := repeated.hidden_in(shown)) != shown:
-                        shown = hidden
+                elif repeated is not None and not name.shown and isinstance(shown, str) and (hidden := repeated.hidden_in(shown)) != shown:
+                    shown = hidden
                 if shown is not member:
                     changes.append(_Change(container, slot, member, shown))
                 continue
@@ -454,17 +487,22 @@ _JSON_ESCAPE = re.compile(r"\\(?:u[dD][89abAB][0-9A-Fa-f]{2}\\u[dD][c-fC-F][0-9A
 _FORM_ESCAPE = re.compile(r"%[0-9A-Fa-f]{2}")
 
 
-def _spelled(written: str, escape: re.Pattern[str], real: str, shown: str) -> str:
-    """``shown``, which is ``real`` with parts of it hidden, as a body that has
-    ``real`` ``written`` with each ``escape`` for one of its characters would
-    have it: what is not hidden keeps its spelling."""
+def shown_parts(real: str, shown: str) -> list[int]:
+    """Where each part of ``real`` that ``shown`` has starts and ends in it,
+    the last one at its end. ``shown`` is ``real`` with parts hidden."""
     first, *others = shown.split(REDACTED)
-    # Where each piece starts and ends in `real`, the last one at its end.
     cuts = [0, len(first)]
     for piece in others[:-1]:
         start = real.index(piece, cuts[-1])
         cuts += [start, start + len(piece)]
-    cuts += [len(real) - len(others[-1]), len(real)]
+    return [*cuts, len(real) - len(others[-1]), len(real)]
+
+
+def _spelled(written: str, escape: re.Pattern[str], real: str, shown: str) -> str:
+    """``shown``, which is ``real`` with parts of it hidden, as a body that has
+    ``real`` ``written`` with each ``escape`` for one of its characters would
+    have it: what is not hidden keeps its spelling."""
+    cuts = shown_parts(real, shown)
     # And in `written`, where all after an escape is that much further on.
     places: list[int] = []
     further = 0

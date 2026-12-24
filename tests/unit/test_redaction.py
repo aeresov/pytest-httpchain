@@ -493,6 +493,21 @@ class TestMessage:
         assert DEFAULT_REDACTION.message_secrets([{"field": "title", "params": params}, {"field": "password", "params": {"params": params, "min": "x"}}]) == ["p1-x"]
         assert DEFAULT_REDACTION.message_secrets([{"field": "password", "params": [params]}]) == []
 
+    @pytest.mark.parametrize("name", ["field-name", "field name", "FIELD_NAME", "property-path"])
+    def test_label_however_its_words_are_joined(self, name):
+        assert DEFAULT_REDACTION.message({name: "password", "value": "p1"}) == {name: "password", "value": REDACTED}
+
+    def test_label_of_a_path_to_a_value(self):
+        """The name before it says what the value is."""
+        assert DEFAULT_REDACTION.label({"path": "password.newValue"}.items()) == "password"
+
+    def test_label_that_is_a_str_of_its_own_kind(self):
+        class Name(str):
+            pass
+
+        message = {Name("field"): Name("password"), "value": "p1"}
+        assert DEFAULT_REDACTION.message(message) == {"field": "password", "value": REDACTED}
+
     def test_label_that_names_the_secret_where_several_do(self):
         """The importers name the placeholder after it."""
         assert DEFAULT_REDACTION.label({"field": "api_key", "type": "password", "path": "/token", "name": "DB_PASSWORD"}.items()) == "DB_PASSWORD"
@@ -511,7 +526,7 @@ class TestMessage:
     @pytest.mark.parametrize(
         ("name", "nothing"),
         [
-            *((name, True) for name in ("value", "Input", "{{ value }}", "Rejected Value", "rejected_value", "rejected-value", "BadValue", "NEW_VALUE")),
+            *((name, True) for name in ("value", "Input", "{{ value }}", "{{value}}", "Rejected Value", "rejected_value", "rejected-value", "BadValue", "NEW_VALUE")),
             *((f"{word}Value", True) for word in ("attempted", "attribute", "bad", "current", "dupe", "invalid", "new", "old", "original")),
             *((f"{word}Value", True) for word in ("param", "parameter", "previous", "property", "rejected", "string", "submitted")),
             # A secret by its own words, a name that says more, which a count or a
