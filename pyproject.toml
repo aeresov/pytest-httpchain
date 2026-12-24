@@ -266,6 +266,8 @@ containers = ["pytest_httpchain"]
 exhaustive = true
 layers = [
     "plugin | cli",
+    # selection puts back, on pytest's items, the stages completion names.
+    "selection",
     # chains is the item side of a scenario's stage order, which the plugin's
     # hooks call; completion says which stages a selection must bring back, by
     # dataflow's analysis.

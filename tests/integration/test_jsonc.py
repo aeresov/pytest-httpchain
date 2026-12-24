@@ -44,6 +44,6 @@ def test_json_and_jsonc_of_the_same_name_are_two_scenarios(run_scenario, har_dir
 def test_a_warning_about_one_of_the_two_says_which(run_scenario):
     """A message that names a scenario gives its node id: the scenario name,
     all it gave before, is the same for both files."""
-    result = run_scenario(*JSONC, "jsonc/test_commented.http.json", args=("-k", "check"))
+    result = run_scenario(*JSONC, "jsonc/test_commented.http.json", args=("-o", "httpchain_complete_chains=false", "-k", "check"))
 
     result.stdout.fnmatch_lines(["*Scenario 'test_commented.http.jsonc::commented': earlier stage(s) [[]'user'[]] were deselected*"])

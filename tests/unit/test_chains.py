@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 
 from pytest_httpchain.carrier import Carrier
-from pytest_httpchain.chains import CHAIN_KEY, apply_xdist_group_nodeids, chain_args, regroup_carrier_items, warn_on_params_varying_across_stages
+from pytest_httpchain.chains import CHAIN_KEY, apply_xdist_group_nodeids, chain_args, join_xdist_group, regroup_carrier_items, warn_on_params_varying_across_stages
 from pytest_httpchain.models import Scenario
 
 
@@ -198,3 +198,29 @@ def test_xdist_group_nodeid_carried_to_structured_id():
     assert plain.nodeid == "f.json::plain::t"  # not a scenario: not the plugin's to touch
     assert legacy.nodeid == "f.json::_Scenario::t@f.json"
     assert not hasattr(legacy, "_id")
+
+
+@pytest.mark.parametrize(
+    ("sibling_suffix", "item_suffix", "joined"),
+    [
+        pytest.param("@f.json", "", "@f.json", id="put-back"),
+        # xdist wrote it before the selection dropped the item.
+        pytest.param("@f.json", "@f.json", "@f.json", id="already-grouped"),
+        pytest.param("", "", "", id="no-group"),
+    ],
+)
+def test_join_xdist_group(pytester, sibling_suffix, item_suffix, joined):
+    """An item put back after xdist 3.8 has written its groups into the node
+    ids gets its scenario's, on real items: which attribute backs ``nodeid``
+    depends on pytest's version."""
+
+    items = pytester.getitems("class Test:\n    def test_a(self): pass\n    def test_b(self): pass")
+    items[0].parent.obj = type("Test", (Carrier,), {})  # a scenario's class, for `carrier_class`
+    for item, suffix in zip(items, (sibling_suffix, item_suffix), strict=True):
+        if suffix:  # what an xdist loadgroup worker does
+            item._nodeid = item.nodeid + suffix
+    apply_xdist_group_nodeids(items)
+    sibling, item = items
+    collected = f"{item.parent.nodeid}::test_b"
+    join_xdist_group(item, sibling)
+    assert item.nodeid == collected + joined
