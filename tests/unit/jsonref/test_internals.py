@@ -42,7 +42,7 @@ class TestParseJsonPointer:
             ("/key~0with~0tilde", ["key~with~tilde"]),
             ("/key~1with~1slash", ["key/with/slash"]),
             ("/a~0b~1c", ["a~b/c"]),
-            pytest.param("/~01", ["~1"], id="~1-replaced-before-~0"),
+            pytest.param("/~01", ["~1"], id="tilde-1-replaced-before-tilde-0"),
         ],
     )
     def test_splits_and_unescapes(self, pointer, parts):
