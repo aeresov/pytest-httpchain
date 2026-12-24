@@ -20,7 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - a `cookie` or `set-cookie` field;
   - in a form that starts with a list's index (`[0].Password=...`);
   - in a form or multipart body of a HAR file that gives its type in `postData` alone, without a
-    `Content-Type` header. The request is also sent as that type.
+    `Content-Type` header.
+- `import har` sends a JSON, form or multipart body recorded without a `Content-Type` header as the
+  type its `postData` gives. It was sent without one.
 - A JSON body that an import writes as `text` with a placeholder in it keeps the rest as recorded:
   its spacing, and its numbers and strings as they were spelled. It was written again as JSON.
 - An import names the variable of a secret with a very long name after the end of that name, its last

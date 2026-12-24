@@ -49,6 +49,7 @@ left out with a note.
 
 import base64
 import binascii
+import email.message
 import email.parser
 import email.policy
 import json
@@ -57,6 +58,7 @@ import math
 import re
 import tempfile
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit
@@ -215,6 +217,9 @@ _FORM_TEXT = re.compile(r"[^\t\n\r\f\v\"{}<>\\^`|]*")
 # never does: an array has no `=` before a space, a quote or an object.
 _LIST_FORM = re.compile(r"\s*\[[^][\s,\"{}=&]*\][^\s\"{=&]*=")
 
+# A multipart body's first delimiter (RFC 2046's boundary characters).
+_FIRST_BOUNDARY = re.compile(rb"--([0-9A-Za-z'()+_,./:=? -]{0,69}[0-9A-Za-z'()+_,./:=?-])\r?\n")
+
 # A stage name's words: method and path segments, lowercase and underscored.
 _NAME_WORD = re.compile(r"[^0-9A-Za-z]+")
 _MAX_STAGE_NAME = 60
@@ -222,7 +227,7 @@ _MAX_STAGE_NAME = 60
 # How much of a name a placeholder's own takes, and a note quotes (`_name_end`):
 # what is beside a `value` can be a text of any length.
 _MAX_SECRET_NAME = 60
-_FIRST_WORD = re.compile(r"[0-9A-Za-z]+")
+_FIRST_WORD = re.compile(r"[^\W_]+")
 
 _NOT_JSON = object()
 
@@ -241,11 +246,27 @@ def media_type(content_type: str | None) -> str:
     return (content_type or "").split(";", 1)[0].strip().lower()
 
 
-def has_body_form(content_type: str) -> bool:
-    """Whether the import reads a body of this type, rather than write its
-    text: JSON, a form or a multipart one."""
-    media = media_type(content_type)
-    return media in (_FORM, _MULTIPART) or _is_json_type(media)
+def recorded_type(mime_type: str, body: RecordedBody) -> str | None:
+    """The Content-Type of a request recorded without one, by the type the
+    recording gives its body: that, where the import reads a body of it (JSON,
+    a form, a multipart one), else None. A multipart type recorded without its
+    boundary gets the one the body starts with, or is None too."""
+    media = media_type(mime_type)
+    if media != _MULTIPART:
+        return mime_type if media == _FORM or _is_json_type(media) else None
+    header = email.message.Message()
+    header["Content-Type"] = mime_type
+    if header.get_boundary():
+        return mime_type
+    match body:
+        case TextData(text=text):
+            content = text.encode(errors="surrogatepass")
+        case Base64Data(data=data):
+            content = _base64_bytes(data) or b""
+        case _:
+            return mime_type
+    first = _FIRST_BOUNDARY.match(content)
+    return f'{_MULTIPART}; boundary="{first[1].decode("ascii")}"' if first else None
 
 
 def parse_cookie_header(value: str) -> list[tuple[str, str]]:
@@ -307,15 +328,16 @@ def _json_member(name: str | None) -> tuple[str, str]:
 
 
 def _name_end(name: str) -> str:
-    """The end of a long name, from a word on, and any other name whole: its
-    last words say which secret it is (ASP.NET's
-    ``ctl00$MainContent$...$NewPassword``)."""
+    """The end of a long name, and any other name whole: its last words say
+    which secret it is (ASP.NET's ``ctl00$MainContent$...$NewPassword``). From
+    a word on, unless little is left without the word cut."""
     if len(name) <= _MAX_SECRET_NAME:
         return name
     # With the character before, which tells whether the first word is whole.
     end = name[-_MAX_SECRET_NAME - 1 :]
     cut = _FIRST_WORD.match(end)
-    return end[cut.end() :] or end[1:] if cut else end
+    words = end[cut.end() :] if cut else end
+    return words if len(words) >= _MAX_SECRET_NAME // 2 else end[1:]
 
 
 def _quoted(name: str) -> str:
@@ -388,13 +410,15 @@ def _joined_text(pieces: list[tuple[str, str | None]], separator: str) -> str:
     return separator.join(written)
 
 
+# Cached for a list of values under one name, which can be very long.
+@lru_cache(maxsize=256)
 def _var_name(base: str) -> str:
-    """``base`` (`_name_end`) as a variable name a template can read:
-    lowercase words joined by ``_``, never a keyword, a built-in's name or
-    ``response``, which would shadow what the engine provides, nor one whose
-    environment variable the shell sets itself (``PWD``, ``OLDPWD``: a
-    directory)."""
-    name = _NAME_WORD.sub("_", _name_end(base)).strip("_").lower() or "secret"
+    """``base`` as a variable name a template can read: its ASCII words,
+    lowercase, joined by ``_`` and cut (`_name_end`), never a keyword, a
+    built-in's name or ``response``, which would shadow what the engine
+    provides, nor one whose environment variable the shell sets itself
+    (``PWD``, ``OLDPWD``: a directory)."""
+    name = _name_end(_NAME_WORD.sub("_", base).strip("_")).strip("_").lower() or "secret"
     if name[0].isdigit():
         name = f"v_{name}"
     if keyword.iskeyword(name) or keyword.issoftkeyword(name) or name in TEMPLATE_BUILTINS or name in ("response", "pwd", "oldpwd"):
@@ -851,7 +875,7 @@ class _Builder:
                     # one with a secret, which a form body would send empty
                     # unset: the secret a placeholder that fails the stage.
                     return {"text": self.fields_text(text, stage)}, False
-                if media == _MULTIPART and content_type and (parts := multipart_parts(text.encode(), content_type)) is not None:
+                if media == _MULTIPART and content_type and (parts := multipart_parts(text.encode(errors="surrogatepass"), content_type)) is not None:
                     return {"multipart": self.multipart(parts, stage)}, True
                 return {"text": escape(text)}, False
 
