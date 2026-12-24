@@ -315,7 +315,7 @@ The hosted schema at the unversioned URL tracks the `main` branch (it is redeplo
 
 ```json
 {
-    "$schema": "https://aeresov.github.io/pytest-httpchain/schema/v0.24.0/scenario.schema.json"
+    "$schema": "https://aeresov.github.io/pytest-httpchain/schema/v0.24.1/scenario.schema.json"
 }
 ```
 
