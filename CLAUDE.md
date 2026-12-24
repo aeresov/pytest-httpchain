@@ -86,7 +86,8 @@ src/pytest_httpchain/
 ├── dataflow.py                # DataFlow model + analyze_dataflow() (stage data-flow analysis, used by show/graph)
 ├── scoping.py                 # Single encoding of the scope/visibility rules: StageScopes static name sets and the phase each of a stage's templates renders in (stage_templates; both used by validation + dataflow), the connection opener walk (connection_lifecycles: which stages may open, use or find closed each connection), and runtime ChainMap context builders incl. a connection stage's message/sent bindings (used by carrier)
 ├── schema.py                  # build_schema() — JSON Schema generation shared by the schema command
-├── plugin.py                  # pytest hooks, JSON test file collection (JsonModule), chain-contiguity ordering hooks
+├── plugin.py                  # pytest hooks, JSON test file collection (JsonModule)
+├── chains.py                  # Which scenario, stage and chain a pytest item belongs to (chain_args, chain_key), putting each chain's items back together and in stage order (regroup_carrier_items), xdist group node ids, and the warnings about a chain whose stages cannot see what they rely on; called by the plugin's collection hooks
 ├── factory.py                 # Collection-time test-class factory (create_test_class)
 ├── carrier.py                 # Runtime execution engine (Carrier class): chain state, running a stage's iterations and their retry attempts, threading, reporting; forks a connection stage's attempt to its connection step (open, drain, send, expect) on the chain's connections
 ├── connections.py             # Connection stages' runtime: ProtocolAdapter, a chain's Connections registry, each open's Session (adapter, reader thread, bounded inbox), the expect wait (taken/absent/closed), message-value checks, the immutable ConnectionExchange report snapshot, teardown (close_all)

@@ -1,0 +1,259 @@
+"""The chains a run's scenario items form, and keeping them together.
+
+A scenario's stages run as one chain, or as one per param of a fixture every
+stage requests. This module says which scenario, stage and chain an item
+belongs to, puts the items of each chain back together and in order after
+whatever sorted them, and warns about a chain whose stages cannot see what they
+rely on. The hooks that call it are `plugin`'s.
+"""
+
+import sys
+import warnings
+from collections.abc import Iterable
+
+import pytest
+
+from pytest_httpchain.carrier import Carrier
+from pytest_httpchain.warnings import ScenarioValidationWarning
+
+
+def carrier_class(item: pytest.Item) -> type[Carrier] | None:
+    """The generated scenario class ``item`` belongs to, or None for any other test."""
+    cls = getattr(item, "cls", None)
+    return cls if isinstance(cls, type) and issubclass(cls, Carrier) else None
+
+
+def scenario_nodeid(item: pytest.Item) -> str:
+    """How a message names the scenario ``item`` belongs to: its class's node
+    id, ``path::name``. The class name alone is the same for a
+    ``test_x.http.json`` and a ``test_x.http.jsonc`` side by side, and for
+    scenarios of one name in different directories."""
+    cls_node = item.getparent(pytest.Class)
+    return cls_node.nodeid if cls_node is not None else item.nodeid
+
+
+def stage_index(item: pytest.Item) -> int:
+    """The stage position `factory.create_test_class` stamped on the item's method."""
+    return getattr(getattr(item, "function", None), "_httpchain_stage_index", 0)
+
+
+# Which of its scenario's chains an item runs in: the param index of each fixture
+# that splits the scenario into chains (see `chain_args`), by name. Read at setup
+# by `Carrier.begin_chain`.
+type ChainKey = tuple[tuple[str, int], ...]
+CHAIN_KEY: pytest.StashKey[ChainKey] = pytest.StashKey()
+
+
+def high_scoped_params(item: pytest.Item) -> dict[str, int]:
+    """The param index of each parametrized fixture above function scope in the
+    item's closure, read the way pytest's own param-major reordering reads them
+    (``_arg2scope`` is private, but it is what pytest keys that reordering by).
+    Stage ``parametrize`` is function-scoped, so it never appears here."""
+    callspec = getattr(item, "callspec", None)
+    if callspec is None:
+        return {}
+    return {name: index for name, index in callspec.indices.items() if callspec._arg2scope[name].value != "function"}
+
+
+def chain_args(items: Iterable[pytest.Item]) -> dict[type[Carrier], frozenset[str]]:
+    """Per scenario class, the fixtures that split it into chains.
+
+    A class-, module-, package- or session-scoped fixture with params that every
+    stage requests (a scenario-level fixture, or one such a fixture depends on)
+    runs the whole scenario once per param, so each param combination is a
+    chain of its own. One only some stages request cannot: the stages without
+    it belong to no single param, so it is left to vary in place, like stage
+    ``parametrize``.
+    """
+    shared: dict[type[Carrier], frozenset[str]] = {}
+    for item in items:
+        if (cls := carrier_class(item)) is not None:
+            names = frozenset(high_scoped_params(item))
+            shared[cls] = shared[cls] & names if cls in shared else names
+    return shared
+
+
+def chain_key(item: pytest.Item, names: Iterable[str]) -> ChainKey:
+    """The chain ``item`` runs in, ``names`` being the fixtures that split its
+    scenario into chains (`chain_args`)."""
+    params = high_scoped_params(item)
+    return tuple((name, params[name]) for name in sorted(names))
+
+
+def describe_chain(item: pytest.Item, key: ChainKey) -> str:
+    """`` for tenant='alpha'``: the params of a scenario's chain, told apart
+    only when a fixture splits it into several; ``item`` is one of the chain's."""
+    callspec = getattr(item, "callspec", None)
+    if not key or callspec is None:
+        return ""
+    return " for " + ", ".join(f"{name}={callspec.params[name]!r}" for name, _ in key)
+
+
+def regroup_carrier_items(
+    items: list[pytest.Item],
+    original_position: dict[int, int],
+    scenario_chain_args: dict[type[Carrier], frozenset[str]] | None = None,
+) -> None:
+    """Re-sort collected items so each scenario class's stages run contiguously,
+    in stage order — per chain, when a parametrized fixture splits the class
+    into several (`chain_args`).
+
+    Leaving a class finalizes its scope, and ``Carrier.teardown_class`` resets
+    the chain — so any sorter that interleaves two scenarios breaks both
+    (a user-installed pytest-order acting on user-authored ``order(...)`` marks,
+    pytest-randomly's shuffle, core's ``--ff``). Each class is pulled together
+    at its first item (preserving inter-class order), and within it each chain
+    at its first item: pytest has already ordered a high-scoped fixture's params
+    so each is set up once, and sorting by stage alone would run every param's
+    first stage before any second one. ``original_position`` (keyed by
+    ``id(item)``) breaks ties so parametrized instances of a stage keep
+    collection order. ``scenario_chain_args`` is `chain_args` over each
+    class's every stage, as `JsonClass` recorded it, so the chains do not
+    depend on the selection. Each item's chain is stashed for
+    ``Carrier.begin_chain``.
+    """
+    buckets: dict[type[Carrier], list[pytest.Item]] = {}
+    for item in items:
+        if (cls := carrier_class(item)) is not None:
+            buckets.setdefault(cls, []).append(item)
+    if not buckets:
+        return
+
+    # A class's own record covers all its stages; the selected items stand in
+    # only for a class collected some other way.
+    split_by = chain_args(items) | (scenario_chain_args or {})
+    for cls, bucket in buckets.items():
+        chain_rank: dict[ChainKey, int] = {}
+        sort_keys: dict[int, tuple[int, int, int]] = {}
+        for item in bucket:
+            item.stash[CHAIN_KEY] = key = chain_key(item, split_by[cls])
+            rank = chain_rank.setdefault(key, len(chain_rank))
+            sort_keys[id(item)] = (rank, stage_index(item), original_position.get(id(item), sys.maxsize))
+        bucket.sort(key=lambda item: sort_keys[id(item)])
+
+    regrouped: list[pytest.Item] = []
+    emitted: set[type[Carrier]] = set()
+    for item in items:
+        cls = carrier_class(item)
+        if cls is None:
+            regrouped.append(item)
+        elif cls not in emitted:
+            emitted.add(cls)
+            regrouped.extend(buckets[cls])
+    items[:] = regrouped
+
+
+def apply_xdist_group_nodeids(items: list[pytest.Item]) -> None:
+    """Make the ``@<group>`` suffix xdist writes into a scenario item's nodeid
+    actually reach the nodeid, so ``--dist loadgroup`` keeps a chain on one worker.
+
+    An xdist worker encodes each item's ``xdist_group`` by assigning the private
+    ``item._nodeid``, and the controller's loadgroup scheduler groups by the
+    text after ``@``. Up to pytest 9.1 ``_nodeid`` backs ``nodeid``. From pytest
+    9.2 (pytest-dev/pytest#14758) ``nodeid`` is derived from a structured
+    ``item._id`` instead, so the assignment only adds an unused attribute: the
+    suffix is lost, every stage becomes its own work unit, and a scenario's stages
+    scatter across workers. This carries the id xdist wrote over to ``_id``.
+    Where ``_nodeid`` still backs ``nodeid``, or xdist wrote nothing (another dist
+    mode, no group), there is no mismatch and nothing changes.
+    """
+    for item in items:
+        if carrier_class(item) is None:
+            continue
+        # From 9.2 `_nodeid` is not a slot, so xdist's write lands in __dict__.
+        written = item.__dict__.get("_nodeid")
+        node_id = getattr(item, "_id", None)
+        if written is None or node_id is None or written == item.nodeid:
+            continue
+        # parse() caches the exact string, so nodeid reads back verbatim. setattr
+        # because `_id` exists only from 9.2: a plain assignment fails the type
+        # check on older pytest, and a `ty: ignore` goes unused on newer.
+        setattr(item, "_id", type(node_id).parse(written))  # noqa: B010
+
+
+def warn_on_params_varying_across_stages(cls: type[Carrier], items: list[pytest.Item], split_by: frozenset[str], scenario_id: str) -> None:
+    """Warn when a fixture parametrized above function scope that not every
+    stage requests is requested by two or more, and so varies in place across
+    them. ``split_by`` is its `chain_args`. ``scenario_id`` is the class's node id, which names
+    the scenario in the message.
+
+    Stage order then runs each of those stages for every param before the next
+    one: with ``tenant`` over [a, b] on ``create`` and ``read`` only,
+    create[a], create[b], read[a], read[b]. read[a] sees what create[b] saved,
+    and the fixture is set up again each time the param changes, once per
+    stage and param rather than once per param. Running those stages param by
+    param instead would need the stages without the fixture to run once per
+    param too, which they have no param for, so this warns rather than
+    reorders: most likely every stage was meant to request the fixture.
+    """
+    stages: dict[str, set[int]] = {}
+    params: dict[str, set[int]] = {}
+    scopes: dict[str, str] = {}
+    for item in items:
+        if (callspec := getattr(item, "callspec", None)) is None:
+            continue
+        for name, index in high_scoped_params(item).items():
+            if name not in split_by:
+                stages.setdefault(name, set()).add(stage_index(item))
+                params.setdefault(name, set()).add(index)
+                scopes[name] = callspec._arg2scope[name].value
+    scenario = cls.scenario
+    for name, indices in stages.items():
+        if scenario is None or len(indices) < 2 or len(params[name]) < 2:
+            continue
+        names = [scenario.stages[j].name for j in sorted(indices) if j < len(scenario.stages)]
+        warnings.warn(
+            ScenarioValidationWarning(
+                f"Scenario '{scenario_id}': the {scopes[name]}-scoped fixture '{name}' has params and is requested by stages {names} "
+                f"but not by every stage, so the scenario does not run once per param: each of those stages runs for every param "
+                f"before the next one does, '{names[1]}' for the first param sees what '{names[0]}' saved for the last, and '{name}' "
+                f"is set up again each time its param changes. Request '{name}' from every stage (e.g. in the scenario's fixtures) "
+                f"to run the whole chain once per param"
+            ),
+            stacklevel=2,
+        )
+
+
+def warn_on_split_chains(items: list[pytest.Item]) -> None:
+    """Warn when selection (``--lf``, ``-k``, ``--deselect``, ``--sw``) dropped
+    earlier stages of a chain while later ones remain.
+
+    Reordering and dist-mode scattering are prevented outright, but pytest's
+    selection mechanisms silently orphan a chain's tail: the surviving stages
+    run without the deselected stages' saved context and fail with misleading
+    undefined-variable errors (or worse, run against un-set-up server state).
+    Checked per chain, not per scenario: with one chain per param, ``--lf`` can
+    keep the head of one param's chain and the tail of another's.
+    """
+    selected_indices: dict[tuple[type[Carrier], ChainKey], set[int]] = {}
+    first_items: dict[tuple[type[Carrier], ChainKey], pytest.Item] = {}
+    for item in items:
+        if (cls := carrier_class(item)) is not None:
+            chain = (cls, item.stash.get(CHAIN_KEY, ()))
+            selected_indices.setdefault(chain, set()).add(stage_index(item))
+            first_items.setdefault(chain, item)
+
+    for (cls, key), indices in selected_indices.items():
+        scenario = cls.scenario
+        if scenario is None or len(scenario.stages) <= 1:
+            continue
+        missing = set(range(max(indices))) - indices
+        if missing:
+            names = [scenario.stages[j].name for j in sorted(missing) if j < len(scenario.stages)]
+            first = first_items[(cls, key)]
+            chain = describe_chain(first, key)
+            try:
+                warnings.warn(
+                    ScenarioValidationWarning(
+                        f"Scenario '{scenario_nodeid(first)}': earlier stage(s) {names} were deselected (e.g. by --lf, -k, or --deselect) "
+                        f"while later stages of the chain{chain} remain selected; the surviving stages will run without their saved context"
+                    ),
+                    stacklevel=2,
+                )
+            except ScenarioValidationWarning as promoted:
+                # Promoted by filterwarnings=error. Unlike every other warning
+                # site in the plugin, this one runs inside pytest_collection_finish,
+                # which has no warning-to-error recovery — escaping raw would end
+                # the session in an INTERNALERROR traceback. A UsageError keeps
+                # the user's "warnings are errors" policy while failing cleanly.
+                raise pytest.UsageError(str(promoted)) from None
