@@ -292,31 +292,42 @@ def test_rejected_password_that_an_error_repeats(body):
     assert shown(body) == expected.replace("hunter2xx", REDACTED)
 
 
-_IN_QUOTES = [
-    f"{opening}p1-x{closing}"
-    for opening, closing in [
-        *(('"', '"'), ("'", "'"), ("`", "`"), ("`", "'"), ("(", ")"), ("[", "]"), ("{", "}"), ("<", ">")),
-        *(
-            ("\u201c", "\u201d"),
-            ("\u201d", "\u201d"),
-            ("\u201e", "\u201c"),
-            ("\u201e", "\u201d"),
-            ("\u2018", "\u2019"),
-            ("\u2019", "\u2019"),
-            ("\u201a", "\u2018"),
-            ("\u201a", "\u2019"),
-        ),
-        *(("\u00ab", "\u00bb"), ("\u00bb", "\u00ab"), ("\u2039", "\u203a"), ("\u203a", "\u2039"), ("\u300c", "\u300d"), ("\u300e", "\u300f"), ("\uff08", "\uff09")),
-        # As a JSON text, or a `repr()`, has the quotes in it.
-        *(('\\"', '\\"'), ("\\'", "\\'"), ('\\\\"', '\\\\"')),
-    ]
-]
+# By a name each: a test's id is something `-k` can select.
+_QUOTES = {
+    "double": ('"', '"'),
+    "single": ("'", "'"),
+    "backticks": ("`", "`"),
+    "backtick-and-single": ("`", "'"),
+    "parentheses": ("(", ")"),
+    "brackets": ("[", "]"),
+    "braces": ("{", "}"),
+    "angle-brackets": ("<", ">"),
+    "english-double": ("\u201c", "\u201d"),
+    "swedish-double": ("\u201d", "\u201d"),
+    "german-double": ("\u201e", "\u201c"),
+    "polish-double": ("\u201e", "\u201d"),
+    "english-single": ("\u2018", "\u2019"),
+    "swedish-single": ("\u2019", "\u2019"),
+    "german-single": ("\u201a", "\u2018"),
+    "polish-single": ("\u201a", "\u2019"),
+    "french-double": ("\u00ab", "\u00bb"),
+    "danish-double": ("\u00bb", "\u00ab"),
+    "french-single": ("\u2039", "\u203a"),
+    "danish-single": ("\u203a", "\u2039"),
+    "corner-brackets": ("\u300c", "\u300d"),
+    "white-corner-brackets": ("\u300e", "\u300f"),
+    "full-width-parentheses": ("\uff08", "\uff09"),
+    # As a JSON text, or a `repr()`, has the quotes in it.
+    "escaped-double": ('\\"', '\\"'),
+    "escaped-single": ("\\'", "\\'"),
+    "double-escaped-twice": ('\\\\"', '\\\\"'),
+}
 
 
 @pytest.mark.parametrize(
     ("value", "text", "expected"),
     [
-        *(pytest.param("p1-x", f"got {quoted}!", f"got {quoted.replace('p1-x', REDACTED)}!", id=quoted) for quoted in _IN_QUOTES),
+        *(pytest.param("p1-x", f"got {opening}p1-x{closing}!", f"got {opening}{REDACTED}{closing}!", id=f"in-{name}") for name, (opening, closing) in _QUOTES.items()),
         pytest.param("p1-x", "'p1-x', 'p1-x'p1-x' and 'p1-xy'", "'[REDACTED]', '[REDACTED]'[REDACTED]' and 'p1-xy'", id="each"),
         # Bare, it is as likely a text of the body's own: the same name in two fields.
         pytest.param("Jane Example-Smith", "Jane Example-Smith", None, id="same-text"),
