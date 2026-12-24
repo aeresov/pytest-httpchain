@@ -147,6 +147,8 @@ Each field of a body is judged by its own name, at any depth:
 | `{"name": "DB_PASSWORD", "value": "p1"}` | `value` hidden: `name`, `key` or `"type": "password"` says what it is, in a form's and a multipart body's fields too |
 | `{"loc": ["body", "password"], "input": "p1"}` | `input` hidden, as in FastAPI's validation errors |
 | `{"op": "replace", "path": "/users/3/password", "value": "p1"}` | `value` hidden, as in JSON Patch, SCIM and express-validator's errors: the last name in `path` or `loc` that is no index says what it is |
+| `{"field": "user.password", "rejectedValue": "p1"}` | `rejectedValue` hidden, as in Spring's validation errors, and so is any name that ends in `value` (`originalValue`, `old_value`): `field`, `property`, `param`, `attribute` and `location` say what it is as `path` does |
+| `{"field": "password", "value": "p1-x", "message": "'p1-x' is too short"}` | `value` hidden, and `p1-x` in the message: a body's other strings are searched for a value hidden by the name beside or around it, from 4 characters on in quotes or brackets, from 12 on without them |
 | `{"apiKeys": ["k-1", 22]}` | each string and number hidden |
 | `{"password": ["This field is required."]}` | shown: one line with a space in it is a sentence |
 | `{"X-Auth-Token": ["Bearer t"]}` | hidden: it starts with `Bearer` or `Basic` |
@@ -159,7 +161,7 @@ That holds for JSON, whatever its `Content-Type`, a GraphQL request's `variables
 
 A failed check on a body hides the same values in its message, which also goes into a JUnit XML report: see [JMESPath assertions](usage/responses.md#jmespath-assertions), [body text](usage/responses.md#body-content-checks) and [JSON Schema](usage/responses.md#json-schema-validation). An exception a user function raises is searched for them, and for what the report hides in headers and URLs: in quotes or, from 12 characters on, without them. A reason you write in `pytest.fail()` or `pytest.skip()` is printed as written.
 
-A [connection stage](usage/connections.md#reports)'s messages follow the same names, in its Connection Exchange section and in its failure messages, with one difference: under a secret name the whole value is hidden, an object, a list, a sentence, `true` or `false` included, unless a `!name` entry opens it.
+A [connection stage](usage/connections.md#reports)'s messages follow the same names, in its Connection Exchange section and in its failure messages, with two differences: under a secret name the whole value is hidden, an object, a list, a sentence, `true` or `false` included, unless a `!name` entry opens it; and a sentence that quotes a hidden value is shown.
 
 #### What still shows
 
@@ -170,7 +172,8 @@ A name that is too vague to guess is not hidden: `key`, `code`, `pin`, `tokens`,
 -   a secret one level below its name, under a name of its own: DynamoDB's `{"password": {"S": "p1"}}`;
 -   the `value` of a form's nested name, whatever the names beside it say: `variables[][key]=DB_PASSWORD&variables[][value]=p1`;
 -   the rejected value of a pydantic field that takes several types, whose `loc` ends in the type tried: `{"loc": ["body", "password", "int"], "input": "p1"}`;
--   a value that a member of another name describes, such as the rejected one that Spring (`rejectedValue` beside `field`), class-validator (`value` beside `property`) or an older express-validator (`value` beside `param`) repeats in a validation error, or one that has another name itself: yup's `originalValue` and mongoose's `stringValue`, beside a `path`;
+-   a rejected value that only a sentence repeats, with no member that holds it alone, as the errors of GraphQL servers and Django REST framework do: `{"password": ["\"p1\" is not a valid choice."]}`;
+-   one under a name that says nothing of a value: `data` in ajv's errors (with its `verbose` option), `received` in zod 3's, `instance` in Python jsonschema's;
 -   a token in a URL's path, in free text, or in a URL that any other header holds, such as `Link` or `X-Callback-Url`: add that header to `httpchain_redact_headers`, beside the default names;
 -   in a failure message: a failed `contains` or `matches` operand that is not a JWT; an expected value whose expression names no secret (`Parameter.Value`) or found a harmless string (`access_token || error`); a secret written in the expression itself; a save pattern or a template error that quotes a saved token;
 -   in an exception from a user function: a secret of fewer than 12 characters that is not in quotes, a cookie's value of fewer than 12 in quotes or not, the ends of a long one pytest shortened with `...`, and one cut off at the end of `response.text[:200]`;
@@ -183,7 +186,7 @@ A name that is too vague to guess is not hidden: `key`, `code`, `pin`, `tokens`,
 Some harmless things are hidden:
 
 -   a reason that is plain text under a secret name outside `errors`, such as Spring's `{"password": "size must be between 8 and 64"}`;
--   a count or a setting beside the path of a page or an endpoint that ends in such a name: `{"path": "/oauth/token", "value": 523}`.
+-   a count or a setting beside such a name, or the path of a page or an endpoint that ends in one: `{"field": "password", "rule": "min", "value": 8}`, `{"path": "/oauth/token", "value": 523}`.
 
 An entry with the whole name shows it (`!password`, `!token`, `!reset-password` for `/account/reset-password`), and every other value of that name with it.
 

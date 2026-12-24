@@ -25,6 +25,7 @@ from pytest_httpchain.redaction import (
     is_jwt,
     is_url,
     names_secret,
+    replacer,
     shown_bytes,
 )
 from pytest_httpchain.response_steps import _shown
@@ -360,6 +361,7 @@ class TestMessage:
             pytest.param({"type": "password", "value": "p1"}, {"type": "password", "value": REDACTED}, id="value-of-a-type"),
             pytest.param({"loc": ["body", "password"], "input": "p1"}, {"loc": ["body", "password"], "input": REDACTED}, id="input-of-a-loc"),
             pytest.param({"op": "replace", "path": "/password", "value": "p1"}, {"op": "replace", "path": "/password", "value": REDACTED}, id="value-of-a-path"),
+            pytest.param({"field": "password", "rejectedValue": "p1"}, {"field": "password", "rejectedValue": REDACTED}, id="rejected-value-of-a-field"),
             pytest.param({"name": "DB_HOST", "type": "text", "loc": [], "path": "/", "value": "h"}, None, id="value-of-nothing-secret"),
             pytest.param(JWT, REDACTED, id="jwt-root"),
             pytest.param("/r?token=t&page=2", "/r?token=[REDACTED]&page=2", id="url-root"),
@@ -372,7 +374,7 @@ class TestMessage:
     def test_listed_keys_at_any_depth(self, message, expected):
         assert DEFAULT_REDACTION.message(message) == (message if expected is None else expected)
 
-    @pytest.mark.parametrize("label", ["path", "loc"])
+    @pytest.mark.parametrize("label", ["path", "loc", "field"])
     @pytest.mark.parametrize(
         ("path", "name"),
         [
@@ -439,6 +441,32 @@ class TestMessage:
     def test_label_of_a_path(self, label, path, name):
         redaction = Redaction(message_keys=["pin"])
         assert redaction.label({label: path, "value": "x"}.items()) == name
+
+    @pytest.mark.parametrize(
+        "name",
+        ["field", "Field", "fieldName", "field_name", "FailedField", "property", "propertyName", "PropertyPath", "property_path", "param", "parameter", "attribute", "location"],
+    )
+    def test_label_in_the_words_of_a_validation_error(self, name):
+        assert DEFAULT_REDACTION.label({"value": "p1", name: "user.credentials[0].password"}.items()) == "password"
+
+    def test_label_of_a_field_whose_name_has_dots(self):
+        """A setting's name is one (``stripe.api.key``), which a path's would
+        be read as three. What an entry shows at its end stays shown."""
+        setting = {"property": "stripe.api.key", "value": "p1"}
+        assert DEFAULT_REDACTION.message(setting) == {"property": "stripe.api.key", "value": REDACTED}
+        nested = {"field": "user.password", "value": "p1"}
+        assert Redaction(message_keys=["!password"]).message(nested) == nested
+
+    @pytest.mark.parametrize(
+        ("name", "nothing"),
+        [
+            *((name, True) for name in ("value", "Input", "rejectedValue", "rejected_value", "invalid-value", "BadValue", "stringValue", "{{ value }}")),
+            # A secret by its own words, a name that says more, and one an entry lists.
+            *((name, False) for name in ("tokenValue", "valueLength", "values", "valueType", "inputs", "pinValue", "shownValue", "")),
+        ],
+    )
+    def test_name_that_says_a_value_is_one_and_no_more(self, name, nothing):
+        assert Redaction(message_keys=["pinValue", "!shownValue"]).names_nothing(name) is nothing
 
     def test_label_of_a_path_that_ends_in_what_an_exception_shows(self):
         patch = {"path": "/user/password", "value": "p1"}
@@ -894,3 +922,31 @@ def test_message_text_shows_what_an_exception_opens():
 def test_message_text_takes_several_messages_and_skips_empty_values():
     assert DEFAULT_REDACTION.message_text('"a" "b" ""', {"token": "a"}, {"password": "b", "api_key": ""}) == '"[REDACTED]" "[REDACTED]" ""'
     assert NO_REDACTION.message_text('"a"', {"token": "a"}) == '"a"'
+
+
+@pytest.mark.parametrize(
+    ("text", "forms", "replaced"),
+    [
+        pytest.param("abcd abc", {"abc": "1", "abcd": "2"}, "2 1", id="longest-first"),
+        # What is put in is not searched again.
+        pytest.param("abc", {"abc": "abcd", "bcd": "1"}, "abcd", id="once"),
+        pytest.param("xabc", {"abc": "1"}, "x1", id="at-the-end"),
+        pytest.param("ab", {"abc": "1"}, "ab", id="short-text"),
+        pytest.param("abc", {}, "abc", id="no-forms"),
+    ],
+)
+def test_replacer(text, forms, replaced):
+    assert replacer(forms)(text) == replaced
+
+
+def test_replacer_leaves_what_does_not_fit():
+    """The longest that does is replaced, at each place."""
+    at_the_end = replacer({"abcd": "1", "abc": "2"}, lambda text, start, end: end == len(text) or end - start == 3)
+    assert at_the_end("abcd abcd") == "2d 1"
+
+
+def test_replacer_gives_the_place_of_what_it_found():
+    """At the end of a text too, where a longer form would reach past it."""
+    places = []
+    replacer({"abc": "1", "abcde": "2"}, lambda text, start, end: places.append((start, end)) is None)("xabc")
+    assert places == [(1, 4)]

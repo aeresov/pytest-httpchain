@@ -26,7 +26,7 @@ import jmespath
 import jsonschema
 
 from pytest_httpchain.body_redaction import BodyCopy, copy_body, redacted_value, split_multipart
-from pytest_httpchain.redaction import REDACTED, SHOWN_BYTES, URL_HEADERS, Redaction, cut, shown_bytes
+from pytest_httpchain.redaction import FORM_HEAD, MIN_BARE, REDACTED, SHOWN_BYTES, URL_HEADERS, Redaction, cut, replacer, shown_bytes
 from pytest_httpchain.utils import request_content, response_text
 from pytest_httpchain.wire_codec import ResponseCodec, selected_codec, unpack_msgpack
 
@@ -117,38 +117,11 @@ def _fits(shown: str, real: str) -> bool:
     return at <= len(real) - len(last)
 
 
-# A secret of fewer characters is searched for in quotes alone: bare, it is as
-# likely a word of the text's own. A number is one of four digits or more.
-_MIN_BARE = 12
+# A number is searched for from this many digits on.
 _MIN_NUMBER = 4
 
 # A number standing alone: no part of a longer one, of a name or a version.
 _NUMBER = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?!\w|\.\d)")
-
-# How many characters of a form `replace_all` looks it up by: no form is
-# shorter than a quoted character.
-_HEAD = 3
-
-
-def replace_all(text: str, forms: Mapping[str, str]) -> str:
-    """``text`` with each key of ``forms``, of three characters or more,
-    replaced by its value, the longest at each place, in one pass: a body can
-    hold thousands of secrets, each written several ways."""
-    sizes: dict[str, set[int]] = {}
-    for form in forms:
-        sizes.setdefault(form[:_HEAD], set()).add(len(form))
-    longest_first = {head: sorted(lengths, reverse=True) for head, lengths in sizes.items()}
-    pieces: list[str] = []
-    last = at = 0
-    while at <= len(text) - _HEAD:
-        for size in longest_first.get(text[at : at + _HEAD], ()):
-            if (shown := forms.get(text[at : at + size])) is not None:
-                pieces += (text[last:at], shown)
-                last = at = at + size
-                break
-        else:
-            at += 1
-    return "".join(pieces) + text[last:]
 
 
 class _Search:
@@ -190,9 +163,9 @@ class _Search:
                 (repr(value), repr(shown)),
             ):
                 self.form(quoted, quoted_shown)
-                if len(value) >= _MIN_BARE:
+                if len(value) >= MIN_BARE:
                     self.form(quoted[1:-1], quoted_shown[1:-1])
-            if len(value) >= _MIN_BARE:
+            if len(value) >= MIN_BARE:
                 self.form(value, shown)
         elif isinstance(value, bytes):
             self.form(shown_bytes(value), REDACTED)
@@ -204,7 +177,7 @@ class _Search:
         """A hidden string as the body itself writes it, which a part cut from
         the body holds: a JSON string's own escapes, a form's encoding."""
         ways = [(written, shown)] if written.startswith('"') else []
-        if len(written) >= _MIN_BARE:
+        if len(written) >= MIN_BARE:
             ways.append((written.strip('"'), shown.strip('"')))
         for way, way_shown in ways:
             self.form(way, way_shown)
@@ -217,14 +190,14 @@ class _Search:
     def form(self, form: str, shown: str) -> None:
         """Look for ``form``, to show as ``shown``. Of two ways to show it,
         the one that shows less."""
-        if len(form) >= _HEAD and len(shown) <= len(self._forms.get(form, shown)):
+        if len(form) >= FORM_HEAD and len(shown) <= len(self._forms.get(form, shown)):
             self._forms[form] = shown
 
     def shown(self) -> str:
         """The text, with what was looked for replaced: whole bodies first,
         then values in what is left between them, as nothing put in is
         searched again."""
-        # Not with `replace_all`, which would slice a whole body off the text
+        # Not with `replacer`, which would slice a whole body off the text
         # at every place that starts like one.
         pieces: list[tuple[str, bool]] = [(self._text, False)]
         for real, shown in sorted(self._whole.items(), key=lambda pair: len(pair[0]), reverse=True):
@@ -232,7 +205,7 @@ class _Search:
         return "".join(piece if done else self._values_replaced(piece) for piece, done in pieces)
 
     def _values_replaced(self, text: str) -> str:
-        text = replace_all(text, self._forms) if self._forms else text
+        text = replacer(self._forms)(text) if self._forms else text
         return _NUMBER.sub(lambda found: REDACTED if found[0] in self._numbers else found[0], text) if self._numbers else text
 
 
@@ -405,7 +378,7 @@ class BodyView:
             # take out of any text that quotes it.
             if name in ("cookie", "set-cookie"):
                 for pair in value.split(";") if name == "cookie" else [value.partition(";")[0]]:
-                    if len(cookie := pair.partition("=")[2].strip()) >= _MIN_BARE:
+                    if len(cookie := pair.partition("=")[2].strip()) >= MIN_BARE:
                         search.value(cookie)
             else:
                 search.value(value.partition(" ")[2])  # after ``Bearer``

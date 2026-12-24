@@ -563,12 +563,14 @@ environment variable, the way the docs pass a secret (see
       each of a list's under that name. An object under the name is judged by its
       own members, since a JSON Schema's `"password": {"type": "string"}` holds
       none;
-    - a field or member called `value` or `input`, which says nothing itself, by
-      the secret name a `name` or a `key` beside it gives
+    - a field or member called `value` or `input`, or by a name that ends in
+      `value` (`newValue`), which says nothing itself, by the secret name a
+      `name` or a `key` beside it gives
       (`{"name": "DB_PASSWORD", "value": "..."}`), the last one in a `path` or a
       `loc` (`/users/3/password` in a JSON Patch, `password` in a SCIM request),
-      beside a `type` that is `password`, or in a JSON member with a secret name.
-      It is named after that (`db_password`);
+      or in a `field`, `property`, `param`, `attribute` or `location`, beside a
+      `type` that is `password`, or in a JSON member with a secret name. It is
+      named after that (`db_password`);
 - the same when the name is on no list but ends in a word for a secret, as the
   report hides it too, however it is cased or joined: a token, secret, password, passphrase,
   credential, signature, assertion, JWT, one-time password (`otp`), or an API,
@@ -600,14 +602,13 @@ sent as `null`, as a `json` body sends a `null`; in a JSON body written as
 A number is read with `json_loads`, which an unset one fails.
 
 Everything else is copied as recorded, and a secret can be among it: one under
-a name that does not say so (`key`, `code`, `session_id`), in a `value` that
-a member of another name describes (`field`, `property`) or a form's nested name
-holds (`variables[][value]`), in a URL's path, in the query of a URL that a
-body field, a parameter or a header other than those three holds, in a GraphQL
-query's text, in JSON that is itself the text of a JSON member, a form field or
-a multipart part, in bytes recorded as base64, or in a body that is no JSON,
-form or multipart one: XML, plain text, JSON documents one per line, or a
-multipart body sent under a `Content-Type` that names no boundary, which no
-server can read. A body that is no JSON but starts with `{` or `<` is never read
-as a form, though curl's `-d` labels it one. Read the scenario over before you
-commit it.
+a name that does not say so (`key`, `code`, `session_id`), in the `value` of a
+form's nested name (`variables[][value]`), in a URL's path, in the query of a
+URL that a body field, a parameter or a header other than those three holds, in
+a GraphQL query's text, in JSON that is itself the text of a JSON member, a
+form field or a multipart part, in bytes recorded as base64, or in a body that
+is no JSON, form or multipart one: XML, plain text, JSON documents one per
+line, or a multipart body sent under a `Content-Type` that names no boundary,
+which no server can read. A body that is no JSON but starts with `{` or `<` is
+never read as a form, though curl's `-d` labels it one. Read the scenario over
+before you commit it.

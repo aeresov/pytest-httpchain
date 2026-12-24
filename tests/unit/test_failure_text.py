@@ -10,7 +10,7 @@ import httpx
 import msgpack
 import pytest
 
-from pytest_httpchain.failure_text import BodyView, Shown, compared, replace_all
+from pytest_httpchain.failure_text import BodyView, Shown, compared
 from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, Redaction
 from pytest_httpchain.redaction import REDACTED as R
 
@@ -306,18 +306,3 @@ def test_search_does_not_grow_with_the_secrets(made):
     assert time.process_time() - started < 5
     assert secret in text
     assert secret not in shown
-
-
-@pytest.mark.parametrize(
-    ("text", "forms", "replaced"),
-    [
-        pytest.param("abcd abc", {"abc": "1", "abcd": "2"}, "2 1", id="longest-first"),
-        # What is put in is not searched again.
-        pytest.param("abc", {"abc": "abcd", "bcd": "1"}, "abcd", id="once"),
-        pytest.param("xabc", {"abc": "1"}, "x1", id="at-the-end"),
-        pytest.param("ab", {"abc": "1"}, "ab", id="short-text"),
-        pytest.param("abc", {}, "abc", id="no-forms"),
-    ],
-)
-def test_replace_all(text, forms, replaced):
-    assert replace_all(text, forms) == replaced
