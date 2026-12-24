@@ -3,6 +3,7 @@ export and the failure messages show in its place."""
 
 import json
 import random
+import re
 import time
 from typing import Any
 from urllib.parse import parse_qsl, urlencode
@@ -291,7 +292,25 @@ def test_rejected_password_that_an_error_repeats(body):
     assert shown(body) == expected.replace("hunter2xx", REDACTED)
 
 
-_IN_QUOTES = ('"p1-x"', "'p1-x'", "`p1-x`", "(p1-x)", "[p1-x]", "{p1-x}", "<p1-x>", "\u201cp1-x\u201d", "\u2018p1-x\u2019", "\u00abp1-x\u00bb", "\u201ep1-x\u201c")
+_IN_QUOTES = [
+    f"{opening}p1-x{closing}"
+    for opening, closing in [
+        *(('"', '"'), ("'", "'"), ("`", "`"), ("`", "'"), ("(", ")"), ("[", "]"), ("{", "}"), ("<", ">")),
+        *(
+            ("\u201c", "\u201d"),
+            ("\u201d", "\u201d"),
+            ("\u201e", "\u201c"),
+            ("\u201e", "\u201d"),
+            ("\u2018", "\u2019"),
+            ("\u2019", "\u2019"),
+            ("\u201a", "\u2018"),
+            ("\u201a", "\u2019"),
+        ),
+        *(("\u00ab", "\u00bb"), ("\u00bb", "\u00ab"), ("\u2039", "\u203a"), ("\u203a", "\u2039"), ("\u300c", "\u300d"), ("\u300e", "\u300f"), ("\uff08", "\uff09")),
+        # As a JSON text, or a `repr()`, has the quotes in it.
+        *(('\\"', '\\"'), ("\\'", "\\'"), ('\\\\"', '\\\\"')),
+    ]
+]
 
 
 @pytest.mark.parametrize(
@@ -318,6 +337,7 @@ _IN_QUOTES = ('"p1-x"', "'p1-x'", "`p1-x`", "(p1-x)", "[p1-x]", "{p1-x}", "<p1-x
         # In quotes of its own, which the sentence may leave out.
         pytest.param('"p1-x"', "got 'p1-x' for \"p1-x\"", "got '[REDACTED]' for \"[REDACTED]\"", id="quotes-of-its-own"),
         pytest.param("'p1-x'", "got (p1-x)", "got ([REDACTED])", id="single-quotes-of-its-own"),
+        pytest.param('"p1-x"', 'got "\\"p1-x\\""', 'got "\\"[REDACTED]\\""', id="quotes-of-its-own-escaped"),
         pytest.param('"', 'got """', None, id="a-quote-alone"),
     ],
 )
@@ -329,19 +349,39 @@ def test_sentence_that_quotes_a_rejected_value(value, text, expected):
     assert redacted_value(body, DEFAULT_REDACTION) == hidden
 
 
-def test_same_value_that_nothing_names():
-    """Valibot repeats a union's input in the issues of each of its members,
-    which have no path. Another text there is shown."""
-    nested = '[{"type": "string", "input": "p1-x"}, {"input": ["p1-x", 7.5]}, {"input": "p1-y"}, {"value": 7}]'
-    body = '{"issues": [{"input": "p1-x", "path": [{"key": "password"}], "issues": ' + nested + '}], "id": "p1-x"}'
-    assert shown(body) == body.replace('"input": "p1-x"', '"input": "[REDACTED]"').replace('["p1-x"', '["[REDACTED]"')
-    # One that is named, by a name that is no secret, is a field's of its own.
-    fields = '{"fields": [{"name": "signature", "value": "Jane Example"}, {"name": "full_name", "value": "Jane Example"}, {"loc": [], "input": ["Jane Example"]},'
-    fields += '{"path": "full_name", "params": {"value": "Jane Example"}}]}'
-    assert shown(fields) == fields.replace("Jane Example", "[REDACTED]", 1)
-    # mongoose's `stringValue` has it in quotes.
-    assert shown(body.replace('"p1-x", "path"', r'"\"p1-x\"", "path"')) == shown(body)
-    assert shown('{"issues": [{"input": "p1-x"}]}') == '{"issues": [{"input": "p1-x"}]}'
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param('{"db.password": {"value": "postgres"}, "db.user": {"value": "postgres"}}', id="named-around"),
+        pytest.param('[{"path": "/oauth/token", "value": 5000}, {"metric": "requests", "value": 5000}]', id="named-by-another-member"),
+        pytest.param('{"issues": [{"path": ["password"], "input": "p1-x", "issues": [{"input": "p1-x"}]}]}', id="named-by-nothing"),
+    ],
+)
+def test_equal_value_that_no_secret_names_is_shown(body):
+    """It may be another field's own, and a check on it would say nothing."""
+    [first, *others] = re.split(r"postgres|5000|p1-x", body)
+    assert json.loads(shown(body))
+    assert shown(body).count("[REDACTED]") == 1
+    assert len(others) == 2
+    assert shown(body).startswith(first.rstrip('"'))
+
+
+def test_longest_of_the_values_that_fit_is_hidden():
+    """Whatever their lengths: one holds the quote that closes another."""
+    for size in range(5, 40):
+        longer = "hunter2' " + "x" * size
+        body = [{"field": "password", "value": "hunter2"}, {"field": "password", "value": longer}, f"'{longer}' or 'hunter2'"]
+        assert json.loads(shown(json.dumps(body)))[2] == "'[REDACTED]' or '[REDACTED]'"
+
+
+def test_values_that_overlap():
+    body = [{"field": "password", "value": "ab'p1-x'cd"}, {"field": "password", "value": "p1-x"}, "'ab'p1-x'cd' bad"]
+    assert json.loads(shown(json.dumps(body)))[2] == "'[REDACTED]' bad"
+
+
+def test_number_too_long_to_write():
+    value = {"field": "password", "value": 10**5000, "message": "'1' is wrong"}
+    assert redacted_value(value, DEFAULT_REDACTION) == {**value, "value": REDACTED}
 
 
 @pytest.mark.parametrize(
@@ -350,6 +390,8 @@ def test_same_value_that_nothing_names():
         pytest.param("\"\u5bc6\u7801 'p1-x' \u592a\u77ed\"", "\"\u5bc6\u7801 '[REDACTED]' \u592a\u77ed\"", id="letters"),
         pytest.param("\"\\u5bc6\\/ \\u0027p1-x\\u0027 \\ud83d\\ude00\\n'p1-x'\\t\"", "\"\\u5bc6\\/ \\u0027[REDACTED]\\u0027 \\ud83d\\ude00\\n'[REDACTED]'\\t\"", id="escapes"),
         pytest.param("\"'\\u0070\\u0031-x'\\/\"", "\"'[REDACTED]'\\/\"", id="escaped-value"),
+        pytest.param("\"\\uD83D\\uDE00 'p1-x' bad\"", "\"\\uD83D\\uDE00 '[REDACTED]' bad\"", id="escapes-in-capitals"),
+        pytest.param("\"'p1-x\\u0027 'p1-x' 'p1-x'\"", "\"'[REDACTED]\\u0027 '[REDACTED]' '[REDACTED]'\"", id="same-text-around-each"),
         pytest.param('"https:\\/\\/a.test\\/\\u00e9?token=t&n=\u00e9"', '"https:\\/\\/a.test\\/\\u00e9?token=[REDACTED]&n=\u00e9"', id="url"),
     ],
 )
@@ -416,6 +458,11 @@ def test_changes_of_a_sentence():
         # A length test's: one long value, and a longer text that starts like it.
         pytest.param([{"field": "password", "value": "a" * 300_000 + "1!A"}, {"field": "bio", "value": "a" * 600_000}], id="long-near-match"),
         pytest.param([{"field": "password", "value": "-" * n + "x"} for n in range(5, 1000)] + ["-" * 80] * 5000, id="many-lengths"),
+        # An audit log's, each a JSON text.
+        pytest.param(
+            [{"field": "password", "value": f'{{"id": {n}, "x": "{"y" * n}"}}'} for n in range(1500)] + ['[{"id": 1}, [{"id": 2}]]' * 30_000], id="many-lengths-that-start-alike"
+        ),
+        pytest.param([{"field": "password", "value": "(" * 60_000}] + ["(" * 180_000], id="long-run-of-brackets"),
     ],
 )
 def test_search_for_rejected_values_does_not_grow_with_them(body):

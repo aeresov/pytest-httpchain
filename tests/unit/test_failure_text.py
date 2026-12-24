@@ -7,6 +7,7 @@ import tracemalloc
 from typing import Any
 
 import httpx
+import jmespath
 import msgpack
 import pytest
 
@@ -226,6 +227,60 @@ def test_exception_text_that_quotes_a_message_about_two_secrets():
     assert _exception_text(f"refused: {json.dumps(refusal['message'])}", response) == f"refused: \"`{R}` is too similar to '{R}'\""
 
 
+_PASSWORD = "correct-horse-battery"
+_SIGN_UP = httpx.Request("POST", "https://x.test/u?token=q-secret", json={"user": "ann", "password": _PASSWORD})
+
+
+@pytest.mark.parametrize("quoted", [str, repr, lambda text: repr(text.encode()), lambda text: str(json.loads(text))], ids=["text", "repr", "repr-of-bytes", "parsed"])
+def test_exception_text_of_a_body_that_repeats_the_request(quoted):
+    """What stands for a body, or a sentence of it, is the copy of that alone:
+    it is searched for what the request hides, as the rest of the text is."""
+    refusal = {"field": "password", "rejectedValue": "p1-x", "message": f"'p1-x' at https://x.test/u?token=q-secret: {_PASSWORD} was leaked"}
+    shown = _exception_text(quoted(json.dumps(refusal)), httpx.Response(400, request=_SIGN_UP, text=json.dumps(refusal)))
+    assert f"at https://x.test/u?token={R}: {R} was leaked" in shown
+    assert "p1-x" not in shown
+
+
+@pytest.mark.parametrize("quoted", [str, repr, lambda text: repr(text.encode()), json.dumps], ids=["text", "repr", "repr-of-bytes", "json"])
+@pytest.mark.parametrize("quotes", ['""', "''", "``", "()"])
+def test_exception_text_of_a_body_cut_after_the_secret(quotes, quoted):
+    """A sentence that is cut is no string of the body's: the secret in it is
+    still in the quotes the sentence has it in, escaped by now."""
+    message = f"password with value {quotes[0]}p1-x{quotes[1]} is not " + "x" * 200
+    body = json.dumps({"field": "password", "value": "p1-x", "message": message})
+    shown = _exception_text(quoted(body[:120]), httpx.Response(400, text=body))
+    assert "p1-x" not in shown
+    assert shown.count(R) == 2
+    assert "is not xxx" in shown
+
+
+_REFUSAL = {"path": "password", "value": "p1-x", "message": "Path `password` (`p1-x`, length 4) is too short.", "otp": "s3cret", "next": "https://x.test/?token=t1"}
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected", "shown"),
+    [
+        pytest.param("message", "Path `password` is required.", "Path `password` is required.", id="another-sentence"),
+        pytest.param("message", "Path `password` (`p1-x`, length 5) is long.", f"Path `password` (`{R}`, length 5) is long.", id="that-quotes-it"),
+        pytest.param("message", "Path `password` (`p2-y`, length 4) is too short.", f"Path `password` (`{R}`, length 4) is too short.", id="the-same-with-another-value"),
+        pytest.param("message", "https://x.test/?token=t2", f"https://x.test/?token={R}", id="a-secret-of-its-own"),
+        pytest.param("message", "p1-x is too short", R, id="that-has-it-without-quotes"),
+        pytest.param("message", "1-x", R, id="part-of-it"),
+        pytest.param("message", ["Path"], R, id="a-list"),
+        pytest.param("next", "https://x.test/?token=t2", R, id="a-url-hidden-in-part"),
+        pytest.param("join('-', [otp, 'admin'])", "other-user", R, id="made-of-a-secret"),
+        pytest.param("""join('', ['"', otp, '-admin'])""", "other-user", R, id="made-of-a-secret-and-a-quote"),
+        pytest.param("value", "p2-y", R, id="the-value"),
+    ],
+)
+def test_expected_of_a_sentence_that_quotes_a_secret(expression, expected, shown):
+    """What the scenario wanted is the point of the message: it is hidden
+    where the value found quotes a secret only as far as it does too."""
+    view = BodyView.of_response(httpx.Response(200, json=_REFUSAL), DEFAULT_REDACTION)
+    actual = jmespath.search(expression, _REFUSAL)
+    assert view.expected(expression, expected, actual, view.found(expression, actual)) == shown
+
+
 def test_exception_text_of_a_value_in_quotes_of_its_own():
     """Symfony puts the value it refused in quotes."""
     response = httpx.Response(422, json={"propertyPath": "password", "parameters": {"{{ value }}": '"p1-x"'}})
@@ -318,7 +373,14 @@ def _refusals() -> tuple[bytes, str, str]:
     return json.dumps(body).encode(), repr(body), "xxxxx"
 
 
-@pytest.mark.parametrize("made", [_tokens, _codes, _refusals])
+def _audit_log() -> tuple[bytes, str, str]:
+    """JSON texts, which start alike and have a length each."""
+    body = [{"field": "credentials", "oldValue": f'{{"id": {n}, "scopes": "{"y" * n}"}}'} for n in range(1500)]
+    body.append({"field": "menu", "oldValue": '[{"id": 1}, [{"id": 2}]]' * 30_000})
+    return json.dumps(body).encode(), repr(body), "yyyyy"
+
+
+@pytest.mark.parametrize("made", [_tokens, _codes, _refusals, _audit_log])
 def test_search_does_not_grow_with_the_secrets(made):
     """One pass over the text, not one for each secret: that took 28 s."""
     content, text, secret = made()
