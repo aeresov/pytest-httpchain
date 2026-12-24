@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-24
+
 ### Changed
 
 - **Heads-up:** picking a stage runs the stages before it as well, and the `always_run` stages after
@@ -2343,7 +2345,8 @@ This release carries a test-suite and CI pass.
 - Configurable test file suffix (default: `http`)
 - Configurable `$ref` path traversal depth
 
-[Unreleased]: https://github.com/aeresov/pytest-httpchain/compare/v0.23.0...HEAD
+[Unreleased]: https://github.com/aeresov/pytest-httpchain/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/aeresov/pytest-httpchain/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/aeresov/pytest-httpchain/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/aeresov/pytest-httpchain/compare/v0.21.1...v0.22.0
 [0.21.1]: https://github.com/aeresov/pytest-httpchain/compare/v0.21.0...v0.21.1
