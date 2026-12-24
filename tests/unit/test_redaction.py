@@ -7,6 +7,7 @@ import enum
 import json
 import subprocess
 import sys
+import time
 from unittest.mock import Mock
 
 import httpx
@@ -358,7 +359,8 @@ class TestMessage:
             pytest.param({"name": "Stripe", "key": "api_key", "value": "k1"}, {"name": "Stripe", "key": "api_key", "value": REDACTED}, id="harmless-name-beside-a-key"),
             pytest.param({"type": "password", "value": "p1"}, {"type": "password", "value": REDACTED}, id="value-of-a-type"),
             pytest.param({"loc": ["body", "password"], "input": "p1"}, {"loc": ["body", "password"], "input": REDACTED}, id="input-of-a-loc"),
-            pytest.param({"name": "DB_HOST", "type": "text", "loc": [], "value": "h"}, None, id="value-of-nothing-secret"),
+            pytest.param({"op": "replace", "path": "/password", "value": "p1"}, {"op": "replace", "path": "/password", "value": REDACTED}, id="value-of-a-path"),
+            pytest.param({"name": "DB_HOST", "type": "text", "loc": [], "path": "/", "value": "h"}, None, id="value-of-nothing-secret"),
             pytest.param(JWT, REDACTED, id="jwt-root"),
             pytest.param("/r?token=t&page=2", "/r?token=[REDACTED]&page=2", id="url-root"),
             # No exception for sentences or errors, as in an HTTP body: what a
@@ -369,6 +371,61 @@ class TestMessage:
     )
     def test_listed_keys_at_any_depth(self, message, expected):
         assert DEFAULT_REDACTION.message(message) == (message if expected is None else expected)
+
+    @pytest.mark.parametrize("label", ["path", "loc"])
+    @pytest.mark.parametrize(
+        ("path", "name"),
+        [
+            # As JSON Patch, validation errors, JSONPath and SCIM write one.
+            ("/users/3/password", "password"),
+            ("password", "password"),
+            ("user.password", "password"),
+            ("users[3].password", "password"),
+            ("$['user']['pin']", "pin"),
+            ('$["user"]["pin"]', "pin"),
+            ("urn:ietf:params:scim:schemas:core:2.0:User:pin", "pin"),
+            (["body", "user", "pin"], "pin"),
+            (("body", "pin"), "pin"),
+            # What is no name of its own is passed over: an index, JSON
+            # Pointer's end of a list, a `value`, SCIM's filter.
+            ("/apiKeys/0", "apiKeys"),
+            ("/apiKeys/-", "apiKeys"),
+            ("apiKeys[0]", "apiKeys"),
+            ("/pin/value", "pin"),
+            ('pin[type eq "work"].value', "pin"),
+            (["body", "apiKeys", 0], "apiKeys"),
+            (["body", "pin", "0", "Input"], "pin"),
+            # The last name alone: what a secret one holds has its own.
+            ("/password/title", None),
+            (["token", "expires"], None),
+            ('emails[type eq "pin"].value', None),
+            ("/oauth/token/", "token"),
+            ("/next/token", "token"),
+            ("/access/key", None),
+            ("/0/-/value", None),
+            ("", None),
+            ([], None),
+            ([["pin"]], None),
+            (7, None),
+            (None, None),
+            ({"pin": 1}, None),
+        ],
+    )
+    def test_label_of_a_path(self, label, path, name):
+        redaction = Redaction(message_keys=["pin"])
+        assert redaction.label({label: path, "value": "x"}.items()) == name
+
+    def test_label_of_a_path_that_ends_in_what_an_exception_shows(self):
+        patch = {"path": "/user/password", "value": "p1"}
+        assert Redaction(message_keys=["!password"]).message(patch) == patch
+        assert Redaction(message_keys=["!value"]).message(patch) == patch
+
+    def test_label_of_a_long_path_is_read_from_its_end(self):
+        """A ``path`` can be a text of any length, and an unclosed bracket
+        would be looked for again from each one before it."""
+        started = time.perf_counter()
+        assert DEFAULT_REDACTION.label({"path": "[" * 100_000 + "/password"}.items()) == "password"
+        assert time.perf_counter() - started < 1
 
     def test_is_a_copy(self):
         message = {"token": "t", "body": {"items": [1]}}

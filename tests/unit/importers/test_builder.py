@@ -434,6 +434,19 @@ SECRETS = [
             ),
         )
     ),
+    # A `path` names what is at its end (JSON Patch, SCIM), as a report reads one.
+    pytest.param(
+        {
+            "headers": [("Content-Type", "application/json-patch+json")],
+            "body": TextData('[{"op": "replace", "path": "/users/3/password", "value": "s3cret-1"}, {"op": "replace", "path": "/users/3/title", "value": "Dr"}]'),
+        },
+        {
+            "headers": {"Content-Type": "application/json-patch+json"},
+            "body": {"json": [{"op": "replace", "path": "/users/3/password", "value": "{{ password }}"}, {"op": "replace", "path": "/users/3/title", "value": "Dr"}]},
+        },
+        [("PASSWORD", "JSON body member 'password'")],
+        id="json-patch",
+    ),
     # A body's field named as a header that holds one is a secret too, as a
     # report has it.
     pytest.param(

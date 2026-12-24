@@ -144,8 +144,9 @@ Each field of a body is judged by its own name, at any depth:
 | `{"password": "p1"}`, `{"password": 1234}` | value hidden |
 | `{"token": {"id": 7, "secret": "s"}}` | `id` shown, `secret` hidden |
 | `{"token": {"value": "t1"}}` | `value` hidden |
-| `{"name": "DB_PASSWORD", "value": "p1"}` | `value` hidden: `name`, `key`, the last item of `loc`, or `"type": "password"` says what it is |
+| `{"name": "DB_PASSWORD", "value": "p1"}` | `value` hidden: `name`, `key` or `"type": "password"` says what it is, in a form's and a multipart body's fields too |
 | `{"loc": ["body", "password"], "input": "p1"}` | `input` hidden, as in FastAPI's validation errors |
+| `{"op": "replace", "path": "/users/3/password", "value": "p1"}` | `value` hidden, as in JSON Patch, SCIM and express-validator's errors: the last name in `path` or `loc` that is no index says what it is |
 | `{"apiKeys": ["k-1", 22]}` | each string and number hidden |
 | `{"password": ["This field is required."]}` | shown: one line with a space in it is a sentence |
 | `{"X-Auth-Token": ["Bearer t"]}` | hidden: it starts with `Bearer` or `Basic` |
@@ -167,7 +168,7 @@ A name that is too vague to guess is not hidden: `key`, `code`, `pin`, `tokens`,
 -   an XML or HTML body, JSON that is malformed or cut off, an event stream, and JSON sent line by line;
 -   a password typed into a GraphQL query (pass it in `variables`), and JSON held in a JSON string or in a multipart field;
 -   a secret one level below its name, under a name of its own: DynamoDB's `{"password": {"S": "p1"}}`;
--   the rejected value that Spring (`rejectedValue`) or express-validator (`value` beside `path`) repeats in a validation error;
+-   a value that a member of another name describes, such as the rejected one that Spring (`rejectedValue` beside `field`), class-validator (`value` beside `property`) or an older express-validator (`value` beside `param`) repeats in a validation error;
 -   a token in a URL's path, in free text, or in a URL that any other header holds, such as `Link` or `X-Callback-Url`: add that header to `httpchain_redact_headers`, beside the default names;
 -   in a failure message: a failed `contains` or `matches` operand that is not a JWT; an expected value whose expression names no secret (`Parameter.Value`) or found a harmless string (`access_token || error`); a secret written in the expression itself; a save pattern or a template error that quotes a saved token;
 -   in an exception from a user function: a secret of fewer than 12 characters that is not in quotes, a cookie's value of fewer than 12 in quotes or not, the ends of a long one pytest shortened with `...`, and one cut off at the end of `response.text[:200]`;

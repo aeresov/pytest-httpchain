@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 
-from pytest_httpchain.body_redaction import MultipartPart, copy_body, shown_part, split_multipart
+from pytest_httpchain.body_redaction import Multipart, MultipartPart, copy_body, split_multipart
 from pytest_httpchain.connections import LATE_WINDOW, Arrival, ConnectionExchange, count, dumped_match
 from pytest_httpchain.redaction import DEFAULT_REDACTION, REDACTED, Redaction
 from pytest_httpchain.utils import JSON_PARSE_ERRORS, request_content, response_text
@@ -88,7 +88,7 @@ def _format_multipart(content: bytes, content_type: str, redaction: Redaction) -
     """A multipart body shown part by part: each part's headers, then its
     content as text, or in place of binary content its size, which would
     otherwise hide the text parts too behind one ``<Binary content>``. A part
-    ``redaction`` hides (`shown_part`) shows as that, binary or not.
+    ``redaction`` hides (`Multipart.shown`) shows as that, binary or not.
 
     None for a body that `split_multipart` finds to be none, which is then
     shown as any other body is.
@@ -100,13 +100,12 @@ def _format_multipart(content: bytes, content_type: str, redaction: Redaction) -
     large upload was copied four times over for a report of a thousand
     characters.
     """
-    multipart = split_multipart(content, content_type)
+    multipart = split_multipart(content, content_type, redaction)
     if multipart is None:
         return None
-    boundary, parts = multipart
     lines: list[str] = []
     shown = 0  # the lines' length so far, a newline after each
-    for part in parts:
+    for part in multipart.parts:
         # Each line of the part starts past `shown`, so its first `room`
         # characters reach past what is shown, and a part after them is not.
         room = _MAX_BODY_CHARS + 1 - shown
@@ -115,23 +114,24 @@ def _format_multipart(content: bytes, content_type: str, redaction: Redaction) -
         # Cut past any character shown: one takes 4 bytes at most, and one
         # the cut splits (3 bytes at most) is replaced.
         headers = content[part.headers : min(part.headers_end, part.headers + 4 * room + 8)]
-        part_lines = [f"--{boundary}", headers.decode(errors="replace").replace("\r\n", "\n"), "", _part_text(content, part, room, redaction)]
+        part_lines = [f"--{multipart.boundary}", headers.decode(errors="replace").replace("\r\n", "\n"), "", _part_text(multipart, part, room)]
         lines += part_lines
         shown += sum(len(line) + 1 for line in part_lines)
-    lines.append(f"--{boundary}--")
+    lines.append(f"--{multipart.boundary}--")
     return "\n".join(lines)
 
 
-def _part_text(content: bytes, part: MultipartPart, room: int, redaction: Redaction) -> str:
+def _part_text(multipart: Multipart, part: MultipartPart, room: int) -> str:
     """A multipart part's content as its first ``room`` characters of text, or
-    in place of binary content its size, or what ``redaction`` leaves of it.
+    in place of binary content its size, or what redaction leaves of it.
 
     Whether it is text is still a question of all of it, as for any body, so
     it is decoded throughout, but a chunk at a time and keeping no more than
     it shows: decoded whole, a large file would be copied as a whole again.
     """
-    if (shown := shown_part(content, part, redaction)) is not None:
+    if (shown := multipart.shown(part)) is not None:
         return shown
+    content = multipart.content
     decoder = codecs.getincrementaldecoder("utf-8")()
     text = ""
     try:
