@@ -88,6 +88,7 @@ src/pytest_httpchain/
 ├── schema.py                  # build_schema() — JSON Schema generation shared by the schema command
 ├── plugin.py                  # pytest hooks, JSON test file collection (JsonModule)
 ├── chains.py                  # Which scenario, stage and chain a pytest item belongs to (chain_args, chain_key), putting each chain's items back together and in stage order (regroup_carrier_items), xdist group node ids, and the warnings about a chain whose stages cannot see what they rely on; called by the plugin's collection hooks
+├── completion.py              # Which stages a chain gets back when a selection picked only some (complete_chain: the earlier ones, the cleanup, and why one stays out), and whether --deselect, -m or -k rules a stage out (left_out_by, rules_out: no further name or mark could make the expression true); on stage indices, no pytest hooks
 ├── factory.py                 # Collection-time test-class factory (create_test_class)
 ├── carrier.py                 # Runtime execution engine (Carrier class): chain state, running a stage's iterations and their retry attempts, threading, reporting; forks a connection stage's attempt to its connection step (open, drain, send, expect) on the chain's connections
 ├── connections.py             # Connection stages' runtime: ProtocolAdapter, a chain's Connections registry, each open's Session (adapter, reader thread, bounded inbox), the expect wait (taken/absent/closed), message-value checks, the immutable ConnectionExchange report snapshot, teardown (close_all)
