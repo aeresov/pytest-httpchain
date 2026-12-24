@@ -211,9 +211,17 @@ _MULTIPART = "multipart/form-data"
 # and kept as text.
 _FORM_TEXT = re.compile(r"[^\t\n\r\f\v\"{}<>\\^`|]*")
 
+# How a form starts whose first field is of a list (`[0].name=ann`), which JSON
+# never does: an array has no `=` before a space, a quote or an object.
+_LIST_FORM = re.compile(r"\s*\[[^][\s,\"{}=&]*\][^\s\"{=&]*=")
+
 # A stage name's words: method and path segments, lowercase and underscored.
 _NAME_WORD = re.compile(r"[^0-9A-Za-z]+")
 _MAX_STAGE_NAME = 60
+
+# How much of a name a placeholder's own takes, and a note quotes: what is
+# beside a `value` can be a text of any length.
+_MAX_SECRET_NAME = 60
 
 _NOT_JSON = object()
 
@@ -287,7 +295,12 @@ def _hidden(value: str) -> bool:
 def _json_member(name: str | None) -> tuple[str, str]:
     """What a secret of a JSON body is named after, and what it is: the
     member it stands under, or the body itself."""
-    return ("body", "the JSON body") if name is None else (name, f"JSON body member {name!r}")
+    return ("body", "the JSON body") if name is None else (name, f"JSON body member {_quoted(name)}")
+
+
+def _quoted(name: str) -> str:
+    """A field's name as a placeholder's note quotes it, a long one cut."""
+    return repr(name) if len(name) <= _MAX_SECRET_NAME else f"{name[:_MAX_SECRET_NAME]!r}..."
 
 
 def _form_pairs(text: str) -> list[tuple[str, str]] | None:
@@ -356,10 +369,11 @@ def _joined_text(pieces: list[tuple[str, str | None]], separator: str) -> str:
 
 def _var_name(base: str) -> str:
     """``base`` as a variable name a template can read: lowercase words
-    joined by ``_``, never a keyword, a built-in's name or ``response``,
+    joined by ``_``, of its start when it is long, never a keyword, a
+    built-in's name or ``response``,
     which would shadow what the engine provides, nor one whose environment
     variable the shell sets itself (``PWD``, ``OLDPWD``: a directory)."""
-    name = _NAME_WORD.sub("_", base).strip("_").lower() or "secret"
+    name = _NAME_WORD.sub("_", base[:_MAX_SECRET_NAME]).strip("_").lower() or "secret"
     if name[0].isdigit():
         name = f"v_{name}"
     if keyword.iskeyword(name) or keyword.issoftkeyword(name) or name in TEMPLATE_BUILTINS or name in ("response", "pwd", "oldpwd"):
@@ -462,8 +476,8 @@ class _Builder:
         # The last suffix taken per name, so that a request repeated n times
         # (a page polling) finds its next free name at once, not in n tries.
         self._suffixes: dict[str, int] = {}
-        # What each field name met so far is (`is_secret_name`): a list's
-        # values are each judged by the one it is under.
+        # Whether a body's field of each name met so far is a secret
+        # (`is_secret_member`): a list's values are each judged by its name.
         self._secret_names: dict[str, bool] = {}
         self.files: list[str] = []
         self.notes: list[str] = []
@@ -502,46 +516,53 @@ class _Builder:
     def placeholders(self) -> list[Placeholder]:
         return list(self._secrets.values())
 
-    def is_secret_name(self, name: str) -> bool:
-        """Whether a query parameter or a body's field of this name holds a
-        secret: the redaction rules hide it as the one or the other."""
+    def is_secret_member(self, name: str | None, value: Any) -> bool:
+        """Whether a value of a body, no object or list, is a secret: hidden
+        already (`_hidden`), or a string or a number whose name the redaction
+        rules hide in one (``password``, ``token``, in a list under it too).
+        ``name`` is what the field it stands under is judged by
+        (`member_names`), None outside any. An object under such a name is
+        judged by its own members' names: in a JSON Schema document,
+        ``"password": {"type": "string"}`` holds none. Nor is ``NaN`` or a
+        number past the largest float one, which ``json_loads`` would send as
+        ``nan`` or ``inf``."""
+        if isinstance(value, str) and _hidden(value):
+            return True
+        if name is None or value is None or value == "" or isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):
+            return False
         secret = self._secret_names.get(name)
         if secret is None:
-            secret = self._secret_names[name] = self.redaction.redacts_query_param(name) or self.redaction.redacts_message_key(name)
+            secret = self._secret_names[name] = self.redaction.redacts_message_key(name)
         return secret
 
-    def is_secret_field(self, name: str, value: str) -> bool:
-        """Whether a named value (query parameter, form or multipart field)
-        is a secret: hidden already (`_hidden`), or not empty and named as
-        one (`is_secret_name`)."""
-        return _hidden(value) or (bool(value) and self.is_secret_name(name))
+    def secret_names(self, fields: list[tuple[str, str]], *, query: bool = False) -> list[str | None]:
+        """For each field of a form, or parameter of a ``query``, the name its
+        value is a secret by, or None for no secret. A parameter is judged by
+        its own name, as a report judges a URL's; a form's field as a JSON
+        body's member is (`member_names`)."""
+        if query:
+            return [name if _hidden(value) or (value and self.redaction.redacts_query_param(name)) else None for name, value in fields]
+        names = member_names(fields, None, self.redaction)
+        return [name if self.is_secret_member(name, value) else None for name, (_, value) in zip(names, fields, strict=True)]
 
-    def field_value(self, name: str, value: str, what: str, stage: str) -> str:
-        """A multipart field's value, or the text of a part sent as a file
-        (its ``content``): a placeholder for a secret one (an unset one
-        fails the stage: a field or a file's only source is no null), else
-        the text, escaped."""
-        if self.is_secret_field(name, value):
-            return self.secret(name, value, f"{what} {name!r}", stage)
-        return escape(value)
-
-    def fields_text(self, text: str, what: str, stage: str) -> str:
-        """``&``-separated fields kept as the text they were (a query left in
-        the URL, a form body sent as text), escaped, with the value of each
-        secret field (`is_secret_field`) a placeholder URL-encoded as it
+    def fields_text(self, text: str, stage: str, *, query: bool = False) -> str:
+        """``&``-separated fields kept as the text they were (a ``query`` left
+        in the URL, a form body sent as text), escaped, with the value of each
+        secret field (`secret_names`) a placeholder URL-encoded as it
         renders (``quote``, which an unset one fails: None is no text).
         The text before a placeholder is escaped ``closed``: a recorded
         ``{{`` that no ``}}`` follows would otherwise cover the placeholder,
         sent then as its text."""
+        what = "query parameter" if query else "form field"
+        fields = text.split("&")
+        decoded = [(unquote_plus(name), unquote_plus(value)) for name, _, value in (field.partition("=") for field in fields)]
         pieces: list[tuple[str, str | None]] = []
-        for piece in text.split("&"):
-            raw_name, _, raw_value = piece.partition("=")
-            name, value = unquote_plus(raw_name), unquote_plus(raw_value)
-            if self.is_secret_field(name, value):
-                var = self.placeholder(name, value, f"{what} {name!r}", stage)
-                pieces.append((raw_name + "=", "{{ quote(" + var + ") }}"))
+        for field_text, (_, value), secret in zip(fields, decoded, self.secret_names(decoded, query=query), strict=True):
+            if secret is None:
+                pieces.append((field_text, None))
             else:
-                pieces.append((piece, None))
+                var = self.placeholder(secret, value, f"{what} {_quoted(secret)}", stage)
+                pieces.append((field_text.partition("=")[0] + "=", "{{ quote(" + var + ") }}"))
         return _joined_text(pieces, "&")
 
     def hidden_header(self, name: str, value: str) -> str | None:
@@ -612,22 +633,6 @@ class _Builder:
         return None, self.secret("authorization", value, "the Authorization header", stage)
 
     # --- bodies ---
-
-    def is_secret_member(self, name: str | None, value: Any) -> bool:
-        """Whether a value of a JSON body, no object or list, is a secret:
-        hidden already (`_hidden`), or a string or a number held by a member
-        named as one (`is_secret_name`: ``password``, ``token``, in a list
-        under it too). ``name`` is what the nearest member is judged by
-        (`member_names`), None outside any. An object under such a name is
-        judged by its own members' names: in a JSON Schema document,
-        ``"password": {"type": "string"}`` holds none. Nor is ``NaN`` or a
-        number past the largest float one, which ``json_loads`` would send as
-        ``nan`` or ``inf``."""
-        if isinstance(value, str):
-            return _hidden(value) or (bool(value) and name is not None and self.is_secret_name(name))
-        if value is None or isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):
-            return False
-        return name is not None and self.is_secret_name(name)
 
     def json_value(self, value: Any, stage: str) -> Any:
         """A ``json`` body: strings escaped, and a secret member's string a
@@ -714,6 +719,15 @@ class _Builder:
             return None
         return mark + _joined_text([*pieces, (document[end:], None)], "")
 
+    def part_text(self, name: str, value: str, what: str, stage: str) -> str:
+        """A multipart field's value, or the text of a part sent as a file
+        (its ``content``), judged by ``name`` (`is_secret_member`): a
+        placeholder for a secret one (an unset one fails the stage: a field or
+        a file's only source is no null), else the text, escaped."""
+        if self.is_secret_member(name, value):
+            return self.secret(name, value, f"{what} {_quoted(name)}", stage)
+        return escape(value)
+
     def multipart(self, parts: tuple[Part, ...], stage: str) -> dict[str, Any]:
         """``{"fields": ..., "files": ...}``: a text field without a type or
         filename is a field, anything else a file object (a path alone
@@ -724,12 +738,13 @@ class _Builder:
         left out with a note."""
         fields: list[tuple[str, Any]] = []
         files: list[tuple[str, Any]] = []
-        for part in parts:
+        texts = [(part.name, part.value if part.value is not None else part.content) for part in parts]
+        for part, name in zip(parts, member_names(texts, None, self.redaction), strict=True):
             if part.name in REF_KEYS:
                 self.notes.append(f"Stage {stage!r}: left out the multipart part named {part.name!r}, which the scenario file would read as a reference ($ref, $include, $merge)")
                 continue
             if part.value is not None and part.filename is None and part.content_type is None:
-                fields.append((part.name, self.field_value(part.name, part.value, "multipart field", stage)))
+                fields.append((part.name, self.part_text(name, part.value, "multipart field", stage)))
                 continue
             spec: dict[str, Any] = {}
             if part.path is not None:
@@ -739,13 +754,13 @@ class _Builder:
                 # Bytes that are no text (a password sent in another
                 # encoding) are as secret as text: the placeholder holds
                 # them base64-encoded, as recorded.
-                if self.is_secret_field(part.name, part.base64):
-                    spec["base64"] = self.secret(part.name, part.base64, f"multipart part {part.name!r}, base64-encoded", stage)
+                if self.is_secret_member(name, part.base64):
+                    spec["base64"] = self.secret(name, part.base64, f"multipart part {_quoted(name)}, base64-encoded", stage)
                 else:
                     spec["base64"] = part.base64
             else:
                 content = part.value if part.value is not None else part.content or ""
-                spec["content"] = self.field_value(part.name, content, "multipart part", stage)
+                spec["content"] = self.part_text(name, content, "multipart part", stage)
             if part.filename is not None:
                 spec["filename"] = escape(part.filename)
             elif part.value is not None:
@@ -803,17 +818,16 @@ class _Builder:
                     return {"text": written}, False
                 if media == _FORM:
                     # What curl's -d sends is typed so whatever it is: JSON or
-                    # XML is no form, and an `=` in it separates no field. A
-                    # form may start with a list's index (`[0].name=ann`).
-                    if text.lstrip().startswith(("{", "[", "<")) and not _FORM_TEXT.fullmatch(text):
+                    # XML is no form, and an `=` in it separates no field.
+                    if text.lstrip().startswith(("{", "[", "<")) and not _LIST_FORM.match(text):
                         return {"text": escape(text)}, False
-                    if (pairs := _form_pairs(text)) is not None and _mappable([name for name, _ in pairs]) and not self.any_secret(pairs):
+                    if (pairs := _form_pairs(text)) is not None and _mappable([name for name, _ in pairs]) and set(self.secret_names(pairs)) <= {None}:
                         return {"form": _grouped([(name, escape(value)) for name, value in pairs])}, exact == _FORM
                     # Text sent as a form that no form body sends as it was
                     # (a JSON value in a field, as curl's -d sends it), and
                     # one with a secret, which a form body would send empty
                     # unset: the secret a placeholder that fails the stage.
-                    return {"text": self.fields_text(text, "form field", stage)}, False
+                    return {"text": self.fields_text(text, stage)}, False
                 if media == _MULTIPART and content_type and (parts := multipart_parts(text.encode(), content_type)) is not None:
                     return {"multipart": self.multipart(parts, stage)}, True
                 return {"text": escape(text)}, False
@@ -919,13 +933,9 @@ class _Builder:
         # An empty component (a leading, repeated or trailing ampersand) is
         # lost when a query is rewritten as params. Keep such queries intact.
         pairs = _decoded_pairs(pieces) if all(pieces) else None
-        if pairs is not None and _mappable([name for name, _ in pairs]) and not self.any_secret(pairs):
+        if pairs is not None and _mappable([name for name, _ in pairs]) and set(self.secret_names(pairs, query=True)) <= {None}:
             return _grouped([(name, escape(value)) for name, value in pairs]), None
-        return None, self.fields_text(query, "query parameter", stage)
-
-    def any_secret(self, pairs: list[tuple[str, str]]) -> bool:
-        """Whether any of the fields is a secret (`is_secret_field`)."""
-        return any(self.is_secret_field(name, value) for name, value in pairs)
+        return None, self.fields_text(query, stage, query=True)
 
 
 def build_scenario(requests: list[RecordedRequest], *, description: str, redaction: Redaction = DEFAULT_REDACTION) -> ImportResult:

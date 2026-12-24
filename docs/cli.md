@@ -547,18 +547,20 @@ environment variable, the way the docs pass a secret (see
 - an `Authorization` header of another scheme (`authorization`);
 - the headers and query parameters whose name a failing stage's report
   [hides](getting-started.md#which-names-are-secret) by default (`X-API-Key`,
-  `access_token`, `password`, `token`, ...), named after them (`x_api_key`),
-  and the form fields, multipart parts (a text field, or a file's recorded
-  text, or its bytes, base64-encoded as recorded) and JSON members named as those query
-  parameters are, at any depth of a JSON body: a string or a number there (a
-  number is read with `json_loads`, to be sent as the number it was), each of
-  a list's under that name. An object under the name is judged by its own
-  members, since a JSON Schema's `"password": {"type": "string"}` holds none.
-  A `value` or `input` member, whose name says nothing, goes by the secret name
-  beside it (`{"name": "DB_PASSWORD", "value": "..."}`, `"type": "password"`) or
-  around it, as in [a report](getting-started.md#bodies). A body is told to be
-  JSON by its text, whatever its `Content-Type` (`application/x-amz-json-1.1`,
-  `text/plain`, none);
+  `access_token`, `password`, `token`, ...), named after them (`x_api_key`);
+- the fields of a body with such a name, `cookie` and `set-cookie` among them:
+    - a form's fields, and a multipart body's parts: a text field, or a file's
+      recorded text, or its bytes, base64-encoded as recorded;
+    - JSON members at any depth, whatever the body's `Content-Type`
+      (`application/x-amz-json-1.1`, `text/plain`, none): a string or a number (a
+      number is read with `json_loads`, to be sent as the number it was), and
+      each of a list's under that name. An object under the name is judged by its
+      own members, since a JSON Schema's `"password": {"type": "string"}` holds
+      none;
+    - a field or member called `value` or `input`, which says nothing itself, when
+      what is beside it names a secret (`{"name": "DB_PASSWORD", "value": "..."}`,
+      `{"type": "password", "value": "..."}`), or the JSON member it is in does. It
+      is named after that (`db_password`);
 - the same when the name is on no list but ends in a word for a secret, as the
   report hides it too, however it is cased or joined: a token, secret, password, passphrase,
   credential, signature, assertion, JWT, one-time password (`otp`), or an API,
@@ -585,9 +587,9 @@ secret a placeholder inside it, URL-encoded as it renders:
 `/search?page=2&access_token={{ quote(access_token) }}`, which an unset
 variable fails (`quote() takes text or bytes, not None`). A JSON member is
 sent as `null`, as a `json` body sends a `null`; in a JSON body written as
-`text` (one of another `Content-Type`, for one), it is rendered as JSON, `"password": {{ json_dumps(password) }}`,
-which sends an unset one as `null` too. A number is read with `json_loads`,
-which an unset one fails.
+`text`, such as one whose `Content-Type` is not JSON, it is rendered as JSON,
+`"password": {{ json_dumps(password) }}`, which sends an unset one as `null` too.
+A number is read with `json_loads`, which an unset one fails.
 
 Everything else is copied as recorded, and a secret can be among it: one under
 a name that does not say so (`key`, `code`, `session_id`), in a URL's path, in
