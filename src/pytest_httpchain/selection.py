@@ -8,11 +8,14 @@ are `plugin`'s; without the ``httpchain_complete_chains`` setting there is no
 `Selection`, and a cut chain runs as it is, with a warning.
 """
 
+import functools
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 import pytest
 
+from pytest_httpchain.carrier import StageEntry
 from pytest_httpchain.chains import ChainKey, carrier_class, chain_key, describe_chain, join_xdist_group, scenario_nodeid, stage_index, warn_at_collection_finish
 from pytest_httpchain.completion import complete_chain, left_out_by
 
@@ -27,6 +30,10 @@ class _Scenario:
 
 
 _SCENARIO: pytest.StashKey[_Scenario] = pytest.StashKey()
+
+ENTRY: pytest.StashKey[StageEntry] = pytest.StashKey()
+"""How an item's stage came into the run, on the items `Selection.complete`
+has something to say about; any other has the default's (`StageEntry`)."""
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -136,6 +143,7 @@ class Selection:
         cls = carrier_class(first)
         if cls is None or cls.scenario is None:
             return
+        stages = cls.scenario.stages
         reasons: dict[int, str | None] = {}
 
         def allowed(stage: int) -> list[pytest.Item]:
@@ -150,12 +158,32 @@ class Selection:
 
         done = complete_chain(cls.scenario, chain.scenario.raw, {stage_index(item) for item in chain.picked}, left_out)
         for stage in (*done.earlier, *done.cleanup):
+            cleanup = done.cleanup.get(stage)
+            entry = StageEntry(added=True) if cleanup is None else StageEntry(added=True, after_gap=cleanup.after_gap, needs=cleanup.needs)
             for item in allowed(stage):
+                item.stash[ENTRY] = entry
                 join_xdist_group(item, first)
-                self.added.append((item, stage in done.cleanup))
+                self.added.append((item, cleanup is not None))
+
+        def left_out_before(stage: int) -> list[str]:
+            return [f"'{stages[earlier].name}' ({why})" for earlier, why in done.left_out.items() if earlier < stage]
+
+        for item in chain.picked:
+            missing = left_out_before(stage_index(item))
+            without = f"the earlier stage{'s' if len(missing) > 1 else ''} {', '.join(missing)}" if missing else None
+            item.stash[ENTRY] = StageEntry(fails_if_stopped=bool(done.earlier) or item.nodeid in self._last_failed, without=without)
         if done.left_out:
-            names = ", ".join(f"'{cls.scenario.stages[stage].name}' ({why})" for stage, why in done.left_out.items())
+            names = ", ".join(left_out_before(len(stages)))
             self._left_out.append(f"Scenario '{scenario_nodeid(first)}': the chain{describe_chain(first, chain.key)} runs without the earlier stage(s) {names}")
+
+    @functools.cached_property
+    def _last_failed(self) -> Collection[str]:
+        """The node ids ``--lf`` picks by; none without it. In a chain it
+        picked whole, only they tell which stages it was run for."""
+        if not self._config.getoption("lf", False):
+            return ()
+        failed: Mapping[str, bool] = self._config.cache.get("cache/lastfailed", {})
+        return failed
 
     def _left_out_by(self, item: pytest.Item) -> str | None:
         option = self._config.getoption

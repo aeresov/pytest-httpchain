@@ -31,7 +31,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, ClassVar, TypeGuard
+from typing import Any, ClassVar, NoReturn, TypeGuard
 
 import httpx
 import pytest
@@ -472,6 +472,7 @@ def fresh_chain_state() -> dict[str, Any]:
         "connections": Connections(),
         "_connections_lost": frozenset(),
         "aborted": False,
+        "stopped_by": None,
         "active_context_managers": [],
     }
 
@@ -497,6 +498,26 @@ def fresh_scenario_state() -> dict[str, Any]:
 
 
 @dataclass(frozen=True, slots=True)
+class StageEntry:
+    """How a stage came into the run, when a selection picked only some of its
+    scenario's stages (`selection`). The default is a stage's of a run that
+    picked them all: one an earlier failure stops is skipped."""
+
+    added: bool = False
+    """Not picked, but run for a stage that was."""
+    fails_if_stopped: bool = False
+    """Picked, and failed, not skipped, when an earlier failure stops it: as
+    skipped, ``--lf`` would forget it while it is still broken."""
+    after_gap: bool = False
+    """An added cleanup stage before which one is not in the run: a template
+    ``always_run`` decides, as after a failure, whether it has work to do."""
+    needs: frozenset[str] = frozenset()
+    """What an added cleanup stage reads that an earlier stage saves."""
+    without: str | None = None
+    """On a picked stage, the earlier ones an option left out, and which."""
+
+
+@dataclass(frozen=True, slots=True)
 class ItemStart:
     """What an item of a scenario starts from: the state its class has as it is
     first set up (`Carrier.start_item`), which every further attempt a rerun
@@ -505,6 +526,7 @@ class ItemStart:
     the connections opened by then, ``connections_open`` those still open."""
 
     aborted: bool
+    stopped_by: tuple[int, bool] | None
     init_failed: str | None
     initialized: bool
     client_kwargs: dict[str, Any] | None
@@ -789,8 +811,8 @@ class Carrier:
 
     # Placeholders only: create_test_class() overrides every one of these per
     # scenario (the mutable ones from `fresh_scenario_state`) but
-    # ``fixture_scopes`` and ``snapshot_passed_exchanges``, which the plugin
-    # sets for each item as it is set up. This state must stay at class
+    # ``fixture_scopes``, ``entry`` and ``snapshot_passed_exchanges``, which the
+    # plugin sets for each item as it is set up. This state must stay at class
     # level — the stage methods are classmethods sharing one running context
     # via `cls`.
     scenario: ClassVar[Scenario | None] = None
@@ -800,6 +822,11 @@ class Carrier:
     ref_bounds: ClassVar[ReferenceBounds] = UNBOUNDED
     client: ClassVar[httpx.Client | None] = None
     aborted: ClassVar[bool] = False
+    # The stage whose failure aborted the chain, by index, and whether it was
+    # added to the run (`StageEntry.added`).
+    stopped_by: ClassVar[tuple[int, bool] | None] = None
+    # The running stage's, set by the plugin as its item is set up.
+    entry: ClassVar[StageEntry] = StageEntry()
     last_request: ClassVar[httpx.Request | None] = None
     last_response: ClassVar[httpx.Response | None] = None
     last_exchanges: ClassVar[list[Exchange]] = []
@@ -877,6 +904,7 @@ class Carrier:
         cls._connections_lost = frozenset()
         return ItemStart(
             aborted=cls.aborted,
+            stopped_by=cls.stopped_by,
             init_failed=cls._init_failed,
             initialized=cls._initialized,
             client_kwargs=cls._client_kwargs,
@@ -906,7 +934,7 @@ class Carrier:
         from it again. One the item's own attempt made is kept, unless the
         teardown dropped it.
         """
-        cls.aborted, cls._init_failed = start.aborted, start.init_failed
+        cls.aborted, cls.stopped_by, cls._init_failed = start.aborted, start.stopped_by, start.init_failed
         if start.initialized:
             cls._initialized, cls._client_kwargs, cls._client_config = True, start.client_kwargs, start.client_config
             cls.global_context = start.global_context
@@ -918,6 +946,49 @@ class Carrier:
             cls.client.cookies = start.cookies or httpx.Cookies()
         cls.connections.undo_opens(start.connections_opened)
         cls._connections_lost = start.connections_open - cls.connections.open_now()
+
+    @classmethod
+    def abort(cls, stage: int) -> None:
+        """Stop the chain: the running stage, at index ``stage``, failed. The
+        first one to do so is what those it stops name."""
+        cls.aborted = True
+        if cls.stopped_by is None:
+            cls.stopped_by = (stage, cls.entry.added)
+
+    @classmethod
+    def _stop_stage(cls, detail: str = "") -> NoReturn:
+        """End a stage that the failed initialization, or else the chain's
+        abort, stops before it does anything: skipped, or failed when it was
+        picked (`StageEntry.fails_if_stopped`). ``detail`` ends the reason."""
+        initialization = f"initialization failed: {cls._init_failed}" if cls._init_failed is not None else None
+        if not cls.entry.fails_if_stopped:
+            pytest.skip(reason=f"Scenario {initialization}" if initialization else f"Flow aborted{detail}")
+        if initialization:
+            pytest.fail(reason=f"Not run: the scenario's {initialization}", pytrace=False)
+        assert cls.scenario is not None, "create_test_class() seeds cls.scenario"
+        assert cls.stopped_by is not None, "only `abort` stops a chain"
+        index, added = cls.stopped_by
+        pytest.fail(reason=f"Not run: the earlier stage '{cls.scenario.stages[index].name}'{', run for this one,' if added else ''} failed{detail}", pytrace=False)
+
+    @classmethod
+    def _check_may_run(cls, stage: Stage, stage_fixtures: dict[str, Any]) -> None:
+        """Skip the stage, or fail it (`_stop_stage`), when an earlier failure
+        stops it, and skip an added cleanup stage with nothing to clean up."""
+        if missing := sorted(cls.entry.needs - cls.global_context.keys()):
+            # It would fail on them, over a stage nobody asked for.
+            pytest.skip(reason=f"Cleanup skipped: {', '.join(missing)} {'was' if len(missing) == 1 else 'were'} never saved")
+        if not cls.aborted:
+            if cls.entry.after_gap and not cls._resolve_always_run(stage, stage_fixtures):
+                pytest.skip(reason="always_run is false, and stages before this one are not in the run")
+            return
+        if not cls._resolve_always_run(stage, stage_fixtures):
+            cls._stop_stage()
+        # An always_run stage after a failure can still use an open
+        # connection (a farewell message), but never connects. One its
+        # own failed attempt lost, before a rerun plugin ran it again, is
+        # no reason to skip: the failure would be lost with it.
+        if stage.connection is not None and not cls.connections.is_open(name := stage.connection.name) and name not in cls._connections_lost:
+            cls._stop_stage(f", and connection '{name}' is not open")
 
     @classmethod
     def _ensure_initialized(cls) -> None:
@@ -1011,7 +1082,7 @@ class Carrier:
     def execute_stage(cls, stage: Stage, fixture_kwargs: dict[str, Any]) -> None:
         """Execute one stage end to end.
 
-        Gates on the abort/``always_run`` flow, layers the stage context, skips
+        Gates on the abort/``always_run`` flow (`_check_may_run`), layers the stage context, skips
         the stage when its ``skip_if`` holds, resolves its settings
         (`_stage_plan`), runs the iteration matrix, each iteration making the
         attempts its ``retry`` allows, holds a parallel stage's stats to its
@@ -1033,12 +1104,14 @@ class Carrier:
         cls._apply_state(fresh_stage_state())
 
         # Ahead of the always_run machinery: a failed initialization leaves no
-        # context and no client, so every stage skips.
+        # context and no client, so no stage runs.
         if cls._init_failed is not None:
-            pytest.skip(reason=f"Scenario initialization failed: {cls._init_failed}")
+            cls._stop_stage()
 
         outcome: BaseException | None = None
         saves: dict[str, Any] | None = None
+        # What a failure of the stage names as missing, once it runs.
+        without: str | None = None
         # What the context managers of a parallel stage's iterations still
         # running when another one ended the stage raised on exit (`_run_iterations`).
         iteration_exit_errors: list[str] = []
@@ -1052,14 +1125,8 @@ class Carrier:
         try:
             stage_fixtures = cls._build_stage_fixtures(fixture_kwargs)
 
-            if cls.aborted and not cls._resolve_always_run(stage, stage_fixtures):
-                pytest.skip(reason="Flow aborted")
-            # An always_run stage after a failure can still use an open
-            # connection (a farewell message), but never connects. One its
-            # own failed attempt lost, before a rerun plugin ran it again, is
-            # no reason to skip: the failure would be lost with it.
-            if cls.aborted and stage.connection is not None and not cls.connections.is_open(stage.connection.name) and stage.connection.name not in cls._connections_lost:
-                pytest.skip(reason=f"Flow aborted, and connection '{stage.connection.name}' is not open")
+            cls._check_may_run(stage, stage_fixtures)
+            without = cls.entry.without
 
             # A literal reads no context, so the stage skips before the
             # scenario initializes or its own substitutions call anything, as
@@ -1130,13 +1197,17 @@ class Carrier:
         # repr_excinfo walks the whole __cause__/__context__ chain even under
         # pytrace=False — printing the one message 2-4 times, since plugin
         # errors and httpx transport errors are themselves chained.
+        note = f"\nThis stage ran without {without}" if without is not None else ""
         if exit_errors:
-            pytest.fail(reason=_exit_failure(outcome, exit_errors), pytrace=False)
+            pytest.fail(reason=_exit_failure(outcome, exit_errors) + note, pytrace=False)
         if isinstance(outcome, _STAGE_FAILURE_EXCEPTIONS):
-            pytest.fail(reason=str(outcome), pytrace=False)
+            pytest.fail(reason=f"{outcome}{note}", pytrace=False)
         if outcome is not None:
             # What a user function's pytest.skip/xfail/fail raised, unchanged
-            # but for the attempts a fail() on a later one counts.
+            # but for what a fail() adds: the attempts, on a later one, and
+            # the stages the run left out.
+            if isinstance(outcome, pytest.fail.Exception):
+                outcome.msg = f"{outcome.msg or ''}{note}"
             raise outcome
 
         # Only now that the context managers have exited cleanly: a stage their

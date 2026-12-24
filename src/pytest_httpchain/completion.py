@@ -79,7 +79,7 @@ class Cleanup:
     """An ``always_run`` stage added after the last picked one."""
 
     needs: frozenset[str]
-    """The values it reads that an earlier stage saves."""
+    """The values it reads that only an earlier stage's save provides."""
     after_gap: bool
     """Whether a stage before it is not in the run."""
 
@@ -139,7 +139,7 @@ def complete_chain(scenario: Scenario, raw: dict[str, Any], picked: Collection[i
         for stage in range(last + 1, len(scenario.stages)):
             if scenario.stages[stage].always_run is False or left_out(stage) is not None or unsaved(stage) or not _finds_connection(scenario, stage, run):
                 continue
-            cleanup[stage] = Cleanup(needs=frozenset(flow().stages[stage].consumes), after_gap=any(before not in run for before in range(stage)))
+            cleanup[stage] = Cleanup(needs=frozenset(flow().stages[stage].consumes).difference(flow().scenario_vars), after_gap=any(before not in run for before in range(stage)))
             run.add(stage)
     return Completion(tuple(earlier), cleanup, out)
 

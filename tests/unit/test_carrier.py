@@ -3358,15 +3358,18 @@ class TestScenarioRerunReset:
         an earlier item left before it stands."""
         cls = _make_carrier_subclass()
         start = cls.start_item()
-        cls.aborted, cls._init_failed = True, "token service unreachable"
+        cls._init_failed = "token service unreachable"
+        cls.abort(1)
         cls.restart_item(start)
-        assert (cls.aborted, cls._init_failed) == (False, None)
+        assert (cls.aborted, cls.stopped_by, cls._init_failed) == (False, None, None)
 
-        cls.aborted = True
+        cls.abort(0)
         start = cls.start_item()
         cls._init_failed = "token service unreachable"
+        cls.abort(1)
+        assert cls.stopped_by == (0, False)
         cls.restart_item(start)
-        assert (cls.aborted, cls._init_failed) == (True, None)
+        assert (cls.aborted, cls.stopped_by, cls._init_failed) == (True, (0, False), None)
 
     @pytest.mark.parametrize("torn_down", [False, True], ids=["class-kept", "class-torn-down"])
     def test_an_item_set_up_again_has_the_saves_and_initialization_it_had(self, executed, monkeypatch, torn_down):
