@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.2] - 2026-12-24
+
 ### Fixed
 
 - Reports, failure messages and redacted HAR files showed a secret that a multipart body sends as a
@@ -16,7 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`{"op": "replace", "path": "/users/3/password", "value": "..."}`), SCIM and the errors of
   express-validator and Valibot, and in connection messages. `import har` and `import curl` write a
   placeholder for it. An index at the end of a `path` or a `loc` is passed over
-  (`["body", "apiKeys", 0]`).
+  (`["body", "apiKeys", 0]`). A count or a setting beside such a `path` is hidden with it
+  (`{"path": "/oauth/token", "value": 523}`): `!token` in `httpchain_redact_message_keys` shows it.
 
 ## [0.24.1] - 2026-12-24
 
@@ -2390,7 +2393,8 @@ This release carries a test-suite and CI pass.
 - Configurable test file suffix (default: `http`)
 - Configurable `$ref` path traversal depth
 
-[Unreleased]: https://github.com/aeresov/pytest-httpchain/compare/v0.24.1...HEAD
+[Unreleased]: https://github.com/aeresov/pytest-httpchain/compare/v0.24.2...HEAD
+[0.24.2]: https://github.com/aeresov/pytest-httpchain/compare/v0.24.1...v0.24.2
 [0.24.1]: https://github.com/aeresov/pytest-httpchain/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/aeresov/pytest-httpchain/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/aeresov/pytest-httpchain/compare/v0.22.0...v0.23.0
