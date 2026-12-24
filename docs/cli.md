@@ -527,10 +527,10 @@ so none that was recorded is written as a key: the loader would resolve it,
 and the scenario would fail `validate` or send something else. A JSON
 Schema or OpenAPI document posted to a registry, a MongoDB DBRef, an OData
 `?$ref=` all have one. Instead, a JSON or form body holding one is the `text`
-it was (with a note), its `Content-Type` kept; a query holding one stays in
-the URL; a header named `$ref` is written `$Ref` (a header name's case says
-nothing); and a multipart part of that name, which no form can hold, is left
-out with a note.
+it was (with a note, for one sent as JSON), its `Content-Type` kept; a query
+holding one stays in the URL; a header named `$ref` is written `$Ref` (a header
+name's case says nothing); and a multipart part of that name, which no form can
+hold, is left out with a note.
 
 ### Secrets
 
@@ -554,8 +554,11 @@ environment variable, the way the docs pass a secret (see
   number is read with `json_loads`, to be sent as the number it was), each of
   a list's under that name. An object under the name is judged by its own
   members, since a JSON Schema's `"password": {"type": "string"}` holds none.
-  A body is told to be JSON by its text, whatever its `Content-Type`
-  (`application/x-amz-json-1.1`, `text/plain`, none);
+  A `value` or `input` member, whose name says nothing, goes by the secret name
+  beside it (`{"name": "DB_PASSWORD", "value": "..."}`, `"type": "password"`) or
+  around it, as in [a report](getting-started.md#bodies). A body is told to be
+  JSON by its text, whatever its `Content-Type` (`application/x-amz-json-1.1`,
+  `text/plain`, none);
 - the same when the name is on no list but ends in a word for a secret, as the
   report hides it too, however it is cased or joined: a token, secret, password, passphrase,
   credential, signature, assertion, JWT, one-time password (`otp`), or an API,
@@ -591,6 +594,6 @@ a name that does not say so (`key`, `code`, `session_id`), in a URL's path, in
 the query of a URL that a body field, a parameter or a header other than those
 three holds, in a GraphQL query's text, in JSON that is itself the text of a
 JSON member, a form field or a multipart part, in bytes recorded as base64, or
-in a body that is neither JSON nor, by its `Content-Type`, a form or a multipart
-one (XML, plain text, JSON documents one per line). Read the scenario over
+in a body that is no JSON, form or multipart one: XML, plain text, JSON documents
+one per line, also when curl's `-d` labels them a form. Read the scenario over
 before you commit it.

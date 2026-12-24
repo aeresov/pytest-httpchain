@@ -30,7 +30,8 @@ import email.message
 import email.utils
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
+from itertools import repeat
 from typing import Any, NamedTuple
 from urllib.parse import quote_plus, unquote_plus
 
@@ -347,14 +348,26 @@ class JsonScalar(NamedTuple):
     """One value of a JSON text that is no container: what it is, as `_scan`
     reads it, and where it stands in the text."""
 
-    # The member it stands under, through any lists between them, or None.
+    # The name it is judged by (`member_names`), that of the member it stands
+    # under, through any lists between them, or None outside any.
     name: str | None
     value: Any
     start: int
     end: int
 
 
-def json_scalars(text: str) -> list[JsonScalar] | None:
+def member_names(members: Collection[tuple[str, Any]], inherited: str | None, redaction: Redaction) -> list[str]:
+    """The name each of an object's members is judged by: its own, but for a
+    ``value`` and an ``input``, which name nothing: the secret name beside them
+    (`Redaction.label`), or else ``inherited``, what the object itself is
+    judged by, when that is one."""
+    names = [name for name, _ in members]
+    if any(map(redaction.names_nothing, names)) and (secret := redaction.label(members) or (inherited if redaction.redacts_message_key(inherited) else None)):
+        return [secret if redaction.names_nothing(name) else name for name in names]
+    return names
+
+
+def json_scalars(text: str, redaction: Redaction) -> list[JsonScalar] | None:
     """The values of a JSON text that are no containers, in the text's order,
     or None for a text that is no JSON. For a caller that hides by rules of its
     own, in place too (the importers)."""
@@ -364,9 +377,12 @@ def json_scalars(text: str) -> list[JsonScalar] | None:
     pending: list[tuple[_Array | _Object, str | None]] = [(tree, None)]
     while pending:
         container, inherited = pending.pop()
-        for slot, item in enumerate(container):
-            name, value = item if isinstance(container, _Object) else (inherited, item)
-            if (place := container.places[slot]) is None:
+        if isinstance(container, _Object):
+            members = zip(member_names(container, inherited, redaction), (value for _, value in container), container.places, strict=True)
+        else:
+            members = zip(repeat(inherited), container, container.places)
+        for name, value, place in members:
+            if place is None:
                 pending.append((value, name))
             else:
                 found.append(JsonScalar(name, value, *place))

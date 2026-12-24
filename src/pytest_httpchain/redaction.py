@@ -255,6 +255,11 @@ class Redaction:
         reads it: what is under it then shows whatever it looks like."""
         return self._says(key) == _SHOWN
 
+    def names_nothing(self, key: object) -> bool:
+        """Whether ``key`` is a ``value`` or an ``input`` no entry lists, which
+        take the name beside or around them (`label`)."""
+        return self._says(key) == _UNNAMED
+
     def _says(self, key: object) -> int:
         """What a message key says of its value, looked up once per name."""
         if not issubclass(type(key), str):
