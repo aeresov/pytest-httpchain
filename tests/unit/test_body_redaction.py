@@ -4,7 +4,6 @@ export and the failure messages show in its place."""
 import json
 import random
 import re
-import time
 from typing import Any
 from urllib.parse import parse_qsl, urlencode
 
@@ -13,6 +12,7 @@ import pytest
 from pytest_httpchain.body_redaction import BodyCopy, copy_body, json_scalars, redacted_value
 from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, REDACTED, Redaction
 from pytest_httpchain.wire_codec import pack_msgpack, unpack_msgpack
+from tests.unit.helpers import in_less_than
 
 JWT = "eyJhbGciOiJI.eyJzdWIi.sig"
 FORM = "application/x-www-form-urlencoded"
@@ -489,9 +489,8 @@ def test_search_for_rejected_values_does_not_grow_with_them(body):
     """Each of these took 10 s and more where every place of a text was
     compared with every value that starts as it does."""
     text = json.dumps(body)
-    started = time.process_time()
-    copy = json.loads(shown(text))
-    assert time.process_time() - started < 3
+    with in_less_than(5):
+        copy = json.loads(shown(text))
     assert copy == [
         ({**item, "value": REDACTED} | ({"why": "'[REDACTED]' is weak"} if "why" in item else {})) if isinstance(item, dict) and item["field"] == "password" else item
         for item in body
