@@ -39,7 +39,7 @@ from pytest_httpchain.models import Scenario
 from pytest_httpchain.parallel_stats import ParallelStats
 from pytest_httpchain.redaction import DEFAULT_REDACT_HEADERS, DEFAULT_REDACT_MESSAGE_KEYS, DEFAULT_REDACT_QUERY_PARAMS, NO_REDACTION, Redaction
 from pytest_httpchain.report_formatter import format_connection_exchange, format_curl, format_request, format_response
-from pytest_httpchain.selection import ENTRY, SELECTION, Selection
+from pytest_httpchain.selection import ENTRY, SELECTION, Added, Selection, summary_lines
 from pytest_httpchain.templates import get_max_comprehension_length, set_max_comprehension_length
 from pytest_httpchain.utils import INTERRUPTS, describe_exception, make_marker, xdist_group_names
 from pytest_httpchain.validation import check_scenario, load_with_diagnostics
@@ -304,11 +304,45 @@ def pytest_collection_finish(session: pytest.Session) -> None:
         selection.complete(session.items)
         if selection.added:
             positions = selection.positions
+            if (output := _worker_output(session.config)) is not None:
+                output[_WORKER_ADDED] = {scenario: (stages.earlier, stages.cleanup) for scenario, stages in selection.summary().items()}
     regroup_carrier_items(session.items, positions, stash.get(_SCENARIO_CHAIN_ARGS, None))
     if selection is not None:
         selection.warn_on_left_out()
     else:
         warn_on_split_chains(session.items)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_report_collectionfinish(config: pytest.Config) -> list[str]:
+    """Say which stages were added to the run. ``tryfirst``, as pytest prints
+    the first plugin's lines last: below those of ``--lf`` and ``--sw``."""
+    selection = config.stash.get(SELECTION, None)
+    return summary_lines(selection.summary(), config.get_verbosity()) if selection is not None else []
+
+
+# What an xdist worker tells the controller, which collects no items itself, of
+# the stages it added: the key in what it sends, and where the controller keeps
+# the first worker's. Every worker adds the same.
+_WORKER_ADDED = "httpchain_added"
+_ADDED_BY_WORKERS: pytest.StashKey[dict[str, Added]] = pytest.StashKey()
+
+
+def _worker_output(config: pytest.Config) -> dict[str, Any] | None:
+    """What an xdist worker sends the controller as it finishes, or None."""
+    return getattr(config, "workeroutput", None)
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node: Any) -> None:
+    # A worker that crashed sent nothing.
+    if added := getattr(node, "workeroutput", {}).get(_WORKER_ADDED):
+        node.config.stash.setdefault(_ADDED_BY_WORKERS, {scenario: Added(tuple(earlier), tuple(cleanup)) for scenario, (earlier, cleanup) in added.items()})
+
+
+def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter, config: pytest.Config) -> None:
+    for line in summary_lines(config.stash.get(_ADDED_BY_WORKERS, {}), config.get_verbosity()):
+        terminalreporter.write_line(line)
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)

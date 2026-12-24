@@ -297,6 +297,35 @@ def test_a_run_that_picks_nothing_says_what_it_did(run_scenario, args, ret, line
     result.stderr.no_fnmatch_line("*INTERNALERROR*")
 
 
+ADDED = "httpchain: added login, create, health; cleanup: delete"
+
+
+def test_the_run_says_which_stages_it_added(pytester, run_scenario, monkeypatch):
+    """Below what pytest says itself of the selection."""
+    run_scenario(orders(), args=("-k", "read")).stdout.fnmatch_lines(["collected 5 items", ADDED], consecutive=True)
+    # --sw goes on from the failed stage, so it picks the cleanup itself.
+    for option, said, added in (("--lf", "run-last-failure: *", ADDED), ("--sw", "stepwise: *", "httpchain: added login, create, health")):
+        monkeypatch.setenv("BREAK", "read")
+        pytester.runpytest(option)
+        monkeypatch.delenv("BREAK")
+        pytester.runpytest(option).stdout.fnmatch_lines(["collected 5 items", said, added], consecutive=True)
+
+
+@pytest.mark.parametrize("args", [("-q", "-k", "read"), (), ("-k", "login")], ids=["quiet", "whole-scenario", "nothing-added"])
+def test_the_run_does_not_mention_added_stages(run_scenario, args):
+    run_scenario(orders(), args=args).stdout.no_fnmatch_line("*httpchain: added*")
+
+
+def test_a_parametrized_stage_is_named_by_instance(run_scenario):
+    scenario = orders(create={"parametrize": [{"individual": {"colour": ["red", "blue"]}}]})
+    run_scenario(scenario, args=("-k", "health")).stdout.fnmatch_lines(["httpchain: added login, create[[]red], create[[]blue]; cleanup: delete"])
+
+
+def test_collect_only_lists_the_added_stages(run_scenario):
+    result = run_scenario(orders(), args=("--collect-only", "-k", "read"))
+    result.stdout.fnmatch_lines([ADDED, *(f"*test {i} - {name}>" for i, name in enumerate(IDS))])
+
+
 def test_the_setting_off(run_scenario):
     result = run_scenario(orders(), args=("-v", *OFF, "-k", "read"))
     assert outcomes(result) == ["read FAILED"]
@@ -308,6 +337,8 @@ def test_the_setting_off(run_scenario):
 @pytest.mark.parametrize("dist", ["loadgroup", "loadscope"])
 @pytest.mark.parametrize("args", [("-k", "read"), (IDS["read"],)], ids=["keyword", "node-id"])
 def test_workers_run_the_completed_chain(run_scenario, dist, args):
-    """Every worker completes it the same way, and it stays on one of them."""
+    """Every worker completes it the same way, it stays on one of them, and
+    the run says it once."""
     result = run_scenario(orders(), args=("-n", "2", "--dist", dist, *args), subprocess=True)
     result.assert_outcomes(passed=5)
+    assert [line for line in result.outlines if "httpchain:" in line] == [ADDED]
