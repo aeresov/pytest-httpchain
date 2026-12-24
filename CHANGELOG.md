@@ -14,14 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without one, a password was written into the scenario in clear. So it was in JSON sent as
   `application/json` that has a member twice, `NaN` or a number past the largest float, a byte-order
   mark, or more than 100 levels.
-- `import har` and `import curl` also hide, as a report does, a `value` or `input` in a JSON body
+- `import har` and `import curl` also make these fields of a body placeholders: a `value` or `input`
   whose secret name is beside or around it (`{"type": "password", "value": "..."}`,
-  `{"name": "DB_PASSWORD", "value": "..."}`), a `cookie` or `set-cookie` field of a body, and the
-  secret fields of a form that starts with a list's index (`[0].Password=...`). They were written in
-  clear too. If you imported requests like these, look for their passwords in the scenario, and
+  `key=DB_PASSWORD&value=...`), a `cookie` or `set-cookie` field, and the secret fields of a form that
+  starts with a list's index (`[0].Password=...`). They were written in clear too. If you imported requests like these, look for their passwords in the scenario, and
   replace those you shared or committed.
 - A JSON body that an import writes as `text` with a placeholder in it keeps the rest as recorded:
   its spacing, and its numbers and strings as they were spelled. It was written again as JSON.
+- The variable an import names after a secret is at most 60 characters long, as a stage's name is.
 
 ## [0.24.0] - 2026-12-24
 

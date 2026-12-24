@@ -442,12 +442,27 @@ SECRETS = [
         [("COOKIE", "JSON body member 'Cookie'"), ("SET_COOKIE", "JSON body member 'Set-Cookie'")],
         id="cookie-members",
     ),
-    # A form whose first name is an index starts as a JSON array does.
+    *(
+        pytest.param(
+            {"headers": [("Content-Type", "application/x-www-form-urlencoded")], "body": TextData(text)},
+            {"headers": {"Content-Type": "application/x-www-form-urlencoded"}, "body": {"text": expected}},
+            [(env, f"form field {name!r}")],
+            id=f"form-{case}",
+        )
+        for case, text, expected, env, name in (
+            # A form whose first name is an index starts as a JSON array does,
+            # and curl's -d sends what a form would encode as it is typed.
+            ("of-a-list", "[0].Name=ann&[0].Password=s3cret-pw", "[0].Name=ann&[0].Password={{ quote(v_0_password) }}", "V_0_PASSWORD", "[0].Password"),
+            ("of-a-list-as-typed", '[a][b]=x y&[a][pwd]=s3cret^"pw', "[a][b]=x y&[a][pwd]={{ quote(a_pwd) }}", "A_PWD", "[a][pwd]"),
+            ("named-beside", "key=DB_PASSWORD&value=s3cret-v&masked=true", "key=DB_PASSWORD&value={{ quote(db_password) }}&masked=true", "DB_PASSWORD", "DB_PASSWORD"),
+            ("cookie", "cookie=s3cret-c&a=1", "cookie={{ quote(cookie) }}&a=1", "COOKIE", "cookie"),
+        )
+    ),
     pytest.param(
-        {"headers": [("Content-Type", "application/x-www-form-urlencoded")], "body": TextData("[0].Name=ann&[0].Password=s3cret-pw")},
-        {"headers": {"Content-Type": "application/x-www-form-urlencoded"}, "body": {"text": "[0].Name=ann&[0].Password={{ quote(v_0_password) }}"}},
-        [("V_0_PASSWORD", "form field '[0].Password'")],
-        id="form-of-a-list",
+        {"body": PartsData((Part("value", value="s3cret-v"), Part("key", value="DB_PASSWORD"), Part("cookie", content="s3cret-c", filename="c.txt")))},
+        {"body": {"multipart": {"fields": {"value": "{{ db_password }}", "key": "DB_PASSWORD"}, "files": {"cookie": {"content": "{{ cookie }}", "filename": "c.txt"}}}}},
+        [("DB_PASSWORD", "multipart field 'DB_PASSWORD'"), ("COOKIE", "multipart part 'cookie'")],
+        id="multipart-named-beside",
     ),
     # Names no redaction list holds, but whose words say what they are: a
     # vendor's header, a camelCase member, a nested form field. The URL of a
@@ -542,6 +557,23 @@ def test_json_kept_as_text_is_sent_as_recorded(text, content_type, monkeypatch):
         assert sent.content.decode() == text
     else:
         assert json.loads(sent.content) == json.loads(text)
+
+
+def test_a_query_goes_by_its_own_names():
+    """A URL's parameters are judged as a report judges them: ``cookie`` is
+    no secret there, nor does ``value`` take a name from beside it."""
+    assert _request(url="https://x.test/a?cookie=accept&key=token&value=x") == {"url": "/a", "params": {"cookie": "accept", "key": "token", "value": "x"}}
+
+
+def test_a_long_name_is_cut():
+    """What is beside a ``value`` can be a text of any length: the variable
+    is named after its start, and the note quotes that."""
+    label = "Please help me reset it, I cannot sign in to my account any more: forgotten password"
+    result = build_scenario([RecordedRequest(**{"url": "https://x.test/a", **_text(json.dumps({"name": label, "value": ["s1", "s2"]}), _JSON)})], description="t")
+    start = "please_help_me_reset_it_i_cannot_sign_in_to_my_account_any"
+    what = "JSON body member 'Please help me reset it, I cannot sign in to my account any '..."
+    assert [(entry.var, entry.what) for entry in result.placeholders] == [(start, what), (f"{start}_2", what)]
+    assert _valid(result.scenario)
 
 
 def test_url_userinfo_without_either_holds_no_secret():
