@@ -93,6 +93,24 @@ def test_a_skip_a_conftest_adds_reaches_an_added_stage(pytester, run_scenario):
     assert outcomes(result) == ["login PASSED", "create SKIPPED", "health PASSED", "delete SKIPPED"]
 
 
+DESELECT_CREATE = """
+def pytest_collection_modifyitems(config, items):
+    dropped = [item for item in items if item.name.endswith("create")]
+    items[:] = [item for item in items if item not in dropped]
+    config.hook.pytest_deselected(items=dropped)
+"""
+
+
+@pytest.mark.parametrize("args", [(), ("-k", "health"), (IDS["health"],)], ids=["whole-run", "keyword", "node-id"])
+def test_a_stage_a_conftest_deselects_is_put_back(pytester, run_scenario, args):
+    """Only pytest's options rule a stage out: what a conftest drops is
+    missing like any other stage, in a run that picks nothing too."""
+    pytester.syspathinsert()
+    pytester.makepyfile(dropper=DESELECT_CREATE)
+    result = run_scenario(orders(), args=("-v", "-p", "dropper", *args))
+    assert outcomes(result) == (ALL if not args else ["login PASSED", "create PASSED", "health PASSED", "delete PASSED"])
+
+
 @pytest.mark.parametrize("args", [(IDS["read"],), (IDS["read"], "--sw"), ("-k", "read")], ids=["node-id", "stepwise", "keyword"])
 def test_every_item_is_announced_once(pytester, run_scenario, args):
     """A plugin that prepares each item in ``pytest_itemcollected`` gets the
@@ -124,6 +142,30 @@ def test_only_the_picked_params_chain_is_completed(run_scenario):
     result = run_scenario(orders() | {"fixtures": ["tenant"]}, args=("-v", "-k", "read and beta"))
     assert outcomes(result) == ["login[beta] PASSED", "create[beta] PASSED", "health[beta] PASSED", "read[beta] PASSED", "delete[beta] PASSED"]
     result.assert_outcomes(passed=5, deselected=5)
+
+
+# create has one param where the others have two. A chain goes by a param's
+# index, so create[gamma] is in alpha's, and beta's has no create.
+CREATE_ELSEWHERE = orders(create={"marks": ["parametrize('tenant', ['gamma'], indirect=True)"]}) | {"fixtures": ["tenant"]}
+
+
+def test_a_stage_with_no_instance_in_a_chain(run_scenario):
+    """There is nothing to add, so the chain runs without it, in a run that
+    picks nothing too, and the rest of the session with it."""
+    result = run_scenario(CREATE_ELSEWHERE, args=("-v",))
+    result.assert_outcomes(passed=7, failed=2, warnings=1)
+    result.stdout.fnmatch_lines(
+        [
+            "This stage ran without the earlier stage 'create' (it has no instance for these params)",
+            f"*Scenario '{INLINE}': the chain for tenant='beta' runs without the earlier stage(s) 'create' (it has no instance for these params)*",
+        ]
+    )
+
+
+def test_a_pick_in_a_chain_without_an_instance_of_a_stage(run_scenario):
+    result = run_scenario(CREATE_ELSEWHERE, args=("-v", "-k", "health and beta"))
+    # delete reads what create would have saved.
+    assert outcomes(result) == ["login[beta] PASSED", "health[beta] PASSED"]
 
 
 @pytest.mark.parametrize(

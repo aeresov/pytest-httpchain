@@ -191,6 +191,9 @@ class Selection:
             return [item for item in chain.stages[stage] if reasons[id(item)] is None]
 
         def left_out(stage: int) -> str | None:
+            # A mark or a hook can give a stage fewer params than the others.
+            if stage not in chain.stages:
+                return "it has no instance for these params"
             return None if allowed(stage) else reasons[id(chain.stages[stage][0])]
 
         done = complete_chain(cls.scenario, chain.scenario.raw, {stage_index(item) for item in chain.picked}, left_out)
