@@ -217,8 +217,12 @@ _FORM_TEXT = re.compile(r"[^\t\n\r\f\v\"{}<>\\^`|]*")
 # never does: an array has no `=` before a space, a quote or an object.
 _LIST_FORM = re.compile(r"\s*\[[^][\s,\"{}=&]*\][^\s\"{=&]*=")
 
-# A multipart body's first delimiter (RFC 2046's boundary characters).
-_FIRST_BOUNDARY = re.compile(rb"--([0-9A-Za-z'()+_,./:=? -]{0,69}[0-9A-Za-z'()+_,./:=?-])\r?\n")
+# A multipart body's first delimiter, its boundary of any characters a header
+# can quote as they are: hand-written clients send some RFC 2046 does not allow.
+_FIRST_BOUNDARY = re.compile(rb"(?:\r?\n)?--([^\x00-\x1f\"\\\x7f-\xff]{0,199}[^\x00-\x20\"\\\x7f-\xff])[ \t]*\r?\n")
+
+# How a JSON text spells half of a surrogate pair, or a whole one.
+_SURROGATE_ESCAPE = re.compile(r"\\u[dD][89a-fA-F]")
 
 # A stage name's words: method and path segments, lowercase and underscored.
 _NAME_WORD = re.compile(r"[^0-9A-Za-z]+")
@@ -498,6 +502,19 @@ def _json_shape(value: Any) -> tuple[int, str | None]:
         elif isinstance(item, list):
             pending.extend((member, level + 1) for member in item)
     return depth, found
+
+
+def _holds_half_a_character(text: str, value: Any) -> bool:
+    """Whether ``value``, which the JSON ``text`` spells, holds half of a
+    surrogate pair (``"\\ud83d"`` alone): text in the request, but none a
+    scenario file can hold as a value (`scenario_text`)."""
+    if _SURROGATE_ESCAPE.search(text) is None:
+        return False
+    try:
+        json.dumps(value, ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        return True
+    return False
 
 
 def _header_name(name: str) -> str:
@@ -847,7 +864,7 @@ class _Builder:
             case TextData(text=text):
                 if _is_json_type(media) and (value := _loads_json(text)) is not _NOT_JSON:
                     depth, reference = _json_shape(value)
-                    if depth <= _MAX_JSON_DEPTH:
+                    if depth <= _MAX_JSON_DEPTH and not _holds_half_a_character(text, value):
                         if reference is None:
                             # A graphql body sends JSON, as a json one does.
                             if (graphql := self.graphql(value, stage)) is not None:
@@ -866,8 +883,10 @@ class _Builder:
                 if media == _FORM:
                     # What curl's -d sends is typed so whatever it is: JSON or
                     # XML is no form, and an `=` in it separates no field.
-                    if text.lstrip().startswith(("{", "[", "<")) and not _LIST_FORM.match(text):
-                        return {"text": escape(text)}, False
+                    # Neither is a note (`[docs](https://x/?a=b)`), which reads
+                    # as a list's form does: sent as it is, a secret hidden.
+                    if text.lstrip().startswith(("{", "[", "<")):
+                        return {"text": self.fields_text(text, stage) if _LIST_FORM.match(text) else escape(text)}, False
                     if (pairs := _form_pairs(text)) is not None and _mappable([name for name, _ in pairs]) and set(self.secret_names(pairs)) <= {None}:
                         return {"form": _grouped([(name, escape(value)) for name, value in pairs])}, exact == _FORM
                     # Text sent as a form that no form body sends as it was

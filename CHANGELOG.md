@@ -12,23 +12,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Heads-up:** `import har` and `import curl` wrote the secrets of some request bodies into the
-  scenario in clear. If you imported requests like these, look for their passwords in the scenario,
-  and replace those you shared or committed. Each is a placeholder now:
+  scenario in clear. If you imported requests like these, look for their passwords and tokens in the
+  scenario, and change those you shared or committed. Each is a placeholder now:
   - in JSON sent under a `Content-Type` that does not say so (`application/x-amz-json-1.1`,
-    `text/plain`) or without one, and in JSON sent as `application/json` that has a member twice,
-    `NaN` or a number past the largest float, a byte-order mark, or more than 100 levels;
+    `text/plain`) or without one, and in JSON sent as `application/json` or a `+json` type that has a
+    member twice, `NaN` or a number past the largest float, a byte-order mark, or more than 100
+    levels;
   - a `value` or `input` whose secret name is beside or around it
     (`{"type": "password", "value": "..."}`, `key=DB_PASSWORD&value=...`);
   - a `cookie` or `set-cookie` field;
   - in a form that starts with a list's index (`[0].Password=...`);
   - in a form or multipart body of a HAR file that gives its type in `postData` alone, without a
     `Content-Type` header.
-- `import har` sends a JSON, form or multipart body recorded without a `Content-Type` header as the
-  type its `postData` gives. It was sent without one.
+- `import har` sends a body recorded without a `Content-Type` header as the type its `postData`
+  gives, when that is `application/json`, a `+json` type, a form or multipart. It was sent without
+  one.
 - A JSON body that an import writes as `text` with a placeholder in it keeps the rest as recorded:
   its spacing, and its numbers and strings as they were spelled. It was written again as JSON.
 - `import har` no longer stops with a `UnicodeEncodeError` at a multipart body that holds half a
-  surrogate pair (`"\ud83d"` in the file's JSON). The part it is in is sent as bytes.
+  surrogate pair (`"\ud83d"` in the file's JSON). A part whose content holds it is sent as bytes.
+- A JSON body that spells half a surrogate pair (`{"title": "\ud83d"}`) is imported as the `text` it
+  is. It stopped the import with an error.
 - An import names the variable of a secret with a very long name after the end of that name, its last
   60 characters or so.
 
