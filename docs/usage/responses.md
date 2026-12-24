@@ -340,7 +340,8 @@ JMESPath 'message' doesn't match: expected "`password` is required", got "`passw
 ```
 
 Where the sentence expected is the same but for the password, the one it has is
-hidden as well, and the two read alike.
+hidden as well, and the two read alike. It may show if it holds the quote it
+stands in and then a space, as in `'rock 'n' roll'`.
 
 What an expression works out from a hidden value is hidden as well, whole
 (`length(access_token)`) or where the hidden value is in it
