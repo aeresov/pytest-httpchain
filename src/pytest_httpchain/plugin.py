@@ -131,6 +131,8 @@ class JsonModule(pytest.Module):
         setattr(dummy_module, self.name, CarrierClass)
         # Consumed by _getobj(); pytest.Class resolves the class off it.
         self._generated_module = dummy_module
+        # A file collected twice (--keep-duplicates) has another class each time.
+        self.obj = dummy_module
         json_class = JsonClass.from_parent(
             self,
             path=self.path,
@@ -258,6 +260,11 @@ class JsonClass(pytest.Class):
         return collected
 
 
+def pytest_itemcollected(item: pytest.Item) -> None:
+    if (selection := item.config.stash.get(SELECTION, None)) is not None:
+        selection.collected(item)
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> Any:
     """Enforce chain contiguity after the non-wrapper sorters have run.
@@ -266,11 +273,16 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     tiebreaker; post-yield runs after pytest-order, pytest-randomly and friends.
     Sorters written as tryfirst wrappers finish even later — `pytest_collection_finish`
     catches those. Post-yield is also after an xdist worker has written its
-    loadgroup nodeid suffix, which `apply_xdist_group_nodeids` needs.
+    loadgroup nodeid suffix, which `apply_xdist_group_nodeids` needs. For those
+    other hooks alone, a scenario of which a node id picked some stages is
+    shown whole (`Selection.show_left_out`).
     """
     config.stash[_ORIGINAL_POSITIONS] = {id(item): i for i, item in enumerate(items)}
+    selection = config.stash.get(SELECTION, None)
+    if selection is not None:
+        selection.show_left_out(items)
     result = yield
-    if (selection := config.stash.get(SELECTION, None)) is not None:
+    if selection is not None:
         selection.hide_again(items)
     apply_xdist_group_nodeids(items)
     regroup_carrier_items(items, config.stash[_ORIGINAL_POSITIONS], config.stash.get(_SCENARIO_CHAIN_ARGS, None))

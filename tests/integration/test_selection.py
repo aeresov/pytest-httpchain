@@ -11,6 +11,7 @@ from tests.integration.helpers import INLINE, orders, outcomes
 
 OFF = ("-o", "httpchain_complete_chains=false")
 ALL = ["login PASSED", "create PASSED", "health PASSED", "read PASSED", "delete PASSED"]
+IDS = {name: f"{INLINE}::test {i} - {name}" for i, name in enumerate(("login", "create", "health", "read", "delete"))}
 # create and read carry a mark each, for -m.
 MARKED = orders(create={"marks": ["slow"]}, read={"marks": ["smoke"]})
 
@@ -33,7 +34,7 @@ def _marks(pytester):
         # delete reads what create saves, so it stays out with it.
         pytest.param(("-k", "health and not create"), "login health", id="keyword-keeps-a-stage-out"),
         pytest.param(("-k", "health", "-m", "not slow"), "login health", id="mark-keeps-a-stage-out"),
-        pytest.param(("-k", "health", "--deselect", f"{INLINE}::test 1 - create"), "login health", id="deselect"),
+        pytest.param(("-k", "health", "--deselect", IDS["create"]), "login health", id="deselect"),
     ],
 )
 def test_a_picked_stage_runs_after_those_before_it(run_scenario, args, ran):
@@ -42,6 +43,69 @@ def test_a_picked_stage_runs_after_those_before_it(run_scenario, args, ran):
     names = ran.split()
     assert outcomes(result) == [f"{name} PASSED" for name in names]
     result.assert_outcomes(passed=len(names), deselected=5 - len(names))
+
+
+@pytest.mark.parametrize(
+    ("args", "ran"),
+    [
+        # How an IDE runs one test.
+        pytest.param((IDS["read"],), "login create health read delete", id="one"),
+        pytest.param((IDS["login"], IDS["read"]), "login create health read delete", id="two"),
+        pytest.param((IDS["read"], IDS["login"]), "login create health read delete", id="two-backwards"),
+        pytest.param((IDS["login"],), "login", id="first-stage"),
+        pytest.param((IDS["health"], "-m", "not slow"), "login health", id="mark-keeps-a-stage-out"),
+        pytest.param((IDS["read"], "--sw"), "login create health read delete", id="stepwise"),
+    ],
+)
+def test_a_node_id_runs_the_stages_before_it(run_scenario, args, ran):
+    """It narrows the collection itself, so no selection hook sees the stages
+    it leaves out, and pytest has not counted them as collected."""
+    result = run_scenario(MARKED, args=("-v", *args))
+    names = ran.split()
+    assert outcomes(result) == [f"{name} PASSED" for name in names]
+    result.assert_outcomes(passed=len(names), deselected=0)
+    result.stdout.fnmatch_lines([f"collecting ... collected {len(names)} item{'s' if len(names) > 1 else ''}"])
+
+
+CREATE_MARKER = """
+import pytest
+
+def pytest_collection_modifyitems(items):
+    for item in items:
+        if item.name.endswith("create"):
+            item.add_marker(pytest.mark.{mark})
+"""
+
+
+def test_a_mark_a_conftest_adds_keeps_a_stage_out(pytester, run_scenario):
+    """Also one the node id left out, which the hook must see to mark it."""
+    pytester.syspathinsert()
+    pytester.makepyfile(marker=CREATE_MARKER.format(mark="slow"))
+    result = run_scenario(orders(), args=("-v", "-p", "marker", "-m", "not slow", IDS["health"]))
+    assert outcomes(result) == ["login PASSED", "health PASSED"]
+
+
+def test_a_skip_a_conftest_adds_reaches_an_added_stage(pytester, run_scenario):
+    pytester.syspathinsert()
+    pytester.makepyfile(marker=CREATE_MARKER.format(mark="skip"))
+    result = run_scenario(orders(), args=("-v", "-p", "marker", IDS["health"]))
+    assert outcomes(result)[:3] == ["login PASSED", "create SKIPPED", "health PASSED"]
+
+
+@pytest.mark.parametrize("args", [(IDS["read"],), (IDS["read"], "--sw"), ("-k", "read")], ids=["node-id", "stepwise", "keyword"])
+def test_every_item_is_announced_once(pytester, run_scenario, args):
+    """A plugin that prepares each item in ``pytest_itemcollected`` gets the
+    added ones too, before any hook that selects or sorts."""
+    pytester.syspathinsert()
+    pytester.makepyfile(announced="def pytest_itemcollected(item):\n    print('announced', item.name)\n")
+    result = run_scenario(orders(), args=("-s", "-p", "announced", *args))
+    assert sorted(line for line in result.outlines if line.startswith("announced")) == [f"announced test {i} - {name}" for i, name in enumerate(IDS)]
+
+
+def test_a_file_collected_twice_runs_twice(run_scenario):
+    """Two complete runs, neither with a stage or a save of the other."""
+    result = run_scenario(orders(), args=("-v", "--keep-duplicates", "test_inline.http.json", IDS["read"]))
+    assert outcomes(result) == ALL + ALL
 
 
 @pytest.mark.parametrize("option", ["--lf", "--sw"])
@@ -143,7 +207,8 @@ def test_the_setting_off(run_scenario):
 
 @pytest.mark.slow
 @pytest.mark.parametrize("dist", ["loadgroup", "loadscope"])
-def test_workers_run_the_completed_chain(run_scenario, dist):
+@pytest.mark.parametrize("args", [("-k", "read"), (IDS["read"],)], ids=["keyword", "node-id"])
+def test_workers_run_the_completed_chain(run_scenario, dist, args):
     """Every worker completes it the same way, and it stays on one of them."""
-    result = run_scenario(orders(), args=("-n", "2", "--dist", dist, "-k", "read"), subprocess=True)
+    result = run_scenario(orders(), args=("-n", "2", "--dist", dist, *args), subprocess=True)
     result.assert_outcomes(passed=5)

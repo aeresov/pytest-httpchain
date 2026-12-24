@@ -46,6 +46,8 @@ class Selection:
     def __init__(self, config: pytest.Config) -> None:
         self._config = config
         self._narrowed = False
+        self._counted: set[int] = set()
+        self._shown: dict[int, pytest.Item] = {}
         self._left_out: list[str] = []
         self.positions: dict[int, int] = {}
         """Every scenario item's place in collection order, by ``id(item)``:
@@ -61,9 +63,35 @@ class Selection:
             item.stash[_SCENARIO] = scenario
             self.positions[id(item)] = len(self.positions)
 
+    def collected(self, item: pytest.Item) -> None:
+        """pytest has collected ``item``, and counts it."""
+        self._counted.add(id(item))
+
+    def show_left_out(self, items: list[pytest.Item]) -> None:
+        """Put into ``items`` the siblings a picked stage may need that a node
+        id left out, for the other plugins' ``pytest_collection_modifyitems``.
+
+        A node id narrows the collection itself, so those hooks would never
+        see them: a mark a conftest adds, to skip a stage or for ``-m``, would
+        not reach one put back later. Not under ``--sw``, which counts the
+        items and works by their position.
+        """
+        if self._config.getoption("stepwise", False):
+            return
+        for chain in self._chains(items):
+            last = max(stage_index(item) for item in chain.picked)
+            if len({stage_index(item) for item in chain.picked}) <= last:
+                picked = {id(item) for item in chain.picked}
+                self._shown.update((id(item), item) for stage in chain.stages.values() for item in stage if id(item) not in picked)
+        for item in self._shown.values():
+            self._announce(item)
+        items.extend(self._shown.values())
+
     def hide_again(self, items: list[pytest.Item]) -> None:
-        """Called once every selection hook has run without refusing its
-        options. `complete` is called even when one did."""
+        """Take what `show_left_out` put into ``items`` out again: it is no
+        part of the selection. Called once every other hook has run without
+        refusing its options; `complete` is called even when one did."""
+        items[:] = [item for item in items if id(item) not in self._shown]
         self._narrowed = True
 
     def complete(self, items: list[pytest.Item]) -> None:
@@ -76,8 +104,9 @@ class Selection:
             return
         for chain in self._chains(items):
             self._complete_chain(chain)
-        self._count_as_selected()
-        items.extend(item for item, _ in self.added)
+        added = [item for item, _ in self.added]
+        self._count_as_selected(added)
+        items.extend(added)
 
     def warn_on_left_out(self) -> None:
         """Warn of each chain that runs without an earlier stage, since an
@@ -132,14 +161,31 @@ class Selection:
         option = self._config.getoption
         return left_out_by(item, keyword=option("keyword", ""), markexpr=option("markexpr", ""), deselect=option("deselect", None) or ())
 
-    def _count_as_selected(self) -> None:
-        """Take the added items out of the terminal's deselected ones, where
-        the option that dropped them has put them."""
+    def _announce(self, item: pytest.Item) -> None:
+        """Give the plugins an item pytest has not collected, as pytest gives
+        them each it does."""
+        item.ihook.pytest_itemcollected(item=item)
+        self._counted.discard(id(item))
+
+    def _count_as_selected(self, added: list[pytest.Item]) -> None:
+        """Have pytest's totals count the ``added`` items as collected and
+        selected, and those only shown to the other plugins not at all."""
+        uncounted: dict[str, list[pytest.Item]] = {}
+        for item in added:
+            if id(item) not in self._counted:
+                if id(item) not in self._shown:
+                    self._announce(item)
+                uncounted.setdefault(scenario_nodeid(item), []).append(item)
+        for nodeid, items in uncounted.items():
+            # What raises the terminal's count of collected items.
+            self._config.hook.pytest_collectreport(report=pytest.CollectReport(nodeid, "passed", None, [*items]))
+
         reporter = self._config.pluginmanager.get_plugin("terminalreporter")
         if reporter is None or "deselected" not in reporter.stats:
             return
-        added = {id(item) for item, _ in self.added}
-        if deselected := [item for item in reporter.stats["deselected"] if id(item) not in added]:
+        # The option that dropped an item has put it there.
+        selected = {id(item) for item in added} | self._shown.keys()
+        if deselected := [item for item in reporter.stats["deselected"] if id(item) not in selected]:
             reporter.stats["deselected"] = deselected
         else:
             del reporter.stats["deselected"]
