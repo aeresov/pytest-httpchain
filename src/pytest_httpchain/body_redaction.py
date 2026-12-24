@@ -32,7 +32,6 @@ import codecs
 import email
 import email.message
 import email.utils
-import itertools
 import json
 import re
 from collections.abc import Collection, Iterable, Iterator
@@ -204,31 +203,55 @@ class ByStart:
     def __init__(self, texts: Collection[str], least: int) -> None:
         self._least = least
         self._starts = {text[:least] for text in texts}
-        by_head: dict[int, dict[str, set[int]]] = {}
+        # The lengths by the start, and how those of each length end.
+        by_head: dict[int, dict[str, dict[int, set[str]]]] = {}
         for text in texts:
             head = next((head for head in _HEADS if head <= len(text)), least)
-            by_head.setdefault(head, {}).setdefault(text[:head], set()).add(len(text))
-        self._levels = [(head, {start: sorted(sizes, reverse=True) for start, sizes in by_head[head].items()}) for head in sorted(by_head, reverse=True)]
+            by_head.setdefault(head, {}).setdefault(text[:head], {}).setdefault(len(text), set()).add(text[-least:])
+        self._levels = [(head, {start: sorted(sizes.items(), reverse=True) for start, sizes in by_head[head].items()}) for head in sorted(by_head, reverse=True)]
 
     def sizes(self, text: str, at: int) -> Iterable[int]:
         """The lengths of those that may stand ``at`` a place of ``text``, the
-        longest first."""
+        longest first. How each ends is looked at too: in a run of one letter,
+        a long one that is such a run starts everywhere."""
         if text[at : at + self._least] not in self._starts:
             return ()
-        return itertools.chain.from_iterable(sizes.get(text[at : at + head], ()) for head, sizes in self._levels)
+        return (size for head, sizes in self._levels for size, ends in sizes.get(text[at : at + head], ()) if text[at + size - self._least : at + size] in ends)
+
+
+# A text that JSON and `repr()` write as it is.
+_PLAIN = re.compile(r"[ !#-&(-\[\]-~]*")
+
+
+def writings(text: str, *, quoted: bool = False) -> set[str]:
+    """How a sentence may write ``text``: as it is, or as JSON or `repr()`
+    does; and with ``quoted``, how what quotes the sentence writes that."""
+    if _PLAIN.fullmatch(text):
+        return {text}
+    ways = {text, json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1], repr(text)[1:-1]}
+    if quoted:
+        ways |= {again for way in ways for again in (json.dumps(way)[1:-1], json.dumps(way, ensure_ascii=False)[1:-1], *represented(way))}
+    return ways
+
+
+def represented(part: str) -> tuple[str, str]:
+    """``part`` of a longer text as ``repr()`` of that writes it, and of its
+    bytes. The quote is what a JSON body always holds: with it, ``repr()``
+    writes the text between single ones."""
+    return repr('"' + part)[2:-1], repr(b'"' + part.encode("utf-8", "replace"))[3:-1]
 
 
 class Repeated:
-    """Hidden ``values``, as text, looked for where a sentence quotes one. Not
-    where it stands without quotes: it is as likely a word of its own, or
-    another field's equal value."""
+    """Hidden ``values``, as text, looked for where a sentence quotes one, or
+    with ``quoted``, what quotes such a sentence. Not where it stands without
+    quotes: it is as likely a word of its own, or another field's equal
+    value."""
 
-    def __init__(self, values: Iterable[str]) -> None:
-        # How a sentence writes each: as it is, or as JSON or `repr()` does.
+    def __init__(self, values: Iterable[str], *, quoted: bool = False) -> None:
         self._written: set[str] = set()
         for text in {unquoted(value) for value in values}:
             if len(text) >= _MIN_REPEATED and not is_boolean_text(text):
-                self._written |= {text, json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1], repr(text)[1:-1]}
+                self._written |= writings(text, quoted=quoted)
         self._by_start = ByStart(self._written, _MIN_REPEATED)
 
     def __bool__(self) -> bool:
@@ -274,7 +297,7 @@ def unquoted(value: str) -> str:
     return value[1:-1] if len(value) > 2 and value[0] == value[-1] and value[0] in "\"'" else value
 
 
-def _text_of(value: Any) -> str:
+def text_of(value: Any) -> str:
     """A string or a number as a sentence quotes it, any other value as none."""
     if isinstance(value, str):
         return value
@@ -322,7 +345,7 @@ def _walked(holder: list[Any], redaction: Redaction, shared: bool, borrowed: set
                 shown = _shown_scalar(member, name, excused, in_list=not is_object, redaction=redaction)
                 if shown is REDACTED:
                     if name.borrowed:
-                        borrowed.add(_text_of(member))
+                        borrowed.add(text_of(member))
                 elif repeated is not None and not name.shown and isinstance(shown, str) and (hidden := repeated.hidden_in(shown)) != shown:
                     shown = hidden
                 if shown is not member:

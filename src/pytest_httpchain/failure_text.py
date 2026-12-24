@@ -19,14 +19,27 @@ import functools
 import itertools
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Any, NamedTuple, Self
 
 import httpx
 import jmespath
 import jsonschema
 
-from pytest_httpchain.body_redaction import BodyCopy, ByStart, Repeated, copy_body, in_quotes, redacted_value, shown_parts, split_multipart, unquoted
+from pytest_httpchain.body_redaction import (
+    BodyCopy,
+    ByStart,
+    Repeated,
+    copy_body,
+    in_quotes,
+    redacted_value,
+    represented,
+    shown_parts,
+    split_multipart,
+    text_of,
+    unquoted,
+    writings,
+)
 from pytest_httpchain.redaction import REDACTED, SHOWN_BYTES, URL_HEADERS, Redaction, cut, shown_bytes
 from pytest_httpchain.utils import request_content, response_text
 from pytest_httpchain.wire_codec import ResponseCodec, selected_codec, unpack_msgpack
@@ -158,31 +171,28 @@ def _hidden_whole(shown: str) -> bool:
     return shown.strip("\"'\\") == REDACTED
 
 
-class _Search:
-    """What to look for in a text that may quote a body, and what each shows
-    as: whole bodies, then the values hidden in them as a text may write
-    them."""
+class _Values:
+    """Hidden values to look for in a text, and what else is not to be shown
+    as it is, each in the ways a text may write it, with what it shows as."""
 
-    def __init__(self, text: str) -> None:
-        self._text = text
-        self._whole: dict[str, str] = {}
+    def __init__(self) -> None:
         self._forms: dict[str, str] = {}
         self._numbers: set[str] = set()
         self._secrets: set[str] = set()
 
-    def may_hold(self, size: int) -> bool:
-        """Whether the text is long enough to quote ``size`` bytes: a
-        character is four at most."""
-        return size <= 4 * len(self._text)
+    @classmethod
+    def of(cls, many: Iterable[Self]) -> Self:
+        """All that ``many`` look for."""
+        merged = cls()
+        for values in many:
+            merged._numbers |= values._numbers
+            merged._secrets |= values._secrets
+            for form, shown in values._forms.items():
+                merged.form(form, shown)
+        return merged
 
-    def body(self, copy: BodyCopy, content: bytes, encoding: str) -> None:
-        """A body and its copy: whole, as text and as ``repr()`` writes that
-        or the bytes, and each value the copy hides."""
-        if not copy.changes:
-            return
-        if self.may_hold(len(content)):
-            real, shown = content.decode(encoding, "replace"), copy.content.decode(encoding, "replace")
-            self._whole |= {real: shown, repr(real): repr(shown), repr(content): repr(copy.content)}
+    def body(self, copy: BodyCopy) -> None:
+        """What the copy of a body hides."""
         for value, shown in copy.changes:
             self.value(value, shown)
         for written, shown in copy.written:
@@ -193,10 +203,6 @@ class _Search:
         quotes, whichever they are where it is hidden whole, and a long one
         without them too."""
         if isinstance(value, str):
-            if shown == REDACTED:
-                self._secrets.add(value)
-                if (inner := unquoted(value)) != value:
-                    self.value(inner)
             for quoted, quoted_shown in (
                 (json.dumps(value), json.dumps(shown)),
                 (json.dumps(value, ensure_ascii=False), json.dumps(shown, ensure_ascii=False)),
@@ -205,7 +211,14 @@ class _Search:
                 self.form(quoted, quoted_shown)
                 if len(value) >= _MIN_BARE:
                     self.form(quoted[1:-1], quoted_shown[1:-1])
-            if len(value) >= _MIN_BARE:
+            if shown == REDACTED:
+                self._secrets.add(value)
+                if (inner := unquoted(value)) != value:
+                    self.value(inner)
+                if len(value) >= _MIN_BARE:
+                    for way in writings(value, quoted=True):
+                        self.form(way, REDACTED)
+            elif len(value) >= _MIN_BARE:
                 self.form(value, shown)
         elif isinstance(value, bytes):
             self.form(shown_bytes(value), REDACTED)
@@ -221,11 +234,8 @@ class _Search:
             ways.append((written.strip('"'), shown.strip('"')))
         for way, way_shown in ways:
             self.form(way, way_shown)
-            # Inside the repr() of a longer text, or of its bytes. The quote
-            # is what a JSON body always holds: with it, repr() writes the
-            # text between single ones.
-            self.form(repr('"' + way)[2:-1], repr('"' + way_shown)[2:-1])
-            self.form(repr(b'"' + way.encode("utf-8", "replace"))[3:-1], repr(b'"' + way_shown.encode("utf-8", "replace"))[3:-1])
+            for form, form_shown in zip(represented(way), represented(way_shown), strict=True):
+                self.form(form, form_shown)
 
     def form(self, form: str, shown: str) -> None:
         """Look for ``form``, to show as ``shown``. Of two ways to show it,
@@ -233,21 +243,83 @@ class _Search:
         if len(form) >= _MIN_FORM and len(shown) <= len(self._forms.get(form, shown)):
             self._forms[form] = shown
 
+    def hidden_in(self, text: str) -> str:
+        """``text`` as it may be shown. What is put in for a string hidden in
+        part is looked through too: it may hold what another body, a header or
+        a URL hides."""
+        return self._numbers_hidden(self._quoted.hidden_in(self._replaced(text)))
+
+    @functools.cached_property
+    def _replaced(self) -> Callable[[str], str]:
+        again = replacer(self._forms)
+        return replacer(self._forms, lambda shown: shown if _hidden_whole(shown) else again(shown))
+
+    @functools.cached_property
+    def _quoted(self) -> Repeated:
+        return Repeated(self._secrets, quoted=True)
+
+    def _numbers_hidden(self, text: str) -> str:
+        return _NUMBER.sub(lambda found: REDACTED if found[0] in self._numbers else found[0], text) if self._numbers else text
+
+
+class _Search:
+    """A text that may quote whole bodies and what they, or anything else,
+    hide."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        # What headers and URLs hide, and what each body does.
+        self.others = _Values()
+        self._bodies: list[_Values] = [self.others]
+        # Each body the text may hold as that writes it, as it shows, and
+        # what it hides.
+        self._whole: dict[str, tuple[str, _Values]] = {}
+
+    def may_hold(self, size: int) -> bool:
+        """Whether the text is long enough to quote ``size`` bytes: a
+        character is four at most."""
+        return size <= 4 * len(self._text)
+
+    def body(self, copy: BodyCopy, content: bytes, encoding: str) -> None:
+        """A body and its copy: whole, as text and as ``repr()`` writes that
+        or the bytes, and each value the copy hides."""
+        if not copy.changes:
+            return
+        values = _Values()
+        if self.may_hold(len(content)):
+            real, shown = content.decode(encoding, "replace"), copy.content.decode(encoding, "replace")
+            if self._whole.get(real, ("",))[0] == shown:
+                return  # An echo, or what a redirect had sent again.
+            self._whole |= {real: (shown, values), repr(real): (repr(shown), values), repr(content): (repr(copy.content), values)}
+        values.body(copy)
+        self._bodies.append(values)
+
     def shown(self) -> str:
-        """The text, with what was looked for replaced: whole bodies first,
-        then values. What is put in for a body, or for a string hidden in part,
-        is searched for the values too: it is judged by its own names, and may
-        repeat what another body, a header or a URL hides."""
-        text = self._text
+        """The text, with what was looked for replaced. A body it quotes whole
+        shows as its copy does, where each value was judged by its own name: it
+        is looked through for what the others hide alone."""
+        pieces: list[tuple[str, _Values | None]] = [(self._text, None)]
         # Not with `replacer`, which would slice a whole body off the text
         # at every place that starts like one.
-        for real, shown in sorted(self._whole.items(), key=lambda pair: len(pair[0]), reverse=True):
-            text = text.replace(real, shown)
-        if self._forms:
-            again = replacer(self._forms)
-            text = replacer(self._forms, lambda shown: shown if _hidden_whole(shown) else again(shown))(text)
-        text = Repeated(self._secrets).hidden_in(text)
-        return _NUMBER.sub(lambda found: REDACTED if found[0] in self._numbers else found[0], text) if self._numbers else text
+        for real, (shown, values) in sorted(self._whole.items(), key=lambda item: len(item[0]), reverse=True):
+            pieces = [split for piece in pieces for split in ([piece] if piece[1] else _split(piece[0], real, shown, values))]
+        looked_for: dict[int, _Values] = {}
+        for _, own in pieces:
+            if id(own) not in looked_for:
+                looked_for[id(own)] = _Values.of(values for values in self._bodies if values is not own)
+        return "".join(looked_for[id(own)].hidden_in(piece) for piece, own in pieces)
+
+
+def _split(text: str, real: str, shown: str, values: _Values) -> Iterator[tuple[str, _Values | None]]:
+    """``text`` around each ``real``, and ``shown`` in its place with what is
+    hidden there. No empty text."""
+    first, *rest = text.split(real)
+    if first:
+        yield first, None
+    for piece in rest:
+        yield shown, values
+        if piece:
+            yield piece, None
 
 
 # The schema rules whose sentence, as jsonschema words it, quotes nothing but
@@ -326,21 +398,32 @@ class BodyView:
         be shown).
 
         The scenario holds it, so hiding too much costs little: it is hidden
-        whole where the value found is, in any part, but for a sentence that
-        quotes a secret (`_sentence_expected`), and where the expression names
-        a secret and found none, neither a text nor a number that would show it
-        to be harmless (``errors.password``). Else its own names judge it."""
+        whole where the value found is, in any part, but for sentences that
+        quote a secret (`_sentences`), and where the expression names a secret
+        and found none, neither a text nor a number that would show it to be
+        harmless (``errors.password``). Else its own names judge it, and each
+        text in it is searched for what the body hides."""
         if not self._redaction.message_keys or _hides_nothing(expected):
             return expected
         harmless = (isinstance(actual, str) and actual != "") or (isinstance(actual, int | float) and not isinstance(actual, bool))
-        if found.hidden:
-            if not (isinstance(expected, str) and isinstance(actual, str)):
-                return REDACTED
-            expected = _sentence_expected(expected, actual, found.value)
-        elif not harmless and self._names_secret(expression):
+        found_sentences = _sentences(actual, found.value) if found.hidden else _Sentences()
+        if found_sentences is None or (not found.hidden and not harmless and self._names_secret(expression)):
             return REDACTED
+        if self.hides:
+            expected = _each(expected, lambda value: found_sentences.expected(value, self._hidden.hidden_in))
         copy = self._redaction.message(expected) if self._response is None else redacted_value(expected, self._redaction)
         return compared(expected, copy).value
+
+    @functools.cached_property
+    def _hidden(self) -> _Values:
+        """What the body, or the message, hides."""
+        values = _Values()
+        if self._response is None:
+            for secret in self._redaction.message_secrets((self._message,)):
+                values.value(secret)
+        else:
+            values.body(self._body_copy)
+        return values
 
     def schema_violation(self, error: jsonschema.ValidationError) -> str | None:
         """How the body fails its schema, in the plugin's words: the rule, the
@@ -385,38 +468,40 @@ class BodyView:
         search = _Search(text)
         if self._response is None:
             for secret in self._redaction.message_secrets((self._message, *self._others)):
-                search.value(secret)
+                search.others.value(secret)
             return search.shown()
         for response in (*self._response.history, self._response):
-            self._search_headers(response.headers, search)
+            self._search_headers(response.headers, search.others)
             try:
                 request = response.request
             except RuntimeError:
                 continue  # built by hand: it answers none
-            self._search_headers(request.headers, search)
+            self._search_headers(request.headers, search.others)
             self._search_request(request, search)
-            if (shown := self._redaction.url(request.url)) != (url := str(request.url)):
-                search.form(url, shown)
+            # Its `repr()` has no password: httpx writes ``[secure]``.
+            for url in (str(request.url), repr(request.url)[len("URL('") : -len("')")]):
+                if (shown := self._redaction.url(url)) != url:
+                    search.others.form(url, shown)
         search.body(self._body_copy, self._response.content, self._response.encoding or "utf-8")
         return search.shown()
 
-    def _search_headers(self, headers: httpx.Headers, search: _Search) -> None:
+    def _search_headers(self, headers: httpx.Headers, values: _Values) -> None:
         for name, value in headers.multi_items():
             if (shown := self._redaction.header(name, value)) == value:
                 continue
             if name in URL_HEADERS:
-                search.form(value, shown)
+                values.form(value, shown)
                 continue
-            search.value(value, shown)
+            values.value(value, shown)
             # And what a function takes out of it. A short cookie is left:
             # many a one is a plain word (``theme=dark``), which hiding would
             # take out of any text that quotes it.
             if name in ("cookie", "set-cookie"):
                 for pair in value.split(";") if name == "cookie" else [value.partition(";")[0]]:
                     if len(cookie := pair.partition("=")[2].strip()) >= _MIN_BARE:
-                        search.value(cookie)
+                        values.value(cookie)
             else:
-                search.value(value.partition(" ")[2])  # after ``Bearer``
+                values.value(value.partition(" ")[2])  # after ``Bearer``
 
     def _search_request(self, request: httpx.Request, search: _Search) -> None:
         content, content_type = request_content(request), request.headers.get("content-type", "")
@@ -429,9 +514,9 @@ class BodyView:
                 if search.may_hold(part.end - part.start) and (shown := multipart.shown(part)) is not None:
                     real = content[part.start : part.end]
                     try:
-                        search.value(real.decode(), shown)
+                        search.others.value(real.decode(), shown)
                     except UnicodeDecodeError:
-                        search.value(real, shown)
+                        search.others.value(real, shown)
             return
         search.body(copy_body(content, content_type, self._redaction), content, "utf-8")
 
@@ -476,21 +561,67 @@ class BodyView:
         return False
 
 
-def _sentence_expected(expected: str, actual: str, shown: str) -> str:
-    """What may be shown of a text wanted where ``actual`` was found, which
-    shows as ``shown``. Where all that hides is what a sentence quotes, as one
-    about a refused password does, what is wanted says more than the marker
-    would: it is hidden as far as it quotes the same, or has another value in
-    that place of the same sentence."""
-    pieces = shown.split(REDACTED)
-    if not all(in_quotes(before, after) for before, after in itertools.pairwise(pieces)):
-        return REDACTED
-    cuts = shown_parts(actual, shown)
-    secrets = [actual[start:end] for start, end in zip(cuts[1:-1:2], cuts[2:-1:2], strict=True)]
-    hidden = Repeated(secrets).hidden_in(expected)
-    if any(secret in hidden or expected in secret for secret in secrets):
-        return REDACTED
-    return shown if _fits(shown, expected) else hidden
+class _Sentences(NamedTuple):
+    """Sentences an expression found that quote a secret, as one about a
+    refused password does: as they show, and the secrets."""
+
+    shown: tuple[str, ...] = ()
+    secrets: frozenset[str] = frozenset()
+
+    def expected(self, value: Any, hidden_in: Callable[[str], str]) -> Any:
+        """What may be shown of a value wanted where these were found. It says
+        more than the marker would: a text is hidden as far as ``hidden_in``
+        hides it, or has another value in the secret's place of a same
+        sentence, and whole where it is a secret or has one without quotes."""
+        if not isinstance(value, str):
+            return REDACTED if text_of(value) in self.secrets else value
+        if not value:
+            return value
+        hidden = hidden_in(value)
+        if any(secret in hidden or value in secret for secret in self.secrets):
+            return REDACTED
+        return next((sentence for sentence in self.shown if _fits(sentence, value)), hidden)
+
+
+def _sentences(actual: Any, shown: Any) -> _Sentences | None:
+    """The sentences in a value found, which shows as ``shown``, where all it
+    hides is what they quote. Else None."""
+    sentences: list[str] = []
+    secrets: set[str] = set()
+    seen: set[tuple[int, int]] = set()
+    pending: list[tuple[Any, Any]] = [(actual, shown)]
+    while pending:
+        real, copy = pending.pop()
+        if isinstance(copy, Mapping | list):
+            if (pair := (id(real), id(copy))) not in seen:
+                seen.add(pair)
+                pending.extend((real[key], copy[key]) for key in (copy if isinstance(copy, Mapping) else range(len(copy))))
+        elif isinstance(copy, str) and (not isinstance(real, str) or copy != real):
+            pieces = copy.split(REDACTED)
+            if not isinstance(real, str) or not all(in_quotes(before, after) for before, after in itertools.pairwise(pieces)):
+                return None
+            cuts = shown_parts(real, copy)
+            secrets.update(real[start:end] for start, end in zip(cuts[1:-1:2], cuts[2:-1:2], strict=True))
+            sentences.append(copy)
+    return _Sentences(tuple(sentences), frozenset(secrets))
+
+
+def _each(value: Any, change: Callable[[Any], Any]) -> Any:
+    """``value`` with each value in it that is no container changed, at any
+    depth: a copy."""
+    holder: list[Any] = [None]
+    made: dict[int, Any] = {}
+    pending: list[tuple[Any, Any, Any]] = [(holder, 0, value)]
+    while pending:
+        into, slot, value = pending.pop()
+        if not isinstance(value, Mapping | list | tuple):
+            into[slot] = change(value)
+            continue
+        if id(value) not in made:
+            made[id(value)] = dict.fromkeys(value) if isinstance(value, Mapping) else [None] * len(value)
+            pending.extend((made[id(value)], key, value[key]) for key in (value if isinstance(value, Mapping) else range(len(value))))
+        into[slot] = made[id(value)]
+    return holder[0]
 
 
 def json_type(value: Any) -> str:

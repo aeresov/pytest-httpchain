@@ -143,6 +143,7 @@ def _exception_text(text: str, response: httpx.Response = _TOKENS) -> str:
         pytest.param("got 4711.5, 1.4711, x4711, 1234", "got 4711.5, 1.4711, x4711, 1234", id="other-numbers"),
         pytest.param("sent user=u&password=p1", f"sent user=u&password={R}", id="request-body"),
         pytest.param("POST https://x.test/login?token=q-secret", f"POST https://x.test/login?token={R}", id="request-url"),
+        pytest.param(repr(_LOGIN.url), f"URL('https://x.test/login?token={R}')", id="repr-of-the-url"),
         pytest.param("no secret in here", "no secret in here", id="nothing"),
         pytest.param("", "", id="empty"),
     ],
@@ -241,6 +242,49 @@ def test_exception_text_of_a_body_that_repeats_the_request(quoted):
     assert "p1-x" not in shown
 
 
+def test_exception_text_of_a_url_with_a_password():
+    """httpx writes ``[secure]`` in its place, in the ``repr()`` of one."""
+    request = httpx.Request("GET", "https://ann:p1@x.test/u?token=q-secret")
+    shown = _exception_text(f"{request.url!r} {request.url}", httpx.Response(400, request=request))
+    assert shown == f"URL('https://ann:{R}@x.test/u?token={R}') https://ann:{R}@x.test/u?token={R}"
+
+
+@pytest.mark.parametrize("quoted", [str, repr, lambda text: repr(text.encode())], ids=["text", "repr", "repr-of-bytes"])
+def test_exception_text_of_a_whole_body_shows_it_as_the_report_does(quoted):
+    """Its own names judged each value, a harmless one that equals a secret
+    of the same body included."""
+    body = '{"hits": {"total": 10000, "took": "s3cret-as-well-1"}, "token": 10000, "password": "s3cret-as-well-1"}'
+    copy = f'{{"hits": {{"total": 10000, "took": "s3cret-as-well-1"}}, "token": "{R}", "password": "{R}"}}'
+    request = httpx.Request("POST", "https://x.test/", content=body.encode(), headers={"content-type": "application/json"})
+    # An echo: twice the same body, none of which hides anything of the other.
+    assert _exception_text(quoted(body), httpx.Response(400, text=body, request=request)) == quoted(copy)
+    assert _exception_text(quoted(body), httpx.Response(400, request=request)) == quoted(copy)
+    # Another body's secret is looked for in it.
+    other = httpx.Request("POST", "https://x.test/", json={"password": "s3cret-as-well-1"})
+    assert _exception_text(quoted(body), httpx.Response(400, text=body, request=other)) == quoted(copy).replace("s3cret-as-well-1", R)
+
+
+def test_exception_text_of_a_body_with_a_name_an_entry_shows():
+    request = httpx.Request("POST", "https://x.test/", json={"password": "p1-x", "confirm_password": "p1-x"})
+    view = BodyView.of_response(httpx.Response(400, request=request), Redaction(message_keys=["!password"]))
+    assert view.exception_text(request.content.decode()) == f'{{"password":"p1-x","confirm_password":"{R}"}}'
+
+
+@pytest.mark.parametrize("ascii_only", [True, False])
+@pytest.mark.parametrize(
+    "quoted",
+    [str, repr, lambda text: repr(text.encode()), json.dumps, lambda text: json.dumps(text, ensure_ascii=False)],
+    ids=["text", "repr", "repr-of-bytes", "json", "json-letters"],
+)
+@pytest.mark.parametrize("secret", ["p\u00e4ssw0rd", 'P@ss"w0', "p4ss\\wd", "pa\u20acs\U0001f511w1", "tw\u00e4lve-chars-x", 'tw"lve-chars-\\x'])
+def test_exception_text_of_a_secret_that_is_escaped_twice(secret, quoted, ascii_only):
+    """By the body, which has it in a sentence, and by what quotes the body."""
+    request = httpx.Request("POST", "https://x.test/", json={"password": secret})
+    for sentence in ("'{}' is not valid", *(["{} is not valid"] if len(secret) >= 12 else [])):
+        body = json.dumps({"detail": sentence.format(secret)}, ensure_ascii=ascii_only)
+        assert _exception_text(quoted(body), httpx.Response(400, text=body, request=request)) == quoted(json.dumps({"detail": sentence.format(R)}))
+
+
 @pytest.mark.parametrize("quoted", [str, repr, lambda text: repr(text.encode()), json.dumps], ids=["text", "repr", "repr-of-bytes", "json"])
 @pytest.mark.parametrize("quotes", ['""', "''", "``", "()"])
 def test_exception_text_of_a_body_cut_after_the_secret(quotes, quoted):
@@ -254,7 +298,8 @@ def test_exception_text_of_a_body_cut_after_the_secret(quotes, quoted):
     assert "is not xxx" in shown
 
 
-_REFUSAL = {"path": "password", "value": "p1-x", "message": "Path `password` (`p1-x`, length 4) is too short.", "otp": "s3cret", "next": "https://x.test/?token=t1"}
+_REFUSAL: dict[str, Any] = {"path": "password", "value": "p1-x", "message": "Path `password` (`p1-x`, length 4) is too short.", "otp": "s3cret", "next": "https://x.test/?token=t1"}
+_REFUSAL |= {"id": 3, "oldPassword": "old-pass9", "session_token": 47110, "also": {"field": "otp", "value": 73519}, "code": "code '73519' is wrong"}
 
 
 @pytest.mark.parametrize(
@@ -266,7 +311,17 @@ _REFUSAL = {"path": "password", "value": "p1-x", "message": "Path `password` (`p
         pytest.param("message", "https://x.test/?token=t2", f"https://x.test/?token={R}", id="a-secret-of-its-own"),
         pytest.param("message", "p1-x is too short", R, id="that-has-it-without-quotes"),
         pytest.param("message", "1-x", R, id="part-of-it"),
-        pytest.param("message", ["Path"], R, id="a-list"),
+        pytest.param("message", ["Path", "p1-x", 5, None, ""], ["Path", R, 5, None, ""], id="a-list"),
+        pytest.param("[message]", ["`password` is required"], ["`password` is required"], id="in-a-list"),
+        pytest.param("[message]", {"a": ["got `p1-x`"], "b": 4}, {"a": [f"got `{R}`"], "b": 4}, id="in-an-object"),
+        pytest.param("[message, otp]", ["`password` is required", "x"], R, id="in-a-list-with-a-secret"),
+        pytest.param("{a: message, b: otp}", {"a": "`password` is required", "b": "x"}, R, id="in-an-object-with-a-secret"),
+        # What another part of the body hides.
+        pytest.param("message", "'old-pass9' is not your password", f"'{R}' is not your password", id="that-quotes-another"),
+        pytest.param("id", "'old-pass9' is not your password", f"'{R}' is not your password", id="where-nothing-is-hidden"),
+        pytest.param("id", 47110, 47110, id="a-harmless-number-that-is-one-elsewhere"),
+        pytest.param("code", 73519, R, id="the-number-a-sentence-quotes"),
+        pytest.param("code", 10**5000, 10**5000, id="a-number-too-long-to-write"),
         pytest.param("next", "https://x.test/?token=t2", R, id="a-url-hidden-in-part"),
         pytest.param("join('-', [otp, 'admin'])", "other-user", R, id="made-of-a-secret"),
         pytest.param("""join('', ['"', otp, '-admin'])""", "other-user", R, id="made-of-a-secret-and-a-quote"),
@@ -279,6 +334,21 @@ def test_expected_of_a_sentence_that_quotes_a_secret(expression, expected, shown
     view = BodyView.of_response(httpx.Response(200, json=_REFUSAL), DEFAULT_REDACTION)
     actual = jmespath.search(expression, _REFUSAL)
     assert view.expected(expression, expected, actual, view.found(expression, actual)) == shown
+
+
+def test_expected_of_a_message():
+    message = {"password": "p1-x", "note": "n", "next": "https://x.test/?token=t1"}
+    view = BodyView.of_message(message, DEFAULT_REDACTION)
+    assert view.expected("note", "got 'p1-x'", "n", view.found("note", "n")) == f"got '{R}'"
+    # One that holds itself ends too, on either side.
+    message["self"] = message
+    view = BodyView.of_message(message, DEFAULT_REDACTION)
+    wanted: list[Any] = ["got 'p1-x'"]
+    wanted.append(wanted)
+    shown = view.expected("note", wanted, "n", view.found("note", "n"))
+    assert shown[0] == f"got '{R}'"
+    assert shown[1] is shown
+    assert view.expected("@", wanted, message, view.found("@", message)) == R
 
 
 def test_exception_text_of_a_value_in_quotes_of_its_own():
@@ -380,7 +450,13 @@ def _audit_log() -> tuple[bytes, str, str]:
     return json.dumps(body).encode(), repr(body), "yyyyy"
 
 
-@pytest.mark.parametrize("made", [_tokens, _codes, _refusals, _audit_log])
+def _one_letter() -> tuple[bytes, str, str]:
+    """What a test of a length sends, and a field one shorter."""
+    body = {"password": "a" * 400_000, "bio": "a" * 399_999, "error": "bio is too long"}
+    return json.dumps(body).encode(), str(body), " '" + "a" * 400_000
+
+
+@pytest.mark.parametrize("made", [_tokens, _codes, _refusals, _audit_log, _one_letter])
 def test_search_does_not_grow_with_the_secrets(made):
     """One pass over the text, not one for each secret: that took 28 s."""
     content, text, secret = made()

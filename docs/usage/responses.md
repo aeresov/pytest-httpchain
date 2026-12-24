@@ -332,7 +332,8 @@ JMESPath 'has_password' doesn't match: expected true, got false
 ```
 
 Where a server's sentence [quotes the password](../getting-started.md#secrets-in-reports)
-it refused, that is all the message hides, in both of them:
+it refused, that is all the message hides of it, and of the sentence expected, in
+a list of them too:
 
 ```
 JMESPath 'message' doesn't match: expected "`password` is required", got "`password` (`[REDACTED]`) is too short"
