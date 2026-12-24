@@ -147,8 +147,9 @@ Each field of a body is judged by its own name, at any depth:
 | `{"name": "DB_PASSWORD", "value": "p1"}` | `value` hidden: `name`, `key` or `"type": "password"` says what it is, in a form's and a multipart body's fields too |
 | `{"loc": ["body", "password"], "input": "p1"}` | `input` hidden, as in FastAPI's validation errors |
 | `{"op": "replace", "path": "/users/3/password", "value": "p1"}` | `value` hidden, as in JSON Patch, SCIM and express-validator's errors: the last name in `path` or `loc` that is no index says what it is |
-| `{"field": "user.password", "rejectedValue": "p1"}` | `rejectedValue` hidden, as in Spring's validation errors, and so is any name that ends in `value` (`originalValue`, `old_value`): `field`, `property`, `param`, `attribute` and `location` say what it is as `path` does |
-| `{"field": "password", "value": "p1-x", "message": "'p1-x' is too short"}` | `value` hidden, and `p1-x` in the message: a body's other strings are searched for a value hidden by the name beside or around it, from 4 characters on in quotes or brackets, from 12 on without them |
+| `{"field": "user.password", "rejectedValue": "p1"}` | `rejectedValue` hidden, as in Spring's validation errors: `field`, `property`, `param`, `parameter`, `attribute` and `location`, and `fieldName` and the like, say what a value is as `path` does. A value may be called `attemptedValue`, `invalidValue`, `badValue`, `originalValue`, `rawValue`, `stringValue`, `oldValue`, `newValue` and a few more, listed below; a `minValue` or a `usd_value` is judged by its own name |
+| `{"field": "password", "params": {"value": "p1", "min": 8}}` | `value` hidden, `min` shown: an object of `params` or `parameters`, where Symfony puts the value, is about what the object around it is about |
+| `{"field": "password", "value": "p1-x", "message": "'p1-x' is too short"}` | `value` hidden, and `p1-x` in the message: a value hidden by the name beside or around it is hidden too where another string of the body quotes it, in quotes or brackets, from 4 characters on |
 | `{"apiKeys": ["k-1", 22]}` | each string and number hidden |
 | `{"password": ["This field is required."]}` | shown: one line with a space in it is a sentence |
 | `{"X-Auth-Token": ["Bearer t"]}` | hidden: it starts with `Bearer` or `Basic` |
@@ -157,7 +158,9 @@ Each field of a body is judged by its own name, at any depth:
 | `{"access": "eyJ....eyJ....sig"}` | hidden: the whole string is a JWT |
 | `{"reset_url": "https://a.test/r?token=t&page=2"}` | `https://a.test/r?token=[REDACTED]&page=2` |
 
-That holds for JSON, whatever its `Content-Type`, a GraphQL request's `variables`, MessagePack, forms and multipart parts. Any other body is shown as sent. Hiding a value changes nothing around it, and a body with nothing to hide prints as it would without these rules (an `application/json` one indented).
+That holds for JSON, whatever its `Content-Type`, a GraphQL request's `variables`, MessagePack, forms and multipart parts (but one part is not searched for the value of another). Any other body is shown as sent. Hiding a value changes nothing around it, and a body with nothing to hide prints as it would without these rules (an `application/json` one indented).
+
+A name says that its value is one, and no more, when it is `value`, `input`, `{{ value }}`, or `value` after one of these words: `attempted`, `attribute`, `bad`, `current`, `dupe`, `field`, `invalid`, `new`, `old`, `original`, `param`, `parameter`, `previous`, `property`, `raw`, `rejected`, `string`, `submitted` (`old_value`, `old-value` and `oldValue` alike). Another name that holds a secret in your API goes into `httpchain_redact_message_keys`.
 
 A failed check on a body hides the same values in its message, which also goes into a JUnit XML report: see [JMESPath assertions](usage/responses.md#jmespath-assertions), [body text](usage/responses.md#body-content-checks) and [JSON Schema](usage/responses.md#json-schema-validation). An exception a user function raises is searched for them, and for what the report hides in headers and URLs: in quotes or, from 12 characters on, without them. A reason you write in `pytest.fail()` or `pytest.skip()` is printed as written.
 
@@ -172,8 +175,9 @@ A name that is too vague to guess is not hidden: `key`, `code`, `pin`, `tokens`,
 -   a secret one level below its name, under a name of its own: DynamoDB's `{"password": {"S": "p1"}}`;
 -   the `value` of a form's nested name, whatever the names beside it say: `variables[][key]=DB_PASSWORD&variables[][value]=p1`;
 -   the rejected value of a pydantic field that takes several types, whose `loc` ends in the type tried: `{"loc": ["body", "password", "int"], "input": "p1"}`;
--   a rejected value that only a sentence repeats, with no member that holds it alone, as the errors of GraphQL servers and Django REST framework do: `{"password": ["\"p1\" is not a valid choice."]}`;
+-   a rejected value that only a sentence repeats, with no `value` beside it, as the errors of GraphQL servers and Django REST framework do: `{"password": ["\"p1\" is not a valid choice."]}`; and one that a sentence repeats without quotes, or that has fewer than 4 characters;
 -   one under a name that says nothing of a value: `data` in ajv's errors (with its `verbose` option), `received` in zod 3's, `instance` in Python jsonschema's;
+-   a `value` that no name says what it is, as in ASP.NET Core's `ModelState.Values`, or that a member of another name describes (`columnName`, `label`);
 -   a token in a URL's path, in free text, or in a URL that any other header holds, such as `Link` or `X-Callback-Url`: add that header to `httpchain_redact_headers`, beside the default names;
 -   in a failure message: a failed `contains` or `matches` operand that is not a JWT; an expected value whose expression names no secret (`Parameter.Value`) or found a harmless string (`access_token || error`); a secret written in the expression itself; a save pattern or a template error that quotes a saved token;
 -   in an exception from a user function: a secret of fewer than 12 characters that is not in quotes, a cookie's value of fewer than 12 in quotes or not, the ends of a long one pytest shortened with `...`, and one cut off at the end of `response.text[:200]`;
@@ -186,9 +190,10 @@ A name that is too vague to guess is not hidden: `key`, `code`, `pin`, `tokens`,
 Some harmless things are hidden:
 
 -   a reason that is plain text under a secret name outside `errors`, such as Spring's `{"password": "size must be between 8 and 64"}`;
--   a count or a setting beside such a name, or the path of a page or an endpoint that ends in one: `{"field": "password", "rule": "min", "value": 8}`, `{"path": "/oauth/token", "value": 523}`.
+-   a count or a setting beside such a name, or the path of a page or an endpoint that ends in one: `{"field": "password", "rule": "min", "value": 8}`, `{"path": "/oauth/token", "value": 523}`;
+-   a word in quotes or brackets that equals a value hidden this way. Where the password a server refuses is `password`, its `"password" is too short` reads `"[REDACTED]" is too short`.
 
-An entry with the whole name shows it (`!password`, `!token`, `!reset-password` for `/account/reset-password`), and every other value of that name with it.
+An entry with the whole name shows it (`!password`, `!token`, `!reset-password` for `/account/reset-password`), and every other value of that name with it. For a word in quotes, that is the name of the value it equals.
 
 ## IDE Support
 

@@ -25,7 +25,6 @@ from pytest_httpchain.redaction import (
     is_jwt,
     is_url,
     names_secret,
-    replacer,
     shown_bytes,
 )
 from pytest_httpchain.response_steps import _shown
@@ -362,6 +361,15 @@ class TestMessage:
             pytest.param({"loc": ["body", "password"], "input": "p1"}, {"loc": ["body", "password"], "input": REDACTED}, id="input-of-a-loc"),
             pytest.param({"op": "replace", "path": "/password", "value": "p1"}, {"op": "replace", "path": "/password", "value": REDACTED}, id="value-of-a-path"),
             pytest.param({"field": "password", "rejectedValue": "p1"}, {"field": "password", "rejectedValue": REDACTED}, id="rejected-value-of-a-field"),
+            # What an object of `params` holds is about what the object around it is about.
+            pytest.param({"field": "password", "params": {"value": "p1", "min": 8}}, {"field": "password", "params": {"value": REDACTED, "min": 8}}, id="value-in-params"),
+            pytest.param(
+                {"path": "/password", "Parameters": {"params": {"{{ value }}": '"p1"'}, "title": "x"}},
+                {"path": "/password", "Parameters": {"params": {"{{ value }}": REDACTED}, "title": "x"}},
+                id="value-in-params-in-depth",
+            ),
+            pytest.param({"field": "password", "params": ["a", {"value": "p1"}], "parameters": "a=1", "rule": {"value": 8}}, None, id="params-that-hold-no-value"),
+            pytest.param({"field": "title", "params": {"value": "p1"}}, None, id="params-of-a-harmless-field"),
             pytest.param({"name": "DB_HOST", "type": "text", "loc": [], "path": "/", "value": "h"}, None, id="value-of-nothing-secret"),
             pytest.param(JWT, REDACTED, id="jwt-root"),
             pytest.param("/r?token=t&page=2", "/r?token=[REDACTED]&page=2", id="url-root"),
@@ -444,29 +452,74 @@ class TestMessage:
 
     @pytest.mark.parametrize(
         "name",
-        ["field", "Field", "fieldName", "field_name", "FailedField", "property", "propertyName", "PropertyPath", "property_path", "param", "parameter", "attribute", "location"],
+        [
+            "field",
+            "Field",
+            "fieldName",
+            "field_name",
+            "FailedField",
+            "property",
+            "propertyName",
+            "PropertyPath",
+            "property_path",
+            "param",
+            "paramName",
+            "parameter",
+            "parameterName",
+            "attribute",
+            "attributeName",
+            "location",
+        ],
     )
     def test_label_in_the_words_of_a_validation_error(self, name):
         assert DEFAULT_REDACTION.label({"value": "p1", name: "user.credentials[0].password"}.items()) == "password"
+
+    def test_params_that_an_entry_names(self):
+        message = {"field": "password", "params": {"value": "p1"}}
+        assert Redaction(message_keys=["params"]).message(message) == {"field": "password", "params": REDACTED}
+        assert Redaction(message_keys=["!params"]).message(message) == message
+
+    def test_shared_params_are_judged_by_each_object_around_them(self):
+        params = {"value": "p1"}
+        assert DEFAULT_REDACTION.message([{"field": "title", "params": params}, {"field": "password", "params": params}]) == [
+            {"field": "title", "params": {"value": "p1"}},
+            {"field": "password", "params": {"value": REDACTED}},
+        ]
+
+    def test_message_secrets_in_params(self):
+        """What a failure line is searched for is what the copy hides."""
+        params = {"value": "p1-x"}
+        assert DEFAULT_REDACTION.message_secrets([{"field": "title", "params": params}]) == []
+        assert DEFAULT_REDACTION.message_secrets([{"field": "title", "params": params}, {"field": "password", "params": {"params": params, "min": "x"}}]) == ["p1-x"]
+        assert DEFAULT_REDACTION.message_secrets([{"field": "password", "params": [params]}]) == []
+
+    def test_label_that_names_the_secret_where_several_do(self):
+        """The importers name the placeholder after it."""
+        assert DEFAULT_REDACTION.label({"field": "api_key", "type": "password", "path": "/token", "name": "DB_PASSWORD"}.items()) == "DB_PASSWORD"
+        assert DEFAULT_REDACTION.label({"field": "api_key", "type": "password", "path": "/token"}.items()) == "token"
+        assert DEFAULT_REDACTION.label({"type": "password", "field": "api_key"}.items()) == "api_key"
 
     def test_label_of_a_field_whose_name_has_dots(self):
         """A setting's name is one (``stripe.api.key``), which a path's would
         be read as three. What an entry shows at its end stays shown."""
         setting = {"property": "stripe.api.key", "value": "p1"}
         assert DEFAULT_REDACTION.message(setting) == {"property": "stripe.api.key", "value": REDACTED}
+        assert DEFAULT_REDACTION.message({"property": "limits[api.key]x", "value": 8}) == {"property": "limits[api.key]x", "value": 8}
         nested = {"field": "user.password", "value": "p1"}
         assert Redaction(message_keys=["!password"]).message(nested) == nested
 
     @pytest.mark.parametrize(
         ("name", "nothing"),
         [
-            *((name, True) for name in ("value", "Input", "rejectedValue", "rejected_value", "invalid-value", "BadValue", "stringValue", "{{ value }}")),
-            # A secret by its own words, a name that says more, and one an entry lists.
-            *((name, False) for name in ("tokenValue", "valueLength", "values", "valueType", "inputs", "pinValue", "shownValue", "")),
+            *((name, True) for name in ("value", "Input", "rejectedValue", "rejected_value", "invalid-value", "BadValue", "stringValue", "{{ value }}", "oldValue", "NEW_VALUE")),
+            # A secret by its own words, a name that says more, which a count or a
+            # setting may have, and one an entry lists.
+            *((name, False) for name in ("tokenValue", "valueLength", "values", "valueType", "inputs", "userInput", "minValue", "usd_value", "validator_value", "value2", "")),
+            *((name, False) for name in ("fieldValue", "rawValue")),
         ],
     )
     def test_name_that_says_a_value_is_one_and_no_more(self, name, nothing):
-        assert Redaction(message_keys=["pinValue", "!shownValue"]).names_nothing(name) is nothing
+        assert Redaction(message_keys=["fieldValue", "!rawvalue"]).names_nothing(name) is nothing
 
     def test_label_of_a_path_that_ends_in_what_an_exception_shows(self):
         patch = {"path": "/user/password", "value": "p1"}
@@ -922,31 +975,3 @@ def test_message_text_shows_what_an_exception_opens():
 def test_message_text_takes_several_messages_and_skips_empty_values():
     assert DEFAULT_REDACTION.message_text('"a" "b" ""', {"token": "a"}, {"password": "b", "api_key": ""}) == '"[REDACTED]" "[REDACTED]" ""'
     assert NO_REDACTION.message_text('"a"', {"token": "a"}) == '"a"'
-
-
-@pytest.mark.parametrize(
-    ("text", "forms", "replaced"),
-    [
-        pytest.param("abcd abc", {"abc": "1", "abcd": "2"}, "2 1", id="longest-first"),
-        # What is put in is not searched again.
-        pytest.param("abc", {"abc": "abcd", "bcd": "1"}, "abcd", id="once"),
-        pytest.param("xabc", {"abc": "1"}, "x1", id="at-the-end"),
-        pytest.param("ab", {"abc": "1"}, "ab", id="short-text"),
-        pytest.param("abc", {}, "abc", id="no-forms"),
-    ],
-)
-def test_replacer(text, forms, replaced):
-    assert replacer(forms)(text) == replaced
-
-
-def test_replacer_leaves_what_does_not_fit():
-    """The longest that does is replaced, at each place."""
-    at_the_end = replacer({"abcd": "1", "abc": "2"}, lambda text, start, end: end == len(text) or end - start == 3)
-    assert at_the_end("abcd abcd") == "2d 1"
-
-
-def test_replacer_gives_the_place_of_what_it_found():
-    """At the end of a text too, where a longer form would reach past it."""
-    places = []
-    replacer({"abc": "1", "abcde": "2"}, lambda text, start, end: places.append((start, end)) is None)("xabc")
-    assert places == [(1, 4)]

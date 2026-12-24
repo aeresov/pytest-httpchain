@@ -10,7 +10,7 @@ import httpx
 import msgpack
 import pytest
 
-from pytest_httpchain.failure_text import BodyView, Shown, compared
+from pytest_httpchain.failure_text import BodyView, Shown, compared, replacer
 from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, Redaction
 from pytest_httpchain.redaction import REDACTED as R
 
@@ -216,6 +216,22 @@ def test_exception_text_of_a_message(message, others, text, shown):
     assert BodyView.of_message(message, DEFAULT_REDACTION, others=others).exception_text(text) == shown
 
 
+def test_exception_text_that_quotes_a_message_about_two_secrets():
+    """The server's sentence shows as the copy has it, which hides the value
+    it refused, and is still searched for the other secrets, the request's too."""
+    refusal = {"path": "newPassword", "value": "oldpass2", "message": "`oldpass2` is too similar to 'oldpass1'"}
+    request = httpx.Request("POST", "https://x.test/", json={"currentPassword": "oldpass1", "newPassword": "oldpass2"})
+    response = httpx.Response(422, request=request, json=refusal)
+    assert _exception_text(f"refused: {refusal['message']}", response) == f"refused: `{R}` is too similar to '{R}'"
+    assert _exception_text(f"refused: {json.dumps(refusal['message'])}", response) == f"refused: \"`{R}` is too similar to '{R}'\""
+
+
+def test_exception_text_of_a_value_in_quotes_of_its_own():
+    """Symfony puts the value it refused in quotes."""
+    response = httpx.Response(422, json={"propertyPath": "password", "parameters": {"{{ value }}": '"p1-x"'}})
+    assert _exception_text("refused \"p1-x\", sent 'p1-x', not p1-x", response) == f"refused \"{R}\", sent '{R}', not p1-x"
+
+
 def test_exception_text_of_other_bodies():
     packed = httpx.Response(200, headers={"content-type": "application/msgpack"}, content=msgpack.packb({"token": "s3cret", "api_key": b"\x01\x01"}))
     assert _exception_text("got 's3cret' and b'\\x01\\x01'", packed) == f"got '{R}' and '{R}'"
@@ -297,7 +313,12 @@ def _codes() -> tuple[bytes, str, str]:
     return json.dumps(body, separators=(",", ":")).encode(), json.dumps(body), " 123456"
 
 
-@pytest.mark.parametrize("made", [_tokens, _codes])
+def _refusals() -> tuple[bytes, str, str]:
+    body = [{"field": "password", "value": f"p1-{n}-xxxxx", "why": f"'p1-{n}-xxxxx' is weak"} for n in range(5_000)]
+    return json.dumps(body).encode(), repr(body), "xxxxx"
+
+
+@pytest.mark.parametrize("made", [_tokens, _codes, _refusals])
 def test_search_does_not_grow_with_the_secrets(made):
     """One pass over the text, not one for each secret: that took 28 s."""
     content, text, secret = made()
@@ -306,3 +327,18 @@ def test_search_does_not_grow_with_the_secrets(made):
     assert time.process_time() - started < 5
     assert secret in text
     assert secret not in shown
+
+
+@pytest.mark.parametrize(
+    ("text", "forms", "replaced"),
+    [
+        pytest.param("abcd abc", {"abc": "1", "abcd": "2"}, "2 1", id="longest-first"),
+        # What is put in is not searched again.
+        pytest.param("abc", {"abc": "abcd", "bcd": "1"}, "abcd", id="once"),
+        pytest.param("xabc", {"abc": "1"}, "x1", id="at-the-end"),
+        pytest.param("ab", {"abc": "1"}, "ab", id="short-text"),
+        pytest.param("abc", {}, "abc", id="no-forms"),
+    ],
+)
+def test_replacer(text, forms, replaced):
+    assert replacer(forms)(text) == replaced

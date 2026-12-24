@@ -53,12 +53,12 @@ def multipart(*parts: tuple[str, bytes]) -> bytes:
             '{"issues": [{"input": "[REDACTED]", "path": [{"type": "object", "input": {"password": "[REDACTED]"}, "key": "password", "value": "[REDACTED]"}]}]}',
             id="input-of-a-path-of-objects",
         ),
-        # So does any other name for a value (`rejectedValue`), and more members name what one is.
+        # So do the names an error or a change log gives a value, and more members name what one is.
         pytest.param('{"field": "password", "rejectedValue": "p1"}', '{"field": "password", "rejectedValue": "[REDACTED]"}', id="rejected-value-of-a-field"),
         pytest.param('{"field": "title", "rejectedValue": "p1"}', None, id="rejected-value-of-a-harmless-field"),
         pytest.param(
-            '{"field": "password", "old_value": "p1", "newValue": ["p2"], "value_length": 2}',
-            '{"field": "password", "old_value": "[REDACTED]", "newValue": ["[REDACTED]"], "value_length": 2}',
+            '{"field": "password", "old_value": "p1", "newValue": ["p2"], "minValue": 8, "value_length": 2}',
+            '{"field": "password", "old_value": "[REDACTED]", "newValue": ["[REDACTED]"], "minValue": 8, "value_length": 2}',
             id="values-of-a-field",
         ),
         pytest.param('{"token": {"stringValue": "t1"}}', '{"token": {"stringValue": "[REDACTED]"}}', id="string-value-of-its-object"),
@@ -181,7 +181,7 @@ def test_bytes_of_another_charset(content_type):
     """No check can read this body, so its stage fails and its report shows
     it, all but the odd bytes readable."""
     content = b'{"password": "p1", "name": "\xe9", "next": "/\xe9?token=t"}'
-    assert copy_body(content, content_type, DEFAULT_REDACTION).content == b'{"password": "[REDACTED]", "name": "\xe9", "next": "/\\udce9?token=[REDACTED]"}'
+    assert copy_body(content, content_type, DEFAULT_REDACTION).content == b'{"password": "[REDACTED]", "name": "\xe9", "next": "/\xe9?token=[REDACTED]"}'
 
 
 def test_text_of_two_bytes_a_character_cut_in_one_is_shown_as_sent():
@@ -208,7 +208,7 @@ def test_encoded_surrogate():
         pytest.param(b"password=two words&password=two+words", b"password=[REDACTED]&password=[REDACTED]", id="sentence-is-no-exception"),
         pytest.param(b"user[password]=p1&user[id]=1", b"user[password]=[REDACTED]&user[id]=1", id="nested-name"),
         pytest.param(b"password=p1&x=\xff", b"password=[REDACTED]&x=\xff", id="not-utf-8"),
-        pytest.param(b"next=https://a.test/\xff?token=t", b"next=https%3A%2F%2Fa.test%2F%FF%3Ftoken%3D[REDACTED]", id="url-not-utf-8"),
+        pytest.param(b"next=https://a.test/\xff?token=t", b"next=https://a.test/\xff?token=[REDACTED]", id="url-not-utf-8"),
     ],
 )
 def test_form(body, expected):
@@ -291,24 +291,33 @@ def test_rejected_password_that_an_error_repeats(body):
     assert shown(body) == expected.replace("hunter2xx", REDACTED)
 
 
+_IN_QUOTES = ('"p1-x"', "'p1-x'", "`p1-x`", "(p1-x)", "[p1-x]", "{p1-x}", "<p1-x>", "\u201cp1-x\u201d", "\u2018p1-x\u2019", "\u00abp1-x\u00bb", "\u201ep1-x\u201c")
+
+
 @pytest.mark.parametrize(
     ("value", "text", "expected"),
     [
-        *(pytest.param("p1-x", f"got {quoted}!", f"got {quoted.replace('p1-x', REDACTED)}!", id=quoted) for quoted in ('"p1-x"', "'p1-x'", "`p1-x`", "(p1-x)", "[p1-x]")),
-        # As an exception's text is searched: a short one bare is as likely a word of the sentence's own.
-        pytest.param("admin", "admin is no password", None, id="bare"),
-        pytest.param("admin", "admin", None, id="same-text"),
+        *(pytest.param("p1-x", f"got {quoted}!", f"got {quoted.replace('p1-x', REDACTED)}!", id=quoted) for quoted in _IN_QUOTES),
+        pytest.param("p1-x", "'p1-x', 'p1-x'p1-x' and 'p1-xy'", "'[REDACTED]', '[REDACTED]'[REDACTED]' and 'p1-xy'", id="each"),
+        # Bare, it is as likely a text of the body's own: the same name in two fields.
+        pytest.param("Jane Example-Smith", "Jane Example-Smith", None, id="same-text"),
+        pytest.param("Jane Example-Smith", "by Jane Example-Smith", None, id="bare"),
         pytest.param("admin", "'admin2', \"admin', (admin", None, id="not-in-quotes"),
-        pytest.param("twelve-chars", "twelve-chars is weak", "[REDACTED] is weak", id="long-one-bare"),
-        pytest.param("eleven-char", "eleven-char is weak", None, id="shorter-one-bare"),
         pytest.param("off", "turned (off)", None, id="too-short-to-tell"),
+        pytest.param("False", "answered (False)", None, id="boolean"),
+        # A code sent as a number, as yup and mongoose write one.
+        pytest.param(73519, "Path `otp` (73519) is not `73519`, but 73519", "Path `otp` ([REDACTED]) is not `[REDACTED]`, but 73519", id="number"),
+        pytest.param(-1234.5, "'-1234.5'", "'[REDACTED]'", id="fraction"),
+        pytest.param(735, "(735)", None, id="number-too-short-to-tell"),
         # As written in the sentence: raw, or as JSON or Python's repr() write it.
         pytest.param('p"1\\x', 'got "p"1\\x"', 'got "[REDACTED]"', id="raw"),
         pytest.param('p"1\\x', 'got "p\\"1\\\\x"', 'got "[REDACTED]"', id="escaped"),
-        pytest.param("p\n1 x", "got 'p\\n1 x'", "got '[REDACTED]'", id="repr"),
+        pytest.param("p1\x1bx", "got 'p1\\x1bx'", "got '[REDACTED]'", id="repr"),
         pytest.param("caf\u00e9", 'got "caf\\u00e9" or "caf\u00e9"', 'got "[REDACTED]" or "[REDACTED]"', id="escaped-letter"),
+        pytest.param('"\u00e9"x', 'got "\\"\u00e9\\"x"', 'got "[REDACTED]"', id="escaped-but-for-letters"),
         # In quotes of its own, which the sentence may leave out.
         pytest.param('"p1-x"', "got 'p1-x' for \"p1-x\"", "got '[REDACTED]' for \"[REDACTED]\"", id="quotes-of-its-own"),
+        pytest.param("'p1-x'", "got (p1-x)", "got ([REDACTED])", id="single-quotes-of-its-own"),
         pytest.param('"', 'got """', None, id="a-quote-alone"),
     ],
 )
@@ -318,6 +327,61 @@ def test_sentence_that_quotes_a_rejected_value(value, text, expected):
     assert json.loads(shown(json.dumps(body))) == hidden
     assert unpack_msgpack(copy_body(pack_msgpack(body), "application/msgpack", DEFAULT_REDACTION).content) == hidden
     assert redacted_value(body, DEFAULT_REDACTION) == hidden
+
+
+def test_same_value_that_nothing_names():
+    """Valibot repeats a union's input in the issues of each of its members,
+    which have no path. Another text there is shown."""
+    body = '{"issues": [{"input": "p1-x", "path": [{"key": "password"}], "issues": [{"input": "p1-x"}, {"input": ["p1-x", 7.5]}, {"input": "p1-y"}, {"value": 7}]}], "id": "p1-x"}'
+    assert shown(body) == body.replace('"input": "p1-x"', '"input": "[REDACTED]"').replace('["p1-x"', '["[REDACTED]"')
+    # One that is named, by a name that is no secret, is a field's of its own.
+    fields = '{"fields": [{"name": "signature", "value": "Jane Example"}, {"name": "full_name", "value": "Jane Example"}, {"loc": [], "input": ["Jane Example"]},'
+    fields += '{"path": "full_name", "params": {"value": "Jane Example"}}]}'
+    assert shown(fields) == fields.replace("Jane Example", "[REDACTED]", 1)
+    assert shown('{"issues": [{"input": "p1-x"}]}') == '{"issues": [{"input": "p1-x"}]}'
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param("\"\u5bc6\u7801 'p1-x' \u592a\u77ed\"", "\"\u5bc6\u7801 '[REDACTED]' \u592a\u77ed\"", id="letters"),
+        pytest.param("\"\\u5bc6\\/ \\u0027p1-x\\u0027 \\ud83d\\ude00\\n'p1-x'\\t\"", "\"\\u5bc6\\/ \\u0027[REDACTED]\\u0027 \\ud83d\\ude00\\n'[REDACTED]'\\t\"", id="escapes"),
+        pytest.param("\"'\\u0070\\u0031-x'\\/\"", "\"'[REDACTED]'\\/\"", id="escaped-value"),
+        pytest.param('"https:\\/\\/a.test\\/\\u00e9?token=t&n=\u00e9"', '"https:\\/\\/a.test\\/\\u00e9?token=[REDACTED]&n=\u00e9"', id="url"),
+    ],
+)
+def test_string_hidden_in_part_keeps_its_spelling(text, expected):
+    body = '{"message": %s, "field": "password", "value": "p1-x"}'
+    assert shown(body % text) == body.replace('"p1-x"', '"[REDACTED]"') % expected
+
+
+def test_string_hidden_in_part_keeps_the_bytes_that_are_no_text():
+    body = b'{"message": "caf\xe9 \'p1-x\'", "field": "password", "value": "p1-x"}'
+    assert copy_body(body, "application/json", DEFAULT_REDACTION).content == body.replace(b"p1-x", b"[REDACTED]")
+
+
+def test_form_field_hidden_in_part_keeps_its_spelling():
+    body = b"message=it's%20%27p1-x%27+caf%c3%a9\xe9%e9~&field=password&value=p1-x&url=https://a.test/%7e?token=t%26n=(1)"
+    expected = b"message=it's%20%27[REDACTED]%27+caf%c3%a9\xe9%e9~&field=password&value=[REDACTED]&url=https://a.test/%7e?token=[REDACTED]%26n=(1)"
+    assert copy_body(body, FORM, DEFAULT_REDACTION).content == expected
+
+
+def test_form_field_that_says_nothing_is_not_looked_for():
+    body = "name=remember_token&value=false&note=answered+(false)"
+    assert shown(body, content_type=FORM) == body
+
+
+def test_value_that_holds_itself_and_quotes_a_rejected_one():
+    value: dict[str, Any] = {"field": "password", "value": "p1-x", "why": "'p1-x' is weak"}
+    value["self"] = value
+    copy = redacted_value(value, DEFAULT_REDACTION)
+    assert copy["self"] is copy
+    assert (copy["value"], copy["why"]) == (REDACTED, "'[REDACTED]' is weak")
+
+
+def test_params_that_an_entry_names():
+    body = '{"field": "password", "params": {"value": "p1"}}'
+    assert shown(body, Redaction(message_keys=["!params"])) == body
 
 
 def test_sentence_is_searched_for_rejected_values_alone():
@@ -342,13 +406,26 @@ def test_changes_of_a_sentence():
     assert copy.written == (("\"'p1-x' is weak\"", "\"'[REDACTED]' is weak\""), ('"p1-x"', '"[REDACTED]"'))
 
 
-def test_many_rejected_values_are_searched_for_at_once():
-    """One pass over the body's text, however many values it hides."""
-    errors = [{"field": "password", "value": f"value-number-{n}", "why": f"'value-number-{n}' is weak"} for n in range(5000)]
-    started = time.perf_counter()
-    copy = json.loads(shown(json.dumps(errors)))
-    assert time.perf_counter() - started < 5
-    assert copy == [{"field": "password", "value": REDACTED, "why": "'[REDACTED]' is weak"}] * 5000
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param([{"field": "password", "value": f"value-number-{n}", "why": f"'value-number-{n}' is weak"} for n in range(5000)], id="many-values"),
+        # A length test's: one long value, and a longer text that starts like it.
+        pytest.param([{"field": "password", "value": "a" * 300_000 + "1!A"}, {"field": "bio", "value": "a" * 600_000}], id="long-near-match"),
+        pytest.param([{"field": "password", "value": "-" * n + "x"} for n in range(5, 1000)] + ["-" * 80] * 5000, id="many-lengths"),
+    ],
+)
+def test_search_for_rejected_values_does_not_grow_with_them(body):
+    """Each of these took 10 s and more where every place of a text was
+    compared with every value that starts as it does."""
+    text = json.dumps(body)
+    started = time.process_time()
+    copy = json.loads(shown(text))
+    assert time.process_time() - started < 3
+    assert copy == [
+        ({**item, "value": REDACTED} | ({"why": "'[REDACTED]' is weak"} if "why" in item else {})) if isinstance(item, dict) and item["field"] == "password" else item
+        for item in body
+    ]
 
 
 @pytest.mark.parametrize(

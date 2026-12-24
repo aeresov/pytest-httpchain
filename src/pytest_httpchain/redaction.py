@@ -24,7 +24,7 @@ looks for a secret in, each value taken by its real type, as the line writes it.
 
 import json
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from functools import lru_cache
 from typing import Any, cast
 from urllib.parse import unquote_plus
@@ -94,19 +94,26 @@ _NOTHING = 0  # judged by what it is
 _HIDDEN = 1  # a secret
 _SHOWN = 2  # a ``!`` entry shows it
 _UNNAMED = 3  # a ``value`` or an ``input``: named by the members beside it
+_DETAILS = 4  # a rule's ``params``: an object there is about what the one around it is about
 
-# A name that says its value is one, and no more: ``input``, ``value``, or one
-# ending in that, as validation errors call what they refuse
-# (``rejectedValue``, ``BadValue``, Symfony's ``{{ value }}``) and change logs
-# what was there (``old_value``).
-_VALUE_NAME = re.compile(r"input|.*value[ }]*", re.IGNORECASE | re.DOTALL)
+# A name that says its value is one, and no more: ``input``, ``value``, and
+# what validation errors call the one they refuse (``rejectedValue``,
+# ``BadValue``, Symfony's ``{{ value }}``) and change logs the one that was
+# there (``old_value``). Not any name ending so: ``minValue`` and
+# ``validator_value`` are a rule's, ``usd_value`` a count.
+_VALUE_NAME = re.compile(
+    r"input|value|\{\{ *value *\}\}"
+    r"|(?:attempted|attribute|bad|current|dupe|field|invalid|new|old|original|param|parameter|previous|property|raw|rejected|string|submitted)[ _-]?value",
+    re.IGNORECASE,
+)
+_DETAILS_NAMES = frozenset({"params", "parameters"})
 
 # The members that name what an object's ``value`` is, their separators
 # dropped, in the order they are asked (`Redaction.label`): those that hold a
 # name, those that hold a field's, which may be a path to it, and those that
 # hold a path. ``type`` is asked last.
 _NAMES = ("name", "key")
-_FIELDS = ("field", "fieldname", "failedfield", "property", "propertyname", "param", "parameter", "attribute")
+_FIELDS = ("field", "fieldname", "failedfield", "property", "propertyname", "param", "paramname", "parameter", "parametername", "attribute", "attributename")
 _PATHS = ("loc", "path", "location", "propertypath")
 _LABELS = {label: order for order, label in enumerate((*_NAMES, *_PATHS, *_FIELDS, "type"))}
 
@@ -307,6 +314,13 @@ class Redaction:
         or around it (`label`)."""
         return self._says(key) == _UNNAMED
 
+    def names_details(self, key: object) -> bool:
+        """Whether an object under ``key`` is about what the object around it
+        is about, so that a ``value`` in it takes the name beside or around
+        that one: a rule's ``params`` or ``parameters``, where Symfony puts
+        the value it refused."""
+        return self._says(key) == _DETAILS
+
     def _says(self, key: object) -> int:
         """What a message key says of its value, looked up once per name."""
         if not issubclass(type(key), str):
@@ -318,8 +332,10 @@ class Redaction:
                 says = _SHOWN
             elif _holds_secret(name, self.message_keys, self.shown_message_keys):
                 says = _HIDDEN
+            elif _VALUE_NAME.fullmatch(name):
+                says = _UNNAMED
             else:
-                says = _UNNAMED if _VALUE_NAME.fullmatch(name[-_MAX_KNOWN_NAME:]) else _NOTHING
+                says = _DETAILS if name.lower() in _DETAILS_NAMES else _NOTHING
             if len(name) <= _MAX_KNOWN_NAME:
                 if len(self._known_keys) >= _MAX_KNOWN_NAMES:
                     self._known_keys.clear()
@@ -337,7 +353,7 @@ class Redaction:
         members' own names in any case, as AWS writes them."""
         named: list[tuple[int, Any]] = []
         for key, member in members:
-            if not issubclass(type(key), str) or (order := _LABELS.get(label := str.lower(key).replace("_", ""))) is None:
+            if (order := _LABELS.get(label := _label_name(key))) is None:
                 continue
             text = str.__str__(member) if issubclass(type(member), str) else None
             if label in _NAMES or (label == "type" and text == "password"):
@@ -351,6 +367,12 @@ class Redaction:
             if self.redacts_message_key(name):
                 return str.__str__(name)
         return None
+
+    @staticmethod
+    def has_label(members: Iterable[tuple[Any, Any]]) -> bool:
+        """Whether one of the ``members`` says what their object's ``value``
+        is, a secret or not (`label`)."""
+        return any((label := _label_name(key)) in _LABELS and label != "type" for key, _ in members)
 
     def _path_end(self, path: Any) -> str | None:
         """The name that what is at the end of ``path`` goes by in a body: the
@@ -385,7 +407,8 @@ class Redaction:
         shown: a copy, in which the value of each key naming a secret, at any
         depth, is ``[REDACTED]``, unless it is empty (null, ``""``, ``b""``,
         ``[]`` or ``{}``), which hides nothing. So is a ``value`` or the like
-        (`names_nothing`) whose object names a secret (`label`), and a JWT
+        (`names_nothing`) whose object names a secret (`label`), or the one
+        around it, for a rule's ``params`` (`names_details`), and a JWT
         anywhere; a URL shows without its credentials (`url`). Under a ``!``
         entry's name a string, and each of a list, shows as it is, and an
         object is judged by its own keys. With message keys switched off,
@@ -393,42 +416,54 @@ class Redaction:
 
         Iterative, so a deep message is no RecursionError; a container met
         again is the same copy, so a shared one, or one holding itself, is
-        copied once (a list once more where a ``!`` entry shows it). Dicts and
+        copied once (a list once more where a ``!`` entry shows it, an object
+        where it is a secret's ``params``). Dicts and
         lists (a tuple too) are walked, as JSON has them; any other value is
         kept as it is.
         """
         if not self.message_keys:
             return value
-        copies: dict[tuple[int, bool], Any] = {}
-        # Each container to copy, its copy, and whether a `!` entry shows it.
-        pending: list[tuple[Any, Any, bool]] = []
+        copies: dict[tuple[int, int], Any] = {}
+        # Each container to copy, its copy, and what is said of it: _SHOWN for
+        # a list a `!` entry shows, _DETAILS for the object of a secret's
+        # `params`, _NOTHING of any other.
+        pending: list[tuple[Any, Any, int]] = []
 
-        def copied(member: Any, shown: bool) -> Any:
+        def copied(member: Any, says: int) -> Any:
             if isinstance(member, Mapping | list | tuple):
-                if isinstance(member, Mapping):
-                    shown = False
-                copy = copies.get((id(member), shown))
+                if says != (_DETAILS if isinstance(member, Mapping) else _SHOWN):
+                    says = _NOTHING
+                copy = copies.get((id(member), says))
                 if copy is None:
-                    copy = copies[(id(member), shown)] = {} if isinstance(member, Mapping) else []
-                    pending.append((member, copy, shown))
+                    copy = copies[(id(member), says)] = {} if isinstance(member, Mapping) else []
+                    pending.append((member, copy, says))
                 return copy
-            if not shown and issubclass(type(member), str):
+            if says != _SHOWN and issubclass(type(member), str):
                 text = str.__str__(member)
                 return member if (as_shown := self.string(text)) == text else as_shown
             return member
 
-        root = copied(value, False)
+        root = copied(value, _NOTHING)
         while pending:
-            original, copy, shown = pending.pop()
+            original, copy, around = pending.pop()
             if not isinstance(original, Mapping):
-                copy.extend(copied(member, shown) for member in original)
+                copy.extend(copied(member, around) for member in original)
                 continue
             for key, member in original.items():
-                says = self._says(key)
-                if says == _UNNAMED and self.label(original.items()) is not None:
-                    says = _HIDDEN
-                copy[key] = REDACTED if says == _HIDDEN and not _empty(member) else copied(member, says == _SHOWN)
+                says = self._borrowed(self._says(key), original, around)
+                copy[key] = REDACTED if says == _HIDDEN and not _empty(member) else copied(member, says)
         return root
+
+    def _borrowed(self, says: int, members: Mapping[Any, Any], around: int) -> int:
+        """What one of an object's keys, which ``says`` that much itself, says
+        with the ``members`` beside it, and by what is said of the object
+        (``around``): a ``value`` is a secret, and ``params`` are a secret's
+        (_DETAILS), or nothing is said."""
+        if says not in (_UNNAMED, _DETAILS):
+            return says
+        if around != _DETAILS and self.label(members.items()) is None:
+            return _NOTHING
+        return _HIDDEN if says == _UNNAMED else _DETAILS
 
     def message_text(self, text: str, *messages: Any) -> str:
         """A failure line quoting values of ``messages``, as it may be shown:
@@ -531,7 +566,7 @@ class Redaction:
             value, says = pending.pop()
             kind = type(value)
             if kind is dict or issubclass(kind, Mapping):
-                if says == _SHOWN:
+                if says not in (_HIDDEN, _DETAILS):
                     says = _NOTHING
                 if (id(value), says) in seen:
                     continue
@@ -545,11 +580,13 @@ class Redaction:
                     said = known_keys.get(key) if type(key) is str else None
                     if said is None:
                         said = self._says(key)
-                    if said == _UNNAMED:
-                        said = _NOTHING if self.label(value.items()) is None else _HIDDEN
+                    if said in (_UNNAMED, _DETAILS):
+                        said = self._borrowed(said, value, says)
                     if said == _HIDDEN or not _plainly_shown(member):
                         pending.append((member, said))
             elif issubclass(kind, list | tuple):
+                if says == _DETAILS:
+                    says = _NOTHING
                 if (id(value), says) in seen:
                     continue
                 seen.add((id(value), says))
@@ -652,41 +689,6 @@ def _hide_cut(text: str, written: str, hidden: str = REDACTED, *, shortest: int 
     return text
 
 
-# A secret of fewer characters is searched for in quotes alone: bare, it is as
-# likely a word of the text's own.
-MIN_BARE = 12
-
-# How many characters of a form `replacer` looks it up by, the fewest one has:
-# those of a quoted character.
-FORM_HEAD = 3
-
-
-def replacer(forms: Mapping[str, str], fits: Callable[[str, int, int], bool] | None = None) -> Callable[[str], str]:
-    """What replaces, in a text, each key of ``forms``, of `FORM_HEAD`
-    characters or more, by its value, the longest at each place that ``fits``
-    (given the text, and where the key starts and ends in it), in one pass: a
-    body can hold thousands of secrets, each written several ways."""
-    sizes: dict[str, set[int]] = {}
-    for form in forms:
-        sizes.setdefault(form[:FORM_HEAD], set()).add(len(form))
-    longest_first = {head: sorted(lengths, reverse=True) for head, lengths in sizes.items()}
-
-    def replaced(text: str) -> str:
-        pieces: list[str] = []
-        last = at = 0
-        while at <= len(text) - FORM_HEAD:
-            for size in longest_first.get(text[at : at + FORM_HEAD], ()):
-                if at + size <= len(text) and (shown := forms.get(text[at : at + size])) is not None and (fits is None or fits(text, at, at + size)):
-                    pieces += (text[last:at], shown)
-                    last = at = at + size
-                    break
-            else:
-                at += 1
-        return "".join(pieces) + text[last:]
-
-    return replaced
-
-
 def _listed_names(entries: Iterable[str], default: Iterable[str]) -> tuple[frozenset[str], frozenset[str]]:
     """A list's entries as (the names in force, the ``!`` exceptions), both
     lowercased. Exceptions alone are to the ``default`` names."""
@@ -735,6 +737,12 @@ def _plainly_shown(value: Any) -> bool:
     if kind is str:
         return "/" not in value and "eyJ" not in value
     return kind is int or value is None or kind is bool or kind is float
+
+
+def _label_name(key: Any) -> str | None:
+    """A member's name as `_LABELS` has them: in lowercase, its separators
+    dropped. None for a key that is no str."""
+    return str.lower(key).replace("_", "") if issubclass(type(key), str) else None
 
 
 def _empty(value: Any) -> bool:
