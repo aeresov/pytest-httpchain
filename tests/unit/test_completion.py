@@ -104,6 +104,12 @@ def test_a_value_the_scenario_also_declares_is_there():
     assert (done.earlier, dict(done.left_out)) == ((1, 2), {0: "left out by X"})
 
 
+def test_a_cleanup_does_not_need_a_value_the_scenario_also_declares():
+    """It is there when no stage saved it."""
+    raw = {**ORDERS, "substitutions": [{"vars": {"order_id": "none"}}]}
+    assert complete(raw, {3}).cleanup[4].needs == frozenset()
+
+
 def test_a_cleanup_names_the_values_it_needs():
     assert complete(ORDERS, {3}).cleanup[4].needs == {"order_id"}
 

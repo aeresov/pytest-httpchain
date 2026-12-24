@@ -99,6 +99,14 @@ class TestAbortFromTheLoggedReport:
     def test_a_failed_report_of_the_running_item_aborts_its_chain(self, connection_finalizers):
         assert self._logged(connection_finalizers)
 
+    def test_the_stage_is_known_until_it_is_run_again(self, connection_finalizers):
+        cls = connection_finalizers.cls
+        start = cls.start_item()
+        self._logged(connection_finalizers)
+        assert cls.stopped_by == (0, False)
+        cls.restart_item(start)
+        assert cls.stopped_by is None
+
     @pytest.mark.parametrize("report", [pytest.param({"failed": False}, id="passed"), pytest.param({"nodeid": "test_y.py::test_other"}, id="another-item")])
     def test_any_other_report_does_not(self, connection_finalizers, report):
         assert not self._logged(connection_finalizers, **report)

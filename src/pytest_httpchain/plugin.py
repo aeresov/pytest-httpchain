@@ -20,7 +20,7 @@ import httpx
 import pytest
 
 from pytest_httpchain.body_schema import ReferenceBounds
-from pytest_httpchain.carrier import Carrier, ItemStart
+from pytest_httpchain.carrier import Carrier, ItemStart, StageEntry
 from pytest_httpchain.chains import (
     CHAIN_KEY,
     apply_xdist_group_nodeids,
@@ -28,6 +28,7 @@ from pytest_httpchain.chains import (
     chain_args,
     regroup_carrier_items,
     scenario_nodeid,
+    stage_index,
     warn_on_params_varying_across_stages,
     warn_on_split_chains,
 )
@@ -38,7 +39,7 @@ from pytest_httpchain.models import Scenario
 from pytest_httpchain.parallel_stats import ParallelStats
 from pytest_httpchain.redaction import DEFAULT_REDACT_HEADERS, DEFAULT_REDACT_MESSAGE_KEYS, DEFAULT_REDACT_QUERY_PARAMS, NO_REDACTION, Redaction
 from pytest_httpchain.report_formatter import format_connection_exchange, format_curl, format_request, format_response
-from pytest_httpchain.selection import SELECTION, Selection
+from pytest_httpchain.selection import ENTRY, SELECTION, Selection
 from pytest_httpchain.templates import get_max_comprehension_length, set_max_comprehension_length
 from pytest_httpchain.utils import INTERRUPTS, describe_exception, make_marker, xdist_group_names
 from pytest_httpchain.validation import check_scenario, load_with_diagnostics
@@ -330,6 +331,7 @@ def pytest_runtest_setup(item: pytest.Item) -> Iterator[None]:
         else:
             item.config.stash[_LAST_ITEM] = (item, cls.start_item())
         cls.fixture_scopes = _fixture_scopes(item)
+        cls.entry = item.stash.get(ENTRY, StageEntry())
         # A stage marked xfail is reported failed when it passes (strict).
         cls.snapshot_passed_exchanges = _passed_sections_shown(item.config) or item.get_closest_marker("xfail") is not None
     try:
@@ -580,7 +582,7 @@ class _LoggedAborts:
         if last is None or not report.failed or report.nodeid != last[0].nodeid:
             return
         if (cls := carrier_class(last[0])) is not None:
-            cls.aborted = True
+            cls.abort(stage_index(last[0]))
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -746,7 +748,8 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[Any]) -> 
         # red, so undo the xfail conversion pytest's skipping plugin already
         # applied (this wrapper is outermost, so every consumer sees the
         # flip). `wasxfail` holds a reason string: presence is the signal.
-        if cls._init_failed is not None and report.skipped and hasattr(report, "wasxfail"):
+        # Only on the stage that ran it: a later one was stopped by it.
+        if cls._init_failed is not None and item.config.stash[_LAST_ITEM][1].init_failed is None and report.skipped and hasattr(report, "wasxfail"):
             report.outcome = "failed"
             del report.wasxfail
 
@@ -784,6 +787,6 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[Any]) -> 
     # string xfail conditions are classified only by pytest. Expected xfails and
     # ordinary skips are `skipped`, so they deliberately leave the chain healthy.
     if cls is not None and report.failed:
-        cls.aborted = True
+        cls.abort(stage_index(item))
 
     return report

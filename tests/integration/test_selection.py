@@ -7,7 +7,7 @@ meet pytest's selections, totals and reports, on the scenario of
 
 import pytest
 
-from tests.integration.helpers import INLINE, orders, outcomes
+from tests.integration.helpers import INLINE, LINE_JSON_ADAPTER, connection_stage, line_json_scenario, orders, outcomes, stage
 
 OFF = ("-o", "httpchain_complete_chains=false")
 ALL = ["login PASSED", "create PASSED", "health PASSED", "read PASSED", "delete PASSED"]
@@ -89,7 +89,8 @@ def test_a_skip_a_conftest_adds_reaches_an_added_stage(pytester, run_scenario):
     pytester.syspathinsert()
     pytester.makepyfile(marker=CREATE_MARKER.format(mark="skip"))
     result = run_scenario(orders(), args=("-v", "-p", "marker", IDS["health"]))
-    assert outcomes(result)[:3] == ["login PASSED", "create SKIPPED", "health PASSED"]
+    # delete reads what create would have saved.
+    assert outcomes(result) == ["login PASSED", "create SKIPPED", "health PASSED", "delete SKIPPED"]
 
 
 @pytest.mark.parametrize("args", [(IDS["read"],), (IDS["read"], "--sw"), ("-k", "read")], ids=["node-id", "stepwise", "keyword"])
@@ -138,6 +139,104 @@ def test_an_earlier_parametrized_stage(run_scenario, keyword, created):
     result = run_scenario(scenario, args=("-v", "-k", keyword))
     assert outcomes(result) == ["login PASSED", *created, "health PASSED", "read PASSED", "delete PASSED"]
     result.assert_outcomes(passed=4 + len(created), deselected=2 - len(created))
+
+
+NOT_RUN = "*Not run: the earlier stage 'login', run for this one, failed"
+# An initialization that fails while BOOM is set.
+BOOM = {"substitutions": [{"vars": {"must": "{{ 1 // (0 if env('BOOM', '') else 1) }}"}}]}
+SAVES_PAID = {"response": [{"verify": {"status": 200}}, {"save": {"substitutions": [{"vars": {"paid": "x"}}]}}]}
+
+
+@pytest.mark.parametrize(
+    ("scenario", "broken", "args", "ran", "line"),
+    [
+        # Skipped, --lf would forget it.
+        pytest.param(orders(), "login", ("-k", "read"), "FSSFS", NOT_RUN, id="pick-failed"),
+        pytest.param(orders(), "login", ("-k", "read"), "FSSFS", "SKIPPED*Cleanup skipped: order_id was never saved", id="added-cleanup-skipped"),
+        pytest.param(orders(), "login", (), "FSSSF", "SKIPPED*Flow aborted", id="full-run"),
+        pytest.param(orders(), "health", ("-k", "delete"), "PPFSP", "SKIPPED*Flow aborted", id="picked-cleanup-runs"),
+        pytest.param(orders(delete={"always_run": "{{ exists('order_id') }}"}), "login", ("-k", "delete"), "FSSSF", NOT_RUN, id="picked-cleanup-its-guard-stops"),
+        pytest.param(orders(read={"marks": ["xfail"]}), "login", ("-k", "read"), "FSSXS", "XFAIL*", id="expected-failure"),
+        pytest.param(orders() | BOOM, "init", ("-k", "read"), "FSSFS", "*Not run: the scenario's initialization failed: *", id="initialization"),
+        pytest.param(orders(read={"marks": ["xfail"]}) | BOOM, "init", ("-k", "read"), "FSSXS", "XFAIL*", id="initialization-expected-failure"),
+        # Its guard reads what a stage outside the run would have saved.
+        pytest.param(
+            orders(read=SAVES_PAID, delete={"always_run": "{{ exists('paid') }}"}),
+            "",
+            ("-k", "health"),
+            "PPP-S",
+            "SKIPPED*always_run is false, and stages before this one are not in the run",
+            id="guard-after-a-gap",
+        ),
+        # In a full run its guard is not even read.
+        pytest.param(orders(delete={"always_run": "{{ exists('paid') }}"}), "", (), "PPPPP", "*5 passed*", id="guard-in-a-full-run"),
+    ],
+)
+def test_what_a_stage_that_did_not_run_reports(run_scenario, monkeypatch, scenario, broken, args, ran, line):
+    """``ran`` has a letter for each of login, create, health, read and
+    delete, a dash for one that is not in the run."""
+    monkeypatch.setenv("BOOM" if broken == "init" else "BREAK", broken)
+    result = run_scenario(scenario, args=("-v", "-rsx", *args))
+    words = {"P": "PASSED", "F": "FAILED", "S": "SKIPPED", "X": "XFAIL"}
+    assert outcomes(result) == [f"{name} {words[letter]}" for name, letter in zip(IDS, ran, strict=True) if letter != "-"]
+    result.stdout.fnmatch_lines([line])
+    if not args:
+        result.stdout.no_fnmatch_line("*Not run*")
+
+
+def test_lf_keeps_a_stage_that_did_not_run(pytester, run_scenario, monkeypatch):
+    """Until it passes itself, even when a stage before it breaks meanwhile."""
+    stopped = ["login FAILED", "create SKIPPED", "health SKIPPED", "read FAILED", "delete SKIPPED"]
+    monkeypatch.setenv("BREAK", "read")
+    run_scenario(orders())
+    monkeypatch.setenv("BREAK", "login read")
+    assert [outcomes(pytester.runpytest("-v", "--lf")) for _ in range(2)] == [stopped, stopped]
+    monkeypatch.setenv("BREAK", "read")
+    assert outcomes(pytester.runpytest("-v", "--lf")) == ["login PASSED", "create PASSED", "health PASSED", "read FAILED", "delete PASSED"]
+    monkeypatch.delenv("BREAK")
+    assert outcomes(pytester.runpytest("-v", "--lf")) == ALL
+
+
+def test_lf_in_a_two_stage_scenario(pytester, run_scenario, monkeypatch):
+    """The added stage is remembered as failed too, so from then on nothing is
+    missing, and only --lf still tells that the second was wanted."""
+    scenario = orders()
+    scenario["stages"] = scenario["stages"][:2]
+    monkeypatch.setenv("BREAK", "login")
+    assert outcomes(run_scenario(scenario, args=("-v", "-k", "create"))) == ["login FAILED", "create FAILED"]
+    for _ in range(2):
+        again = pytester.runpytest("-v", "--lf")
+        assert outcomes(again) == ["login FAILED", "create FAILED"]
+        again.stdout.fnmatch_lines(["*Not run: the earlier stage 'login' failed"])
+    monkeypatch.delenv("BREAK")
+    assert outcomes(pytester.runpytest("-v", "--lf")) == ["login PASSED", "create PASSED"]
+
+
+@pytest.mark.parametrize("how", ["check", "user-function"])
+def test_a_failure_after_a_gap_names_the_stage_left_out(pytester, run_scenario, monkeypatch, how):
+    """The missing stage may be why, and the warning is far from the failure."""
+    if how == "check":
+        monkeypatch.setenv("BREAK", "health")
+        scenario = orders()
+    else:
+        pytester.syspathinsert()
+        pytester.makepyfile(gives_up="import pytest\n\ndef check(response):\n    pytest.fail('no order')\n")
+        scenario = orders(health={"response": [{"verify": {"user_functions": ["gives_up:check"]}}]})
+    result = run_scenario(scenario, args=("-v", "-k", "health and not create"))
+    assert outcomes(result) == ["login PASSED", "health FAILED"]
+    result.stdout.fnmatch_lines(["*This stage ran without the earlier stage 'create' (left out by -k 'health and not create')"])
+
+
+def test_a_picked_cleanup_whose_connection_never_opened_is_failed(run_scenario):
+    """A farewell never connects, so the failure stops it, always_run or not."""
+    scenario = line_json_scenario(
+        stage("broken", "/bad"),
+        connection_stage("hello", open=True, send={"op": "echo"}),
+        connection_stage("bye", send={"op": "bye"}, close=True, stage={"always_run": True}),
+    )
+    result = run_scenario(scenario, LINE_JSON_ADAPTER, args=("-v", "-k", "bye"))
+    assert outcomes(result) == ["broken FAILED", "hello SKIPPED", "bye FAILED"]
+    result.stdout.fnmatch_lines(["Not run: the earlier stage 'broken', run for this one, failed, and connection 'device' is not open"])
 
 
 WITHOUT_CREATE = f"*Scenario '{INLINE}': the chain runs without the earlier stage(s) 'create' (left out by -k 'health and not create')*"

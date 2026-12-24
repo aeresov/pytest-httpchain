@@ -59,6 +59,11 @@ def test_a_rerun_that_passes_heals_the_chain(run_scenario, after):
     assert result.ret == pytest.ExitCode.OK
 
 
+def test_a_rerun_of_an_added_stage_heals_the_chain(run_scenario):
+    """The pick runs on what the rerun saved."""
+    assert_outcomes(run_scenario(_polling(2, "read"), args=("--reruns", "1", "-k", "read")), passed=3, rerun=1)
+
+
 BROKEN = stage("broken", "/bad")
 
 
