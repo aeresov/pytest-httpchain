@@ -372,7 +372,8 @@ SECRETS = [
                 '{"password": {{ json_dumps(password) }}, "a": 1, "password": {{ json_dumps(password_2) }}}',
                 ["PASSWORD", "PASSWORD_2"],
             ),
-            ("nan", '{"a": NaN, "password": "s3cret-pw"}', '{"a": NaN, "password": {{ json_dumps(password) }}}', ["PASSWORD"]),
+            # NaN is no secret either: json_loads would send it as `nan`.
+            ("nan", '{"token": NaN, "password": "s3cret-pw"}', '{"token": NaN, "password": {{ json_dumps(password) }}}', ["PASSWORD"]),
             ("large-number", '{"a": 1e400, "password": "s3cret-pw"}', '{"a": 1e400, "password": {{ json_dumps(password) }}}', ["PASSWORD"]),
             ("byte-order-mark", '\ufeff{"password": "s3cret-pw"}', '\ufeff{"password": {{ json_dumps(password) }}}', ["PASSWORD"]),
             (
@@ -390,6 +391,63 @@ SECRETS = [
         {"headers": {"Content-Type": "application/x-www-form-urlencoded"}, "body": {"text": '"a=1&password={{ quote(password) }}'}},
         [("PASSWORD", "form field 'password'")],
         id="json-string-as-form",
+    ),
+    # A `value` or an `input` names nothing: the secret name is beside it, or
+    # that of what it is in, as a report reads one. Where neither is one, it
+    # is a value like any other.
+    *(
+        pytest.param(
+            {
+                "headers": [("Content-Type", content_type)],
+                "body": TextData(
+                    '{"credentials": [{"type": "password", "value": "s3cret-1"}], "env": [{"value": ["s3cret-2"], "Name": "DB_PASSWORD"}, {"name": "LOG_LEVEL", "value": "info"}],'
+                    ' "token": {"value": "s3cret-3", "kind": "x"}, "pin": {"input": 7}}'
+                ),
+            },
+            {"headers": headers, "body": body} if headers else {"body": body},
+            [("PASSWORD", "JSON body member 'password'"), ("DB_PASSWORD", "JSON body member 'DB_PASSWORD'"), ("TOKEN", "JSON body member 'token'")],
+            id=f"named-beside-{name}",
+        )
+        for name, content_type, headers, body in (
+            (
+                "json",
+                "application/json",
+                {},
+                {
+                    "json": {
+                        "credentials": [{"type": "password", "value": "{{ password }}"}],
+                        "env": [{"value": ["{{ db_password }}"], "Name": "DB_PASSWORD"}, {"name": "LOG_LEVEL", "value": "info"}],
+                        "token": {"value": "{{ token }}", "kind": "x"},
+                        "pin": {"input": 7},
+                    }
+                },
+            ),
+            (
+                "text",
+                "application/x-amz-json-1.1",
+                {"Content-Type": "application/x-amz-json-1.1"},
+                {
+                    "text": '{"credentials": [{"type": "password", "value": {{ json_dumps(password) }}}],'
+                    ' "env": [{"value": [{{ json_dumps(db_password) }}], "Name": "DB_PASSWORD"}, {"name": "LOG_LEVEL", "value": "info"}],'
+                    ' "token": {"value": {{ json_dumps(token) }}, "kind": "x"}, "pin": {"input": 7}}'
+                },
+            ),
+        )
+    ),
+    # A body's field named as a header that holds one is a secret too, as a
+    # report has it.
+    pytest.param(
+        {"headers": [("Content-Type", "application/json")], "body": TextData('{"headers": {"Cookie": "s3cret-c", "Set-Cookie": "s3cret-d"}}')},
+        {"body": {"json": {"headers": {"Cookie": "{{ cookie }}", "Set-Cookie": "{{ set_cookie }}"}}}},
+        [("COOKIE", "JSON body member 'Cookie'"), ("SET_COOKIE", "JSON body member 'Set-Cookie'")],
+        id="cookie-members",
+    ),
+    # A form whose first name is an index starts as a JSON array does.
+    pytest.param(
+        {"headers": [("Content-Type", "application/x-www-form-urlencoded")], "body": TextData("[0].Name=ann&[0].Password=s3cret-pw")},
+        {"headers": {"Content-Type": "application/x-www-form-urlencoded"}, "body": {"text": "[0].Name=ann&[0].Password={{ quote(v_0_password) }}"}},
+        [("V_0_PASSWORD", "form field '[0].Password'")],
+        id="form-of-a-list",
     ),
     # Names no redaction list holds, but whose words say what they are: a
     # vendor's header, a camelCase member, a nested form field. The URL of a

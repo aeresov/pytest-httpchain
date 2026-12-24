@@ -63,7 +63,7 @@ from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit
 
 from pydantic import ValidationError
 
-from pytest_httpchain.body_redaction import json_scalars
+from pytest_httpchain.body_redaction import json_scalars, member_names
 from pytest_httpchain.errors import HttpChainError
 from pytest_httpchain.jsonref import REF_KEYS
 from pytest_httpchain.models import GraphQLBody
@@ -462,6 +462,9 @@ class _Builder:
         # The last suffix taken per name, so that a request repeated n times
         # (a page polling) finds its next free name at once, not in n tries.
         self._suffixes: dict[str, int] = {}
+        # What each field name met so far is (`is_secret_name`): a list's
+        # values are each judged by the one it is under.
+        self._secret_names: dict[str, bool] = {}
         self.files: list[str] = []
         self.notes: list[str] = []
 
@@ -499,11 +502,19 @@ class _Builder:
     def placeholders(self) -> list[Placeholder]:
         return list(self._secrets.values())
 
+    def is_secret_name(self, name: str) -> bool:
+        """Whether a query parameter or a body's field of this name holds a
+        secret: the redaction rules hide it as the one or the other."""
+        secret = self._secret_names.get(name)
+        if secret is None:
+            secret = self._secret_names[name] = self.redaction.redacts_query_param(name) or self.redaction.redacts_message_key(name)
+        return secret
+
     def is_secret_field(self, name: str, value: str) -> bool:
         """Whether a named value (query parameter, form or multipart field)
-        is a secret: hidden already (`_hidden`), or not empty and named as a
-        query parameter the redaction rules hide."""
-        return _hidden(value) or (bool(value) and self.redaction.redacts_query_param(name))
+        is a secret: hidden already (`_hidden`), or not empty and named as
+        one (`is_secret_name`)."""
+        return _hidden(value) or (bool(value) and self.is_secret_name(name))
 
     def field_value(self, name: str, value: str, what: str, stage: str) -> str:
         """A multipart field's value, or the text of a part sent as a file
@@ -605,16 +616,18 @@ class _Builder:
     def is_secret_member(self, name: str | None, value: Any) -> bool:
         """Whether a value of a JSON body, no object or list, is a secret:
         hidden already (`_hidden`), or a string or a number held by a member
-        the redaction rules would hide as a query parameter (``password``,
-        ``token``, in a list under it too). ``name`` is the nearest member's,
-        None outside any. An object under such a name is judged by its own
-        members' names: in a JSON Schema document, ``"password": {"type":
-        "string"}`` holds none."""
+        named as one (`is_secret_name`: ``password``, ``token``, in a list
+        under it too). ``name`` is what the nearest member is judged by
+        (`member_names`), None outside any. An object under such a name is
+        judged by its own members' names: in a JSON Schema document,
+        ``"password": {"type": "string"}`` holds none. Nor is ``NaN`` or a
+        number past the largest float one, which ``json_loads`` would send as
+        ``nan`` or ``inf``."""
         if isinstance(value, str):
-            return _hidden(value) or (bool(value) and name is not None and self.redaction.redacts_query_param(name))
+            return _hidden(value) or (bool(value) and name is not None and self.is_secret_name(name))
         if value is None or isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):
             return False
-        return name is not None and self.redaction.redacts_query_param(name)
+        return name is not None and self.is_secret_name(name)
 
     def json_value(self, value: Any, stage: str) -> Any:
         """A ``json`` body: strings escaped, and a secret member's string a
@@ -623,7 +636,8 @@ class _Builder:
 
         def walk(item: Any, name: str | None) -> Any:
             if isinstance(item, dict):
-                return {key: walk(member, key) for key, member in item.items()}
+                names = member_names(item.items(), name, self.redaction)
+                return {key: walk(member, judged) for (key, member), judged in zip(item.items(), names, strict=True)}
             if isinstance(item, list):
                 return [walk(member, name) for member in item]
             if not self.is_secret_member(name, item):
@@ -685,7 +699,7 @@ class _Builder:
         mark = text[: len(text) - len(document)]
         pieces: list[tuple[str, str | None]] = []
         end = 0
-        for name, value, start, stop in json_scalars(document) or ():
+        for name, value, start, stop in json_scalars(document, self.redaction) or ():
             if not self.is_secret_member(name, value):
                 continue
             base, what = _json_member(name)
@@ -789,8 +803,9 @@ class _Builder:
                     return {"text": written}, False
                 if media == _FORM:
                     # What curl's -d sends is typed so whatever it is: JSON or
-                    # XML is no form, and an `=` in it separates no field.
-                    if text.lstrip().startswith(("{", "[", "<")):
+                    # XML is no form, and an `=` in it separates no field. A
+                    # form may start with a list's index (`[0].name=ann`).
+                    if text.lstrip().startswith(("{", "[", "<")) and not _FORM_TEXT.fullmatch(text):
                         return {"text": escape(text)}, False
                     if (pairs := _form_pairs(text)) is not None and _mappable([name for name, _ in pairs]) and not self.any_secret(pairs):
                         return {"form": _grouped([(name, escape(value)) for name, value in pairs])}, exact == _FORM

@@ -303,17 +303,24 @@ def test_takes_for_json_what_json_loads_takes():
 def test_json_scalars():
     """Every value that is no container, in the text's order: the member it
     stands under, through the lists between them, what it is, and where."""
-    text = ' {"a": ["x", {"b": 1.50}, [-2]], "c": {}, "a": null, "\\u0064": "\\"" } '
-    assert [(name, value, text[start:end]) for name, value, start, end in json_scalars(text) or ()] == [
+
+    def scalars(text: str) -> list[tuple[str | None, Any, str]]:
+        return [(name, value, text[start:end]) for name, value, start, end in json_scalars(text, DEFAULT_REDACTION) or ()]
+
+    assert scalars(' {"a": ["x", {"b": 1.50}, [-2]], "c": {}, "a": null, "\\u0064": "\\"" } ') == [
         ("a", "x", '"x"'),
         ("b", 1.5, "1.50"),
         ("a", -2, "-2"),
         ("a", None, "null"),
         ("d", '"', '"\\""'),
     ]
-    assert json_scalars("7") == [(None, 7, 0, 1)]
-    assert json_scalars("[]") == []
-    assert json_scalars('{"a": 1} {"a": 2}') is None
+    assert scalars("7") == [(None, 7, "7")]
+    assert json_scalars("[]", DEFAULT_REDACTION) == []
+    assert json_scalars('{"a": 1} {"a": 2}', DEFAULT_REDACTION) is None
+    # A value that names nothing goes by the secret name beside it, else by
+    # that of what it is in, else by its own.
+    assert scalars('{"value": "x", "key": "pin_token", "value": [1]}') == [("pin_token", "x", '"x"'), ("key", "pin_token", '"pin_token"'), ("pin_token", 1, "1")]
+    assert scalars('{"token": [{"input": "x"}], "a": {"value": "y"}, "value": 2}') == [("token", "x", '"x"'), ("value", "y", '"y"'), ("value", 2, "2")]
 
 
 def test_redacted_value():
