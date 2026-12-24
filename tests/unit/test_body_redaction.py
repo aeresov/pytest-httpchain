@@ -3,6 +3,7 @@ export and the failure messages show in its place."""
 
 import json
 import random
+import time
 from typing import Any
 from urllib.parse import parse_qsl, urlencode
 
@@ -52,6 +53,24 @@ def multipart(*parts: tuple[str, bytes]) -> bytes:
             '{"issues": [{"input": "[REDACTED]", "path": [{"type": "object", "input": {"password": "[REDACTED]"}, "key": "password", "value": "[REDACTED]"}]}]}',
             id="input-of-a-path-of-objects",
         ),
+        # So does any other name for a value (`rejectedValue`), and more members name what one is.
+        pytest.param('{"field": "password", "rejectedValue": "p1"}', '{"field": "password", "rejectedValue": "[REDACTED]"}', id="rejected-value-of-a-field"),
+        pytest.param('{"field": "title", "rejectedValue": "p1"}', None, id="rejected-value-of-a-harmless-field"),
+        pytest.param(
+            '{"field": "password", "old_value": "p1", "newValue": ["p2"], "value_length": 2}',
+            '{"field": "password", "old_value": "[REDACTED]", "newValue": ["[REDACTED]"], "value_length": 2}',
+            id="values-of-a-field",
+        ),
+        pytest.param('{"token": {"stringValue": "t1"}}', '{"token": {"stringValue": "[REDACTED]"}}', id="string-value-of-its-object"),
+        # What `params` holds is about what the object around it is about.
+        pytest.param('{"field": "password", "params": {"value": "p1"}}', '{"field": "password", "params": {"value": "[REDACTED]"}}', id="value-in-params"),
+        pytest.param('{"field": "password", "Parameters": {"min": 8}, "params": "a=1"}', None, id="params-that-hold-no-value"),
+        pytest.param(
+            '{"field": "password", "params": {"name": "min", "value": {"value": 8}}}',
+            '{"field": "password", "params": {"name": "min", "value": {"value": "[REDACTED]"}}}',
+            id="params-in-depth",
+        ),
+        pytest.param('{"field": "password", "rule": {"value": 8}}', None, id="value-in-another-member"),
         pytest.param('{"apiKeys": ["k-1", 22, [3]]}', '{"apiKeys": ["[REDACTED]", "[REDACTED]", ["[REDACTED]"]]}', id="lists"),
         pytest.param('{"apiKeys": [{"id": 1, "value": "k-1"}]}', '{"apiKeys": [{"id": 1, "value": "[REDACTED]"}]}', id="value-in-a-list"),
         # In a list, one line with a space in it is a sentence about the field.
@@ -223,6 +242,115 @@ def test_multipart():
     assert copy.changes == (("p1", REDACTED), (b"\xff\x00", REDACTED), (JWT, REDACTED))
 
 
+# What libraries answer, or give an application to answer with, when they refuse
+# a password, cut down from real bodies: each repeats it, by a name of its own,
+# and many in a sentence too.
+_REJECTED = {
+    "spring": """{"status": 400, "errors": [{"codes": ["Size.c.password"], "arguments": [{"codes": ["password"], "code": "password"}, 64, 12],
+        "defaultMessage": "size must be between 12 and 64", "objectName": "c", "field": "credentials[0].password", "rejectedValue": "hunter2xx", "code": "Size"}]}""",
+    "spring-wrong-type": r"""{"errors": [{"defaultMessage": "Failed to convert property value of type 'java.lang.String'; For input string: \"hunter2xx\"",
+        "objectName": "f", "field": "password", "rejectedValue": "hunter2xx", "bindingFailure": true, "code": "typeMismatch"}], "path": "/f"}""",
+    "spring-data-rest": """{"errors": [{"entity": "Account", "property": "password", "invalidValue": "hunter2xx", "message": "size must be between 12 and 64"}]}""",
+    "class-validator": """[{"target": {"password": "hunter2xx"}, "value": "hunter2xx", "property": "password", "children": [],
+        "constraints": {"minLength": "password must be longer than 12 characters", "weak": "'hunter2xx' is weak"}}]""",
+    "express-validator-6": """{"errors": [{"value": "hunter2xx", "msg": "Invalid value", "param": "user.password", "location": "body"}]}""",
+    "yup": r"""{"value": {"password": "hunter2xx"}, "path": "password", "type": "typeError",
+        "params": {"value": null, "originalValue": "hunter2xx", "path": "password", "type": "number"},
+        "errors": ["password must be a `number` type, but the final value was: `NaN` (cast from the value `\"hunter2xx\"`)."]}""",
+    "mongoose": """{"errors": {"password": {"name": "ValidatorError", "message": "Path `password` (`hunter2xx`, length 9) is shorter than the minimum allowed length (12).",
+        "properties": {"message": "Path `password` (`hunter2xx`, length 9) is shorter than the minimum allowed length (12).", "type": "minlength",
+        "minlength": 12, "path": "password", "value": "hunter2xx"},
+        "kind": "minlength", "path": "password", "value": "hunter2xx"}},
+        "message": "U1 validation failed: password: Path `password` is invalid (hunter2xx)."}""",
+    "mongoose-cast": r"""{"stringValue": "\"hunter2xx\"", "valueType": "string", "kind": "Number", "value": "hunter2xx", "path": "password", "name": "CastError",
+        "message": "Cast to Number failed for value \"hunter2xx\" (type string) at path \"password\" for model \"U2\""}""",
+    "joi": r"""{"details": [{"message": "\"user.password\" with value \"hunter2xx\" fails to match the required pattern: /[A-Z]/", "path": ["user", "password"],
+        "type": "string.pattern.base", "context": {"regex": {}, "value": "hunter2xx", "label": "user.password", "key": "password"}}]}""",
+    "valibot": r"""[{"kind": "validation", "type": "regex", "input": "hunter2xx", "expected": "/[A-Z]/", "received": "\"hunter2xx\"",
+        "message": "Invalid format: Expected /[A-Z]/ but received \"hunter2xx\"", "path": [{"type": "object", "key": "password", "value": "hunter2xx"}]}]""",
+    "fluent-validation": """[{"propertyName": "credentials[0].password", "errorMessage": "'hunter2xx' is weak", "attemptedValue": "hunter2xx", "severity": 0,
+        "formattedMessagePlaceholderValues": {"PropertyName": "password", "PropertyValue": "hunter2xx", "PropertyPath": "credentials[0].password", "CollectionIndex": 0}}]""",
+    "aspnet-model-state": """{"password": {"rawValue": "hunter2xx", "attemptedValue": "hunter2xx", "validationState": 1,
+        "errors": [{"exception": null, "errorMessage": "The value 'hunter2xx' is not valid for password."}]}}""",
+    "symfony": r"""{"title": "Validation Failed", "detail": "[user][password]: \"\"hunter2xx\"\" is weak", "violations": [{"propertyPath": "[user][password]",
+        "title": "\"\"hunter2xx\"\" is weak", "template": "\"{{ value }}\" is weak",
+        "parameters": {"{{ value }}": "\"hunter2xx\"", "{{ limit }}": "12", "{{ value_length }}": "9"}}]}""",
+    "rust-validator": """{"credentials": {"0": {"password": [{"code": "length", "message": null, "params": {"value": "hunter2xx", "min": 12}}]}}}""",
+    "go-validator": """[{"Error": true, "FailedField": "C.Credentials[0].Password", "Tag": "min", "Value": "hunter2xx"}]""",
+    "huma": """{"title": "Unprocessable Entity", "errors": [{"message": "expected length >= 12", "location": "body.user.password", "value": "hunter2xx"}]}""",
+    "kubernetes": """[{"Type": "FieldValueInvalid", "Field": "spec.credentials[0].password", "BadValue": "hunter2xx", "Detail": "must be at least 12 characters"}]""",
+}
+
+
+@pytest.mark.parametrize("body", [pytest.param(body, id=library) for library, body in _REJECTED.items()])
+def test_rejected_password_that_an_error_repeats(body):
+    """Nothing but the password is hidden. A value that is a text in quotes of
+    its own is hidden with them, and a sentence keeps the ones it has."""
+    quoted_value = r': "\"hunter2xx\""'
+    expected = body.replace(quoted_value, ': "[REDACTED]"', 1) if '"stringValue"' in body or '"parameters"' in body else body
+    assert shown(body) == expected.replace("hunter2xx", REDACTED)
+
+
+@pytest.mark.parametrize(
+    ("value", "text", "expected"),
+    [
+        *(pytest.param("p1-x", f"got {quoted}!", f"got {quoted.replace('p1-x', REDACTED)}!", id=quoted) for quoted in ('"p1-x"', "'p1-x'", "`p1-x`", "(p1-x)", "[p1-x]")),
+        # As an exception's text is searched: a short one bare is as likely a word of the sentence's own.
+        pytest.param("admin", "admin is no password", None, id="bare"),
+        pytest.param("admin", "admin", None, id="same-text"),
+        pytest.param("admin", "'admin2', \"admin', (admin", None, id="not-in-quotes"),
+        pytest.param("twelve-chars", "twelve-chars is weak", "[REDACTED] is weak", id="long-one-bare"),
+        pytest.param("eleven-char", "eleven-char is weak", None, id="shorter-one-bare"),
+        pytest.param("off", "turned (off)", None, id="too-short-to-tell"),
+        # As written in the sentence: raw, or as JSON or Python's repr() write it.
+        pytest.param('p"1\\x', 'got "p"1\\x"', 'got "[REDACTED]"', id="raw"),
+        pytest.param('p"1\\x', 'got "p\\"1\\\\x"', 'got "[REDACTED]"', id="escaped"),
+        pytest.param("p\n1 x", "got 'p\\n1 x'", "got '[REDACTED]'", id="repr"),
+        pytest.param("caf\u00e9", 'got "caf\\u00e9" or "caf\u00e9"', 'got "[REDACTED]" or "[REDACTED]"', id="escaped-letter"),
+        # In quotes of its own, which the sentence may leave out.
+        pytest.param('"p1-x"', "got 'p1-x' for \"p1-x\"", "got '[REDACTED]' for \"[REDACTED]\"", id="quotes-of-its-own"),
+        pytest.param('"', 'got """', None, id="a-quote-alone"),
+    ],
+)
+def test_sentence_that_quotes_a_rejected_value(value, text, expected):
+    body = {"message": text, "errors": [{"field": "password", "rejectedValue": value, "why": [text]}]}
+    hidden = {"message": expected or text, "errors": [{"field": "password", "rejectedValue": REDACTED, "why": [expected or text]}]}
+    assert json.loads(shown(json.dumps(body))) == hidden
+    assert unpack_msgpack(copy_body(pack_msgpack(body), "application/msgpack", DEFAULT_REDACTION).content) == hidden
+    assert redacted_value(body, DEFAULT_REDACTION) == hidden
+
+
+def test_sentence_is_searched_for_rejected_values_alone():
+    """A secret with a name of its own is no refused one: a login's answer
+    keeps the role ``admin`` beside the password ``admin``."""
+    assert shown('{"password": "admin", "why": "role \'admin\'"}') == '{"password": "[REDACTED]", "why": "role \'admin\'"}'
+    harmless = '{"field": "role", "value": "admin", "why": "role \'admin\'"}'
+    assert shown(harmless) == harmless
+
+
+def test_sentence_is_shown_by_an_exception():
+    body = '{"field": "password", "value": "p1-x", "why": "\'p1-x\'", "url": "/r?token=t#\'p1-x\'"}'
+    hidden = '{"field": "password", "value": "[REDACTED]", "why": "\'p1-x\'", "url": "/r?token=[REDACTED]#\'[REDACTED]\'"}'
+    assert shown(body, Redaction(message_keys=["!why"], query_params=["token"])) == hidden
+
+
+def test_changes_of_a_sentence():
+    """In the body's order, each with what it shows as, for a failure message
+    that quotes it."""
+    copy = copy_body(b'{"why": "\'p1-x\' is weak", "field": "password", "value": "p1-x"}', "application/json", DEFAULT_REDACTION)
+    assert copy.changes == (("'p1-x' is weak", "'[REDACTED]' is weak"), ("p1-x", REDACTED))
+    assert copy.written == (("\"'p1-x' is weak\"", "\"'[REDACTED]' is weak\""), ('"p1-x"', '"[REDACTED]"'))
+
+
+def test_many_rejected_values_are_searched_for_at_once():
+    """One pass over the body's text, however many values it hides."""
+    errors = [{"field": "password", "value": f"value-number-{n}", "why": f"'value-number-{n}' is weak"} for n in range(5000)]
+    started = time.perf_counter()
+    copy = json.loads(shown(json.dumps(errors)))
+    assert time.perf_counter() - started < 5
+    assert copy == [{"field": "password", "value": REDACTED, "why": "'[REDACTED]' is weak"}] * 5000
+
+
 @pytest.mark.parametrize(
     ("disposition", "content", "expected"),
     [
@@ -245,6 +373,7 @@ def test_multipart_part(disposition, content, expected):
         pytest.param({"input": "p1", "id": "7", "Name": "DB_PASSWORD"}, {"input"}, id="after-its-value"),
         pytest.param({"type": "password", "Value": "p1", "value": "p2"}, {"Value", "value"}, id="type"),
         pytest.param({"path": "/user/password", "value": "p1"}, {"value"}, id="path"),
+        pytest.param({"field": "password", "newValue": "p1"}, {"newValue"}, id="field"),
         pytest.param({"name": "Report", "value": "p1"}, set(), id="harmless"),
         pytest.param({"value": "p1"}, set(), id="none"),
         pytest.param({"key": "DB_PASSWORD", "value": "true"}, set(), id="boolean"),

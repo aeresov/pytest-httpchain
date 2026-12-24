@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Reports, failure messages and redacted HAR files showed a password that a server's validation error
+  repeats under a name of its own. A name that ends in `value` is judged as `value` is now, and `field`,
+  `property`, `param`, `attribute` and `location` say what it is, as `name` and `path` do. That covers
+  Spring (`rejectedValue` beside `field`), Spring Data REST, class-validator and NestJS, yup, mongoose,
+  FluentValidation, ASP.NET Core's `ModelState`, express-validator 6 and huma, and Symfony and Rust's
+  validator crate, which put the value in `parameters` or `params`. Connection messages follow, and
+  `import har` and `import curl` write a placeholder for such a value (`{"field": "password",
+  "newValue": "..."}`). A count or a setting beside such a name is hidden with it (`{"field":
+  "password", "rule": "min", "value": 8}`): `!password` shows it, with the passwords.
+- The same body's messages that quote such a value hide it as well: ``Path `password` (`[REDACTED]`,
+  length 9) is shorter than the minimum allowed length (12).`` in a mongoose error, and in those of joi,
+  Valibot, yup and others. It is looked for in quotes or brackets from 4 characters on, and without them
+  from 12. An error that repeats a password in a sentence alone still shows it.
+
 ## [0.24.2] - 2026-12-24
 
 ### Fixed

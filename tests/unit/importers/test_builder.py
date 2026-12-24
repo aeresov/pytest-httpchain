@@ -447,6 +447,13 @@ SECRETS = [
         [("PASSWORD", "JSON body member 'password'")],
         id="json-patch",
     ),
+    # A change log's old and new value, by the field they were in.
+    pytest.param(
+        {"headers": [("Content-Type", "application/json")], "body": TextData('[{"field": "user.password", "newValue": "s3cret-1"}, {"field": "title", "newValue": "Dr"}]')},
+        {"body": {"json": [{"field": "user.password", "newValue": "{{ password }}"}, {"field": "title", "newValue": "Dr"}]}},
+        [("PASSWORD", "JSON body member 'password'")],
+        id="new-value-of-a-field",
+    ),
     # A body's field named as a header that holds one is a secret too, as a
     # report has it.
     pytest.param(

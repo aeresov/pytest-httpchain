@@ -24,7 +24,7 @@ looks for a secret in, each value taken by its real type, as the line writes it.
 
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from functools import lru_cache
 from typing import Any, cast
 from urllib.parse import unquote_plus
@@ -93,11 +93,22 @@ _MAX_KNOWN_NAME = 256
 _NOTHING = 0  # judged by what it is
 _HIDDEN = 1  # a secret
 _SHOWN = 2  # a ``!`` entry shows it
-_UNNAMED = 3  # ``value`` or ``input``: named by the members beside it
+_UNNAMED = 3  # a ``value`` or an ``input``: named by the members beside it
 
-# The members that name what an object's ``value`` or ``input`` is, in the
-# order they are asked (`Redaction.label`).
-_LABELS = ("name", "key", "loc", "path", "type")
+# A name that says its value is one, and no more: ``input``, ``value``, or one
+# ending in that, as validation errors call what they refuse
+# (``rejectedValue``, ``BadValue``, Symfony's ``{{ value }}``) and change logs
+# what was there (``old_value``).
+_VALUE_NAME = re.compile(r"input|.*value[ }]*", re.IGNORECASE | re.DOTALL)
+
+# The members that name what an object's ``value`` is, their separators
+# dropped, in the order they are asked (`Redaction.label`): those that hold a
+# name, those that hold a field's, which may be a path to it, and those that
+# hold a path. ``type`` is asked last.
+_NAMES = ("name", "key")
+_FIELDS = ("field", "fieldname", "failedfield", "property", "propertyname", "param", "parameter", "attribute")
+_PATHS = ("loc", "path", "location", "propertypath")
+_LABELS = {label: order for order, label in enumerate((*_NAMES, *_PATHS, *_FIELDS, "type"))}
 
 # A step of a path written with dots and brackets (`_path_names`): what a
 # bracket holds, a quoted ``]`` included, or a name between them.
@@ -291,8 +302,9 @@ class Redaction:
         return self._says(key) == _SHOWN
 
     def names_nothing(self, key: object) -> bool:
-        """Whether ``key`` is a ``value`` or an ``input`` no entry lists, which
-        take the name beside or around them (`label`)."""
+        """Whether ``key`` is a ``value``, an ``input`` or another name for a
+        value (`_VALUE_NAME`), and no entry lists it: it takes the name beside
+        or around it (`label`)."""
         return self._says(key) == _UNNAMED
 
     def _says(self, key: object) -> int:
@@ -307,7 +319,7 @@ class Redaction:
             elif _holds_secret(name, self.message_keys, self.shown_message_keys):
                 says = _HIDDEN
             else:
-                says = _UNNAMED if name.lower() in ("value", "input") else _NOTHING
+                says = _UNNAMED if _VALUE_NAME.fullmatch(name[-_MAX_KNOWN_NAME:]) else _NOTHING
             if len(name) <= _MAX_KNOWN_NAME:
                 if len(self._known_keys) >= _MAX_KNOWN_NAMES:
                     self._known_keys.clear()
@@ -316,21 +328,25 @@ class Redaction:
 
     def label(self, members: Iterable[tuple[Any, Any]]) -> str | None:
         """The secret name an object's ``value`` and ``input`` take from the
-        ``members`` beside them, which have none of their own: what ``name``
-        or ``key`` says (``{"name": "DB_PASSWORD", "value": "p1"}``), what
-        ``loc`` or ``path`` leads to (`_path_end`: a validation error's, a
-        JSON Patch operation's), or ``password`` where ``type`` is exactly
-        that (a form's field). The first that names a secret, or None: a
-        harmless ``name`` does not show what ``key`` calls a secret. The
+        ``members`` beside them, which have none of their own (`names_nothing`):
+        what ``name`` or ``key`` says (``{"name": "DB_PASSWORD", "value":
+        "p1"}``), what ``loc``, ``path`` or a validation error's ``field`` or
+        ``property`` leads to (`_path_end`), or ``password`` where ``type`` is
+        exactly that (a form's field). The first that names a secret, or None:
+        a harmless ``name`` does not show what ``key`` calls a secret. The
         members' own names in any case, as AWS writes them."""
         named: list[tuple[int, Any]] = []
         for key, member in members:
-            if issubclass(type(key), str) and (lowered := str.lower(key)) in _LABELS:
-                if lowered in ("loc", "path"):
-                    member = self._path_end(member)
-                elif lowered == "type" and not (issubclass(type(member), str) and str.__str__(member) == "password"):
-                    continue
-                named.append((_LABELS.index(lowered), member))
+            if not issubclass(type(key), str) or (order := _LABELS.get(label := str.lower(key).replace("_", ""))) is None:
+                continue
+            text = str.__str__(member) if issubclass(type(member), str) else None
+            if label in _NAMES or (label == "type" and text == "password"):
+                named.append((order, member))
+            elif label != "type":
+                named.append((order, end := self._path_end(member)))
+                # A field's name can have dots of its own (``stripe.api.key``).
+                if label in _FIELDS and text is not None and "/" not in text and "[" not in text and not self.shows_message_key(end):
+                    named.append((order, text))
         for _, name in sorted(named, key=lambda found: found[0]):
             if self.redacts_message_key(name):
                 return str.__str__(name)
@@ -339,8 +355,9 @@ class Redaction:
     def _path_end(self, path: Any) -> str | None:
         """The name that what is at the end of ``path`` goes by in a body: the
         last one that is no index (nor JSON Pointer's ``-``, a list's end),
-        unless an entry lists that number, and no ``value`` or ``input``. A path is a list of names (`_step_name`),
-        or text (`_path_names`)."""
+        unless an entry lists that number, and no ``value`` or the like
+        (`names_nothing`). A path is a list of names (`_step_name`), or text
+        (`_path_names`)."""
         steps: list[Any] = []
         if issubclass(type(path), str):
             steps = _path_names(str.__str__(path))
@@ -367,11 +384,12 @@ class Redaction:
         """A connection message (or what ``send()`` returned) as it may be
         shown: a copy, in which the value of each key naming a secret, at any
         depth, is ``[REDACTED]``, unless it is empty (null, ``""``, ``b""``,
-        ``[]`` or ``{}``), which hides nothing. So is a ``value`` or ``input``
-        whose object names a secret (`label`), and a JWT anywhere; a URL shows
-        without its credentials (`url`). Under a ``!`` entry's name a string,
-        and each of a list, shows as it is, and an object is judged by its own
-        keys. With message keys switched off, ``value`` itself.
+        ``[]`` or ``{}``), which hides nothing. So is a ``value`` or the like
+        (`names_nothing`) whose object names a secret (`label`), and a JWT
+        anywhere; a URL shows without its credentials (`url`). Under a ``!``
+        entry's name a string, and each of a list, shows as it is, and an
+        object is judged by its own keys. With message keys switched off,
+        ``value`` itself.
 
         Iterative, so a deep message is no RecursionError; a container met
         again is the same copy, so a shared one, or one holding itself, is
@@ -632,6 +650,41 @@ def _hide_cut(text: str, written: str, hidden: str = REDACTED, *, shortest: int 
             at += len(hidden) - shown
         start = at + len(_CUT_MARKER)
     return text
+
+
+# A secret of fewer characters is searched for in quotes alone: bare, it is as
+# likely a word of the text's own.
+MIN_BARE = 12
+
+# How many characters of a form `replacer` looks it up by, the fewest one has:
+# those of a quoted character.
+FORM_HEAD = 3
+
+
+def replacer(forms: Mapping[str, str], fits: Callable[[str, int, int], bool] | None = None) -> Callable[[str], str]:
+    """What replaces, in a text, each key of ``forms``, of `FORM_HEAD`
+    characters or more, by its value, the longest at each place that ``fits``
+    (given the text, and where the key starts and ends in it), in one pass: a
+    body can hold thousands of secrets, each written several ways."""
+    sizes: dict[str, set[int]] = {}
+    for form in forms:
+        sizes.setdefault(form[:FORM_HEAD], set()).add(len(form))
+    longest_first = {head: sorted(lengths, reverse=True) for head, lengths in sizes.items()}
+
+    def replaced(text: str) -> str:
+        pieces: list[str] = []
+        last = at = 0
+        while at <= len(text) - FORM_HEAD:
+            for size in longest_first.get(text[at : at + FORM_HEAD], ()):
+                if at + size <= len(text) and (shown := forms.get(text[at : at + size])) is not None and (fits is None or fits(text, at, at + size)):
+                    pieces += (text[last:at], shown)
+                    last = at = at + size
+                    break
+            else:
+                at += 1
+        return "".join(pieces) + text[last:]
+
+    return replaced
 
 
 def _listed_names(entries: Iterable[str], default: Iterable[str]) -> tuple[frozenset[str], frozenset[str]]:

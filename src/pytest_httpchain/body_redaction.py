@@ -8,9 +8,12 @@ A field is judged by its own name, by the rules a connection's messages go by
 
 - an object under a secret name is walked, its members judged by their own
   names, and so is a list, whose strings and numbers take its name;
-- ``value`` and ``input``, which name nothing, take the secret name beside
-  them (`Redaction.label`), a multipart part's from the parts beside it, or
-  else the one of the object or list they are in;
+- a ``value`` and the like, which name nothing (`Redaction.names_nothing`),
+  take the secret name beside them (`Redaction.label`), a multipart part's
+  from the parts beside it, or else the one of the object or list they are in;
+- a secret hidden that way is hidden too where another string of the body
+  quotes it, as a server's sentence about a value it refused does
+  (`_quotes_hidden`);
 - a sentence in a list under a secret name (``{"password": ["This field is
   required."]}``), and what is directly inside ``errors``, says why the field
   was refused, and is shown.
@@ -31,13 +34,13 @@ import email.message
 import email.utils
 import json
 import re
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from functools import cached_property
 from itertools import repeat
 from typing import Any, NamedTuple
 from urllib.parse import quote_plus, unquote_plus
 
-from pytest_httpchain.redaction import REDACTED, Redaction, is_boolean_text, is_jwt
+from pytest_httpchain.redaction import MIN_BARE, REDACTED, Redaction, is_boolean_text, is_jwt, replacer
 from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, ResponseCodec, pack_msgpack, selected_codec, unpack_msgpack
 
 # The largest text without a name of its own (a whole body, a multipart part)
@@ -45,6 +48,10 @@ from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, ResponseCodec, pa
 _MAX_UNNAMED_TEXT = 1 << 16
 # The largest multipart part that is read to see whether it names a secret.
 _MAX_LABEL = 1 << 12
+# The shortest value a sentence is searched for, in quotes or brackets
+# (`_quotes_hidden`): a shorter one is as likely a word of its own, ``(off)``.
+_MIN_QUOTED = 4
+_QUOTES = frozenset({'""', "''", "``", "()", "[]"})
 
 
 class BodyCopy(NamedTuple):
@@ -125,8 +132,13 @@ class _Name(NamedTuple):
     hidden: bool = False
     # A ``!`` entry shows it, whatever it looks like.
     shown: bool = False
-    # ``value`` or ``input``: named by what is around it.
+    # A ``value`` or the like: named by what is around it.
     unnamed: bool = False
+    # What an object under it holds is about what the object around it is
+    # about: a rule's ``params``, which Symfony puts the refused value in.
+    details: bool = False
+    # An unnamed value's, which other strings may quote.
+    borrowed: bool = False
     # Its members say what is wrong with the field each is named after.
     errors: bool = False
     # A sentence in a list under it is about the field, not its value: no
@@ -153,18 +165,45 @@ def _named(name: str, redaction: Redaction) -> _Name:
     return _Name(
         hidden=hidden,
         shown=shown,
-        unnamed=lowered in ("value", "input") and not hidden and not shown,
+        unnamed=redaction.names_nothing(name),
+        details=lowered in ("params", "parameters") and not hidden and not shown,
         errors=lowered in _ERRORS,
         sentences="authorization" not in lowered and "cookie" not in lowered,
     )
 
 
 def _changes(holder: list[Any], redaction: Redaction, *, shared: bool = False) -> list[_Change]:
-    """What is hidden in ``holder``'s one item, a body's value, in order: from
-    the top down, since a label can stand after the value it names. The holder
-    gives the value a place to be replaced in, as any value inside it has.
-    ``shared`` is for a value that is no body's: a container met again in it,
-    or one holding itself, is walked once by each name it is met under."""
+    """What is hidden in ``holder``'s one item, a body's value, in order. The
+    holder gives the value a place to be replaced in, as any value inside it
+    has. ``shared`` is for a value that is no body's: a container met again in
+    it, or one holding itself, is walked once by each name it is met under.
+
+    A second walk where the first hid a value that took its name from what is
+    around it, for the strings that quote one."""
+    borrowed: set[str] = set()
+    changes = _walked(holder, redaction, shared, borrowed)
+    return _walked(holder, redaction, shared, set(), _quotes_hidden(borrowed)) if borrowed else changes
+
+
+def _quotes_hidden(values: Iterable[str]) -> Callable[[str], str]:
+    """What hides ``values`` in a string that quotes one: in quotes or
+    brackets, and a long one without them too, as in an exception's text
+    (`failure_text`). Each as it is, and as JSON and ``repr()`` write it."""
+    forms: dict[str, str] = {}
+    for value in values:
+        # Symfony's and mongoose's come in quotes, which the sentence may not have.
+        if len(value) > 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if len(value) >= _MIN_QUOTED:
+            written = (value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1], repr(value)[1:-1])
+            forms |= dict.fromkeys(written, REDACTED)
+    return replacer(forms, lambda text, start, end: end - start >= MIN_BARE or text[max(start - 1, 0) : start] + text[end : end + 1] in _QUOTES)
+
+
+def _walked(holder: list[Any], redaction: Redaction, shared: bool, borrowed: set[str], quotes_hidden: Callable[[str], str] | None = None) -> list[_Change]:
+    """One walk of `_changes`, from the top down, since a label can stand
+    after the value it names. It adds the strings it hid that took their name
+    to ``borrowed``, and shows any other as ``quotes_hidden`` does."""
     changes: list[_Change] = []
     names: dict[str, _Name] = {}
     labels: dict[int, _Name | None] = {}
@@ -186,16 +225,21 @@ def _changes(holder: list[Any], redaction: Redaction, *, shared: bool = False) -
                 if isinstance(key, str) and (name := names.get(key, _NO_NAME)) is _NO_NAME:
                     name = names[key] = _named(key, redaction)
                 inside_errors = name.errors
-                if name.unnamed:
+                if name.unnamed or (name.details and isinstance(member, dict | _Object)):
                     if id(container) not in labels:
                         label = redaction.label(container.items() if is_dict else container)
                         labels[id(container)] = None if label is None else _named(label, redaction)
-                    name, excused = labels[id(container)] or inherited, False
+                    name, excused = (labels[id(container)] or inherited)._replace(borrowed=True), False
             else:
                 slot, member = item
                 name, excused, inside_errors = inherited, all_excused, errors
             if not isinstance(member, dict | list):
                 shown = _shown_scalar(member, name, excused, in_list=not is_object, redaction=redaction)
+                if shown is REDACTED:
+                    if name.borrowed and isinstance(member, str):
+                        borrowed.add(member)
+                elif quotes_hidden is not None and isinstance(shown, str) and not name.shown and (hidden := quotes_hidden(shown)) != shown:
+                    shown = hidden
                 if shown is not member:
                     changes.append(_Change(container, slot, member, shown))
                 continue
@@ -362,7 +406,7 @@ class JsonScalar(NamedTuple):
 
 def member_names(members: Collection[tuple[str, Any]], inherited: str | None, redaction: Redaction) -> list[str]:
     """The name each of an object's members is judged by: its own, but for a
-    ``value`` and an ``input``, which name nothing: the secret name beside them
+    ``value`` and the like, which name nothing: the secret name beside them
     (`Redaction.label`), or else ``inherited``, what the object itself is
     judged by, when that is one."""
     names = [name for name, _ in members]
@@ -561,7 +605,7 @@ class Multipart:
 
     @cached_property
     def _label(self) -> str | None:
-        """The secret name a ``value`` and an ``input`` take from the parts
+        """The secret name a ``value`` and the like take from the parts
         beside them, wherever these stand, as an object's members do
         (`Redaction.label`). Read once, and only for a body that has one."""
         return self._redaction.label((self._name(part), self._text(part)) for part in self.parts if part.end - part.start <= _MAX_LABEL)

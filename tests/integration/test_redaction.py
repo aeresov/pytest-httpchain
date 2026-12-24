@@ -50,18 +50,25 @@ _WRONG_STATUS = [{"verify": {"status": 201}}]
 _WRONG_TYPE = {"properties": {"received": {"properties": {"access_token": {"type": "integer"}}}}}
 # Failing logins: the secrets are in the bodies alone, and the last three
 # checks are about one of them.
+_REFUSAL = {
+    "user": "ann",
+    "message": "User validation failed: password: Path `password` (`s3cret-pass`, length 11) is too short.",
+    "errors": [{"field": "password", "rejectedValue": "s3cret-pass", "stringValue": '"s3cret-pass"'}],
+}
 _LEAKS = named(
     ("json", "/echo/json", {"json": _LOGIN}, _WRONG_STATUS),
     ("form", "/echo/form", {"form": _LOGIN}, _WRONG_STATUS),
     # Two whose secret has no name of its own, but one beside it.
     ("multipart", "/echo/form", {"multipart": {"fields": {"user": "ann", "key": "DB_PASSWORD", "value": "s3cret-pass"}}}, _WRONG_STATUS),
     ("json_patch", "/echo/json", {"json": [{"op": "replace", "path": "/users/ann/password", "value": "s3cret-pass"}]}, _WRONG_STATUS),
+    # A server's refusal, which repeats the password by a name of its own and in a sentence.
+    ("rejected", "/echo/json", {"json": _REFUSAL}, [{"verify": {"jmespath": {"received.message": "Welcome"}}}]),
     ("graphql", "/graphql", {"graphql": _LOGIN_MUTATION}, _WRONG_STATUS),
     ("jmespath", "/echo/json", {"json": _LOGIN}, [{"verify": {"jmespath": {"received.access_token": "s3cret-expected"}}}]),
     ("not_contains", "/echo/json", {"json": _LOGIN}, [{"verify": {"body": {"not_contains": ["s3cret-token"]}}}]),
     ("schema", "/echo/json", {"json": _LOGIN}, [{"verify": {"body": {"schema": _WRONG_TYPE}}}]),
 )
-_QUOTED_BY_THE_CHECK = ("jmespath", "not_contains", "schema")
+_QUOTED_BY_THE_CHECK = ("rejected", "jmespath", "not_contains", "schema")
 
 
 @pytest.mark.parametrize(("name", "path", "body", "response"), _LEAKS)
