@@ -1,6 +1,7 @@
 """Unit tests for importers/har.py: a HAR file's entries as the requests a
 scenario sends again, and the entries left out."""
 
+import base64
 import json
 import re
 from pathlib import Path
@@ -230,6 +231,9 @@ def test_multipart_params_that_are_no_part_are_skipped():
     assert request.body == PartsData((Part("a", value="1"),))
 
 
+_MULTIPART_TEXT = '--x-1\r\nContent-Disposition: form-data; name="password"\r\n\r\ns3cret\r\n--x-1--\r\n'
+
+
 @pytest.mark.parametrize(
     ("post_data", "body"),
     [
@@ -242,6 +246,25 @@ def test_multipart_params_that_are_no_part_are_skipped():
             {"mimeType": "multipart/form-data; boundary=x", "text": '--x\r\nContent-Disposition: form-data; name="password"\r\n\r\ns3cret\r\n--x--\r\n'},
             {"multipart": {"fields": {"password": "{{ password }}"}}},
             id="multipart",
+        ),
+        # The plugin's own export writes a type without its parameters.
+        pytest.param({"mimeType": "multipart/form-data", "text": _MULTIPART_TEXT}, {"multipart": {"fields": {"password": "{{ password }}"}}}, id="multipart-without-boundary"),
+        pytest.param(
+            {"mimeType": "multipart/form-data;", "text": base64.b64encode(_MULTIPART_TEXT.encode()).decode(), "encoding": "base64"},
+            {"multipart": {"fields": {"password": "{{ password }}"}}},
+            id="multipart-bytes-without-boundary",
+        ),
+        # Line ends as some recorders write them.
+        pytest.param(
+            {"mimeType": "multipart/form-data", "text": _MULTIPART_TEXT.replace("\r\n", "\n")},
+            {"multipart": {"fields": {"password": "{{ password }}"}}},
+            id="multipart-of-lines-without-boundary",
+        ),
+        # A boundary the type gives is the one, whatever its characters.
+        pytest.param(
+            {"mimeType": 'multipart/form-data; boundary="x&1"', "text": _MULTIPART_TEXT.replace("x-1", "x&1")},
+            {"multipart": {"fields": {"password": "{{ password }}"}}},
+            id="multipart-with-an-odd-boundary",
         ),
         pytest.param({"mimeType": "application/json", "text": '{"password": "s3cret"}'}, {"json": {"password": "{{ password }}"}}, id="json"),
     ],
@@ -265,6 +288,9 @@ def test_the_type_of_a_body_whose_header_was_not_recorded(post_data, body):
         # What the plugin's own export writes for a body without a type.
         pytest.param({"mimeType": "application/octet-stream", "text": "a"}, id="a-type-that-says-nothing"),
         pytest.param({"mimeType": "application/json", "text": ""}, id="no-body"),
+        # Without the boundary, it says less than no type.
+        pytest.param({"mimeType": "multipart/form-data", "text": "not multipart"}, id="multipart-of-no-parts"),
+        pytest.param({"mimeType": "multipart/form-data", "text": "not base64!", "encoding": "base64"}, id="multipart-of-no-bytes"),
         pytest.param({"mimeType": "", "text": "a"}, id="empty"),
         pytest.param({"text": "a"}, id="none"),
     ],

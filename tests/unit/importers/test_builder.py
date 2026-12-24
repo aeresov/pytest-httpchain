@@ -682,6 +682,17 @@ def test_multipart_recorded_as_bytes_is_taken_apart():
         assert body.scenario["stages"][0]["request"]["body"] == {"base64": data}
 
 
+def test_multipart_with_half_a_character_is_taken_apart():
+    """A HAR file's JSON can hold half of a surrogate pair, which is no text:
+    the part it is in is sent as bytes, and the others are read."""
+    text = '--b\r\nContent-Disposition: form-data; name="a"\r\n\r\nx\ud800\r\n--b\r\nContent-Disposition: form-data; name="password"\r\n\r\ns3cret\r\n--b--\r\n'
+    recorded = RecordedRequest("POST", "https://x.test/a", headers=[("Content-Type", "multipart/form-data; boundary=b")], body=TextData(text))
+    result = build_scenario([recorded], description="t")
+    assert result.scenario["stages"][0]["request"]["body"] == {
+        "multipart": {"fields": {"password": "{{ password }}"}, "files": {"a": {"base64": base64.b64encode(b"x\xed\xa0\x80").decode(), "filename": ""}}}
+    }
+
+
 def test_redacted_url_header_is_a_placeholder():
     """A report shows a Referer's credential as ``[REDACTED]``, which stands
     for the value it hid: a placeholder, never sent as written."""
@@ -781,6 +792,7 @@ def test_a_hidden_body_is_named_as_one():
     assert [(entry.env, entry.what) for entry in result.placeholders] == [("BODY", "the JSON body")]
 
 
+_LONG_WORD = "accountSecuritySettingsPersonalAccessManagementUserDefined"
 _LONG = "ctl00$MainContent$ChangeUserPassword$ChangePasswordContainerID"
 
 
@@ -801,6 +813,30 @@ _LONG = "ctl00$MainContent$ChangeUserPassword$ChangePasswordContainerID"
             _text(json.dumps({"name": "x" * 80 + " " + "y" * 80 + "password", "value": "s1"}), _JSON),
             [("y" * 52 + "password", "JSON body member ...'" + "y" * 52 + "password'")],
             id="one-long-word",
+        ),
+        # The word that says it is itself longer than the cut.
+        pytest.param(
+            {"method": "POST", "body": PartsData((Part(f"user[{_LONG_WORD}CurrentPassword]", value="s1"), Part(f"user[{_LONG_WORD}NewPassword]", value="s2")))},
+            [
+                ("tysettingspersonalaccessmanagementuserdefinedcurrentpassword", "multipart field ...'ySettingsPersonalAccessManagementUserDefinedCurrentPassword]'"),
+                ("curitysettingspersonalaccessmanagementuserdefinednewpassword", "multipart field ...'uritySettingsPersonalAccessManagementUserDefinedNewPassword]'"),
+            ],
+            id="long-word-in-brackets",
+        ),
+        # Punctuation or a number after it says nothing.
+        pytest.param(
+            _text(json.dumps({"0" * 64 + "Password[]": "s1", "1" * 64 + "Password_1": "s2"}), _JSON),
+            [
+                ("v_" + "0" * 52 + "password", "JSON body member ...'" + "0" * 50 + "Password[]'"),
+                ("v_" + "1" * 50 + "password_1", "JSON body member ...'" + "1" * 50 + "Password_1'"),
+            ],
+            id="number-after-a-long-word",
+        ),
+        # A variable's name takes the ASCII words, wherever they are.
+        pytest.param(
+            _text(json.dumps({"name": "Password (введите пароль, который вы получили по почте при регистрации)", "value": "s1"}), _JSON),
+            [("password", "JSON body member ...' пароль, который вы получили по почте при регистрации)'")],
+            id="another-alphabet",
         ),
         # Two names that end alike are two secrets, though a report hid what
         # they hold alike.
