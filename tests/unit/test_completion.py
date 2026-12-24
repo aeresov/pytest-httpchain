@@ -54,6 +54,30 @@ def test_left_out_by(pytester, options, expected):
     assert left_out_by(item, **{"keyword": "", "markexpr": "", "deselect": [], **options}) == expected
 
 
+@pytest.mark.parametrize(
+    ("option", "gone"),
+    [
+        ("markexpr", "_pytest.mark.MarkMatcher"),
+        ("markexpr", "_pytest.mark.MarkMatcher.from_markers"),
+        ("keyword", "_pytest.mark.KeywordMatcher"),
+        ("keyword", "_pytest.mark.KeywordMatcher.from_item"),
+        ("keyword", "_pytest.mark.expression.Expression"),
+        ("keyword", "_pytest.mark.expression.Expression.compile"),
+    ],
+)
+def test_left_out_by_without_pytests_matchers(pytester, monkeypatch, option, gone):
+    """A pytest that renames one leaves no way to tell what the expression
+    excludes. The stage stays out: one the user excluded must not run."""
+    item = pytester.getitem("def test_create(): pass", "test_create")
+    monkeypatch.delattr(gone)
+    options = {"keyword": "", "markexpr": "", "deselect": []}
+    flag = "-m" if option == "markexpr" else "-k"
+    assert left_out_by(item, **options | {option: "read"}) == f"left out: with pytest {pytest.__version__}, the plugin cannot tell whether {flag} 'read' excludes it"
+    # Nothing else asks pytest.
+    assert left_out_by(item, **options) is None
+    assert left_out_by(item, **options | {"deselect": [item.nodeid]}) == "left out by --deselect"
+
+
 def _stage(name: str, reads: str = "", saves: str = "", **fields: Any) -> dict[str, Any]:
     request = {"url": "http://x/" + (f"{{{{ {reads} }}}}" if reads else "")}
     response = [{"save": {"jmespath": {saves: "id"}}}] if saves else []

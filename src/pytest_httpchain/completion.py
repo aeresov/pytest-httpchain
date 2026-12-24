@@ -14,11 +14,6 @@ from typing import Any
 
 import pytest
 
-# Private, as pytest exports no way to ask what an expression matches; they
-# are the same in every pytest from 9.0 on (`test_left_out_by`).
-from _pytest.mark import KeywordMatcher, MarkMatcher
-from _pytest.mark.expression import Expression
-
 from pytest_httpchain.dataflow import DataFlow, analyze_dataflow
 from pytest_httpchain.models import Scenario
 from pytest_httpchain.scoping import connection_lifecycles
@@ -37,6 +32,8 @@ def rules_out(expression: str, has: Callable[..., bool]) -> bool:
     ``has`` does not find is tried both ways. An evaluation stops at the first
     name that decides it, so an assumption may make it ask about more.
     """
+    from _pytest.mark.expression import Expression  # private: see `_excluded_by`
+
     compiled = Expression.compile(expression)
 
     def could_match(assumed: Mapping[_Name, bool]) -> bool:
@@ -58,20 +55,45 @@ def rules_out(expression: str, has: Callable[..., bool]) -> bool:
     return not could_match({})
 
 
+def _excluded_by(item: pytest.Item, *, keyword: str, markexpr: str) -> str | None:
+    """Which of the two expressions rules ``item`` out, as the option giving it.
+
+    What an expression matches is asked of pytest's own matchers. They are
+    private, as pytest exports no way to ask, and the same in every pytest from
+    9.0 on (`test_left_out_by`). They are imported here and in `rules_out`, not
+    with this module, so that a release that renames one leaves the plugin
+    loading, and `left_out_by` to say what it cannot tell.
+    """
+    from _pytest.mark import KeywordMatcher, MarkMatcher
+
+    if markexpr and rules_out(markexpr, MarkMatcher.from_markers(item.iter_markers())):
+        return f"-m {markexpr!r}"
+    if keyword and rules_out(keyword, KeywordMatcher.from_item(item)):
+        return f"-k {keyword!r}"
+    return None
+
+
 def left_out_by(item: pytest.Item, *, keyword: str, markexpr: str, deselect: Sequence[str]) -> str | None:
     """Which of pytest's selection options, given their values, rules ``item``
     out, as a message says it (``left out by -m 'not slow'``), or None.
 
     ``--deselect`` names a stage by a prefix of its node id, as pytest reads
     it. The marks are those the item has now, one a conftest added included.
+
+    If this pytest cannot be asked about an expression, it is taken to rule the
+    stage out: one the user excluded must not send its request.
     """
     if deselect and item.nodeid.startswith(tuple(deselect)):
         return "left out by --deselect"
-    if markexpr and rules_out(markexpr, MarkMatcher.from_markers(item.iter_markers())):
-        return f"left out by -m {markexpr!r}"
-    if (keyword := keyword.strip()) and rules_out(keyword, KeywordMatcher.from_item(item)):
-        return f"left out by -k {keyword!r}"
-    return None
+    keyword = keyword.strip()
+    if not (markexpr or keyword):
+        return None
+    try:
+        option = _excluded_by(item, keyword=keyword, markexpr=markexpr)
+    except (ImportError, AttributeError, TypeError):  # renamed, or called another way
+        given = " or ".join(f"{flag} {value!r}" for flag, value in (("-m", markexpr), ("-k", keyword)) if value)
+        return f"left out: with pytest {pytest.__version__}, the plugin cannot tell whether {given} excludes it"
+    return None if option is None else f"left out by {option}"
 
 
 @dataclass(frozen=True, slots=True)
