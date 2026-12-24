@@ -11,7 +11,7 @@ are `plugin`'s; without the ``httpchain_complete_chains`` setting there is no
 import functools
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, override
 
 import pytest
 
@@ -45,6 +45,37 @@ class _Chain:
     key: ChainKey
     picked: list[pytest.Item]
     stages: dict[int, list[pytest.Item]]
+
+
+@dataclass(frozen=True, slots=True)
+class Added:
+    """The stages added to one scenario, by name, each instance of a
+    parametrized one with its id: ``create[red]``."""
+
+    earlier: tuple[str, ...]
+    cleanup: tuple[str, ...]
+
+    @override
+    def __str__(self) -> str:
+        cleanup = f"; cleanup: {', '.join(self.cleanup)}" if self.cleanup else ""
+        return ", ".join(self.earlier) + cleanup
+
+
+# A run that added more names them only under -v.
+_MOST_NAMED = 5
+
+
+def summary_lines(added: Mapping[str, Added], verbosity: int) -> list[str]:
+    """What the run says of the stages it ``added``, by scenario node id."""
+    if not added or verbosity < 0:
+        return []
+    count = sum(len(stages.earlier) + len(stages.cleanup) for stages in added.values())
+    if len(added) == 1 and count <= _MOST_NAMED:
+        return [f"httpchain: added {stages}" for stages in added.values()]
+    total = f"httpchain: added {count} stages to {len(added)} scenario{'s' if len(added) > 1 else ''}"
+    if verbosity == 0:
+        return [f"{total} (-v lists them)"]
+    return [total, *(f"  {scenario}: {stages}" for scenario, stages in added.items())]
 
 
 class Selection:
@@ -120,6 +151,14 @@ class Selection:
         option rules it out: the later ones may miss what it saved or did."""
         for message in self._left_out:
             warn_at_collection_finish(message)
+
+    def summary(self) -> dict[str, Added]:
+        """The stages added to each scenario, for `summary_lines`."""
+        names: dict[str, tuple[list[str], list[str]]] = {}
+        for item, is_cleanup in self.added:
+            # An item is named `test <index> - <stage>` (`factory`).
+            names.setdefault(scenario_nodeid(item), ([], []))[is_cleanup].append(item.name.partition(" - ")[2])
+        return {scenario: Added(tuple(earlier), tuple(cleanup)) for scenario, (earlier, cleanup) in names.items()}
 
     def _chains(self, items: list[pytest.Item]) -> list[_Chain]:
         chains: dict[tuple[int, ChainKey], _Chain] = {}
