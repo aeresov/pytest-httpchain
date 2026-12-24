@@ -98,8 +98,8 @@ def test_reserved_name_runtime_warning_under_error_filter(pytester, run_scenario
     """HTTPCHAIN027's runtime twin is a ScenarioValidationWarning; under
     filterwarnings=error it must surface as a clean stage failure that aborts
     the chain — not a raw warning-exception traceback that bypasses it."""
-    pytester.makepyfile(userfuncs="def make_reserved(response):\n    return {'response': 'shadowed'}\n")
-    steps = [{"verify": {"status": 200}}, {"save": {"user_functions": ["userfuncs:make_reserved"]}}]
+    pytester.makepyfile(saves_reserved="def make_reserved(response):\n    return {'response': 'shadowed'}\n")
+    steps = [{"verify": {"status": 200}}, {"save": {"user_functions": ["saves_reserved:make_reserved"]}}]
     scenario = {"stages": [stage("s0", response=steps), stage("s1")]}
     result = run_scenario(scenario, args=("-s", "-W", "error::pytest_httpchain.ScenarioValidationWarning"))
     result.assert_outcomes(failed=1, skipped=1)
