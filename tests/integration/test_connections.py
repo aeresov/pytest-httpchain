@@ -6,6 +6,7 @@ tests/unit/test_connections.py and test_carrier.py, with an in-process adapter;
 this is the round trip through pytest and TCP.
 """
 
+import re
 import socket
 import sys
 import threading
@@ -438,6 +439,7 @@ def resource_tenant(request):
 def resource(request, resource_tenant):
     pool = Pool()
     pool.label = getattr(request, "param", resource_tenant)
+    print("POOL-SETUP", pool.label)
 
     @contextmanager
     def lease():
@@ -593,10 +595,14 @@ def test_cleanup_interrupt_finishes_parent_fixtures(run_scenario, pytester, phas
     label = "one" if phase == "setup" else "default"
     assert f"ADAPTER-CLOSE {label}" in output
     assert f"LEASE-EXIT {label}" in output
-    assert f"POOL-TEARDOWN {label} 0" in output
+    # Before pytest 10, a parametrized fixture is replaced as the next stage
+    # sets up, and the interrupt waits for that; pytest 10 finishes it as its
+    # own stage ends, so the run stops with no other pool.
+    pools = [label, "default"] if phase == "setup" and int(pytest.version_tuple[0]) < 10 else [label]
+    assert re.findall(r"POOL-SETUP (\w+)", output) == pools
+    assert re.findall(r"POOL-TEARDOWN (\w+) 0", output) == pools
     assert "SIBLING-EXIT" in output
     if phase == "setup":
-        assert "POOL-TEARDOWN default 0" in output
         assert "ADAPTER-CONNECT default" not in output
 
 
