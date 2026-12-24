@@ -300,6 +300,7 @@ def test_exception_text_of_a_body_cut_after_the_secret(quotes, quoted):
 
 _REFUSAL: dict[str, Any] = {"path": "password", "value": "p1-x", "message": "Path `password` (`p1-x`, length 4) is too short.", "otp": "s3cret", "next": "https://x.test/?token=t1"}
 _REFUSAL |= {"id": 3, "oldPassword": "old-pass9", "session_token": 47110, "also": {"field": "otp", "value": 73519}, "code": "code '73519' is wrong"}
+_REFUSAL["login"] = {"name": "ann", "api_key": "real-key-1"}
 
 
 @pytest.mark.parametrize(
@@ -309,8 +310,10 @@ _REFUSAL |= {"id": 3, "oldPassword": "old-pass9", "session_token": 47110, "also"
         pytest.param("message", "Path `password` (`p1-x`, length 5) is long.", f"Path `password` (`{R}`, length 5) is long.", id="that-quotes-it"),
         pytest.param("message", "Path `password` (`p2-y`, length 4) is too short.", f"Path `password` (`{R}`, length 4) is too short.", id="the-same-with-another-value"),
         pytest.param("message", "https://x.test/?token=t2", f"https://x.test/?token={R}", id="a-secret-of-its-own"),
-        pytest.param("message", "p1-x is too short", R, id="that-has-it-without-quotes"),
-        pytest.param("message", "1-x", R, id="part-of-it"),
+        pytest.param("message", "p1-x is too short, not xp1-x or p1-x5", f"{R} is too short, not xp1-x or p1-x5", id="that-has-it-without-quotes"),
+        pytest.param("message", "p1-x", R, id="it-alone"),
+        pytest.param("code", "7351", R, id="part-of-it"),
+        pytest.param("code", "735", "735", id="a-few-characters-of-it"),
         pytest.param("message", ["Path", "p1-x", 5, None, ""], ["Path", R, 5, None, ""], id="a-list"),
         pytest.param("[message]", ["`password` is required"], ["`password` is required"], id="in-a-list"),
         pytest.param("[message]", {"a": ["got `p1-x`"], "b": 4}, {"a": [f"got `{R}`"], "b": 4}, id="in-an-object"),
@@ -326,6 +329,9 @@ _REFUSAL |= {"id": 3, "oldPassword": "old-pass9", "session_token": 47110, "also"
         pytest.param("join('-', [otp, 'admin'])", "other-user", R, id="made-of-a-secret"),
         pytest.param("""join('', ['"', otp, '-admin'])""", "other-user", R, id="made-of-a-secret-and-a-quote"),
         pytest.param("value", "p2-y", R, id="the-value"),
+        # The plugin's text, not a server's sentence.
+        pytest.param("to_string(login)", '"api_key":"expected-key-9"', R, id="made-of-an-object"),
+        pytest.param("[message, to_string(login)]", ['"api_key":"expected-key-9"'], R, id="made-of-an-object-in-a-list"),
     ],
 )
 def test_expected_of_a_sentence_that_quotes_a_secret(expression, expected, shown):
@@ -334,6 +340,75 @@ def test_expected_of_a_sentence_that_quotes_a_secret(expression, expected, shown
     view = BodyView.of_response(httpx.Response(200, json=_REFUSAL), DEFAULT_REDACTION)
     actual = jmespath.search(expression, _REFUSAL)
     assert view.expected(expression, expected, actual, view.found(expression, actual)) == shown
+
+
+@pytest.mark.parametrize(
+    ("password", "expected", "shown"),
+    [
+        pytest.param("short", "Path `password` (`short`, length 5) is shorter than 12.", f"Path `password` (`{R}`, length 5) is shorter than 12.", id="part-of-a-word"),
+        pytest.param("password", "The password is too weak", f"The {R} is too weak", id="a-word"),
+        pytest.param("!weak", "is it!weak, !weak or !weaker", f"is it{R}, {R} or !weaker", id="starts-with-no-letter"),
+        pytest.param("weak?!", "weak?!no, weak?! no, too weak", f"{R}no, {R} no, too weak", id="ends-with-no-letter"),
+    ],
+)
+def test_expected_of_a_sentence_that_quotes_a_common_word(password, expected, shown):
+    """What is wanted still says what differs."""
+    message = f"Path `password` (`{password}`, length 5) is shorter than 8."
+    view = BodyView.of_response(httpx.Response(200, json={"path": "password", "value": password, "message": message}), DEFAULT_REDACTION)
+    assert view.expected("message", expected, message, view.found("message", message)) == shown
+
+
+def test_expected_of_a_sentence_that_quotes_secrets_that_are_quotes():
+    """Where one ends and the next starts is not told, but both are hidden."""
+    body = [{"field": "password", "value": "''ab", "message": "bad: '''ab''p2-y'"}, {"field": "password", "value": "p2-y"}]
+    view = BodyView.of_response(httpx.Response(200, json=body), DEFAULT_REDACTION)
+    message = body[0]["message"]
+    assert view.found("[0].message", message).value == f"bad: '{R}''{R}'"
+    assert view.expected("[0].message", f"not {message}", message, view.found("[0].message", message)) == f"not bad: '{R}''{R}'"
+
+
+def test_expected_of_sentences_that_quote_a_secret_that_starts_like_another():
+    errors = [{"field": "password", "value": value, "message": f"'{value}' is bad"} for value in ("p1-x", "p1-x-y")]
+    view = BodyView.of_response(httpx.Response(200, json=errors), DEFAULT_REDACTION)
+    actual = [error["message"] for error in errors]
+    assert view.expected("[].message", "neither p1-x nor p1-x-y", actual, view.found("[].message", actual)) == f"neither {R} nor {R}"
+
+
+def test_expected_of_a_text_made_of_what_the_body_holds():
+    """What JSON puts in quotes is a member or an item, not what a sentence
+    is about: the secret expected in its place has nothing else to hide it."""
+    body = {"user": {"api_key": "k-1234"}, "api_keys": ["k-1234"], "field": "password", "value": "p1-x", "nested": "[" * 100_000 + "'p1-x'", "message": "[p1-x] is bad"}
+    view = BodyView.of_response(httpx.Response(200, json=body), DEFAULT_REDACTION)
+    for expression, actual, expected in (
+        ("to_string(api_keys)", '["k-1234"]', '["other-key"]'),
+        ("join(' ', [message, to_string(user)])", '[p1-x] is bad {"api_key":"k-1234"}', '[p1-x] is bad {"api_key":"other-key"}'),
+    ):
+        assert view.expected(expression, expected, actual, view.found(expression, actual)) == R
+    for name in ("message", "nested"):
+        assert view.expected(name, "p1-x is fine", body[name], view.found(name, body[name])) == f"{R} is fine"
+
+
+def test_expected_of_a_sentence_that_quotes_very_many_secrets():
+    errors: list[Any] = [{"field": "password", "value": f"p1-{n}"} for n in range(5_000)]
+    message = " ".join(f"'{error['value']}'" for error in errors)
+    view = BodyView.of_response(httpx.Response(200, json=[*errors, {"message": message}]), DEFAULT_REDACTION)
+    assert view.expected("[-1].message", "none", message, view.found("[-1].message", message)) == R
+
+
+def test_expected_of_very_many_sentences():
+    """No message shows that many. Each compared with each took a minute."""
+    errors = [{"field": "password", "value": f"p1-{n}", "message": f"{n}: 'p1-{n}' is bad"} for n in range(10_000)]
+    view = BodyView.of_response(httpx.Response(200, json=errors), DEFAULT_REDACTION)
+    actual = [error["message"] for error in errors]
+    started = time.process_time()
+    assert view.expected("[].message", actual[1:], actual, view.found("[].message", actual)) == R
+    assert view.expected("[:9].message", actual[:2], actual[:9], view.found("[:9].message", actual[:9])) == [f"0: '{R}' is bad", f"1: '{R}' is bad"]
+    assert time.process_time() - started < 5
+
+
+def test_exception_text_of_a_secret_that_is_all_quotes():
+    request = httpx.Request("POST", "https://x.test/", json={"password": "'" * 5_000})
+    assert _exception_text("got nothing", httpx.Response(400, request=request)) == "got nothing"
 
 
 def test_expected_of_a_message():
@@ -355,6 +430,8 @@ def test_exception_text_of_a_value_in_quotes_of_its_own():
     """Symfony puts the value it refused in quotes."""
     response = httpx.Response(422, json={"propertyPath": "password", "parameters": {"{{ value }}": '"p1-x"'}})
     assert _exception_text("refused \"p1-x\", sent 'p1-x', not p1-x", response) == f"refused \"{R}\", sent '{R}', not p1-x"
+    long = httpx.Response(422, json={"propertyPath": "password", "parameters": {"{{ value }}": '"twelve-chars"'}})
+    assert _exception_text("sent twelve-chars", long) == f"sent {R}"
 
 
 def test_exception_text_of_other_bodies():

@@ -526,8 +526,11 @@ class TestMessage:
     @pytest.mark.parametrize(
         ("name", "nothing"),
         [
-            *((name, True) for name in ("value", "Input", "{{ value }}", "{{value}}", "Rejected Value", "rejected_value", "rejected-value", "BadValue", "NEW_VALUE")),
-            *((f"{word}Value", True) for word in ("attempted", "attribute", "bad", "current", "dupe", "invalid", "new", "old", "original")),
+            *(
+                (name, True)
+                for name in ("value", "Input", "{{ value }}", "{{value}}", "{{ compared_value }}", "Rejected Value", "rejected_value", "rejected-value", "BadValue", "NEW_VALUE")
+            ),
+            *((f"{word}Value", True) for word in ("attempted", "attribute", "bad", "compared", "comparison", "current", "dupe", "invalid", "new", "old", "original")),
             *((f"{word}Value", True) for word in ("param", "parameter", "previous", "property", "rejected", "string", "submitted")),
             # A secret by its own words, a name that says more, which a count or a
             # setting may have, and one an entry lists.

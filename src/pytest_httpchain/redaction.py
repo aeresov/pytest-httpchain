@@ -98,12 +98,13 @@ _DETAILS = 4  # a rule's ``params``: an object there is about what the one aroun
 
 # A name that says its value is one, and no more: ``input``, ``value``, and
 # what validation errors call the one they refuse (``rejectedValue``,
-# ``BadValue``, Symfony's ``{{ value }}``) and change logs the one that was
+# ``BadValue``, Symfony's ``{{ value }}``) or compare it with
+# (``ComparisonValue``: a password's is another password), and change logs the one that was
 # there (``old_value``). Not any name ending so: ``minValue`` and
 # ``validator_value`` are a rule's, ``usd_value`` a count.
 _VALUE_NAME = re.compile(
-    r"input|value|\{\{ *value *\}\}"
-    r"|(?:attempted|attribute|bad|current|dupe|field|invalid|new|old|original|param|parameter|previous|property|raw|rejected|string|submitted)[ _-]?value",
+    r"input|value|\{\{ *(?:compared_)?value *\}\}"
+    r"|(?:attempted|attribute|bad|compared|comparison|current|dupe|field|invalid|new|old|original|param|parameter|previous|property|raw|rejected|string|submitted)[ _-]?value",
     re.IGNORECASE,
 )
 _DETAILS_NAMES = frozenset({"params", "parameters"})

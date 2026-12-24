@@ -366,6 +366,15 @@ def test_equal_value_that_no_secret_names_is_shown(body):
     assert shown(body).startswith(first.rstrip('"'))
 
 
+@pytest.mark.parametrize("blank", ['""', "''", "null"])
+def test_text_for_a_value_that_is_blank(blank):
+    """As Symfony and mongoose write one: often the reason, and no secret."""
+    body = json.dumps({"propertyPath": "password", "parameters": {"{{ value }}": blank}, "title": f"{blank} is blank"})
+    assert shown(body) == body
+    secret = json.dumps({"password": blank})
+    assert shown(secret) == secret.replace(json.dumps(blank), '"[REDACTED]"')
+
+
 def test_longest_of_the_values_that_fit_is_hidden():
     """Whatever their lengths: one holds the quote that closes another."""
     for size in range(5, 40):

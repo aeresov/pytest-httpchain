@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `name` and `path` do. That covers Spring (`rejectedValue` beside `field`), Spring Data REST,
   class-validator and NestJS, yup, mongoose, FluentValidation, ASP.NET Core's `ModelState`,
   express-validator 6 and huma, and Symfony and Rust's validator crate, which put the value in
-  `parameters` or `params`. Connection messages follow, and `import har` and `import curl` write a
+  `parameters` or `params`; also the value another is compared with, where a password's confirmation
+  differs from it (FluentValidation's `ComparisonValue`, Symfony's `{{ compared_value }}`). Connection messages follow, and `import har` and `import curl` write a
   placeholder for such a value (`{"field": "password", "newValue": "..."}`). A count or a setting beside
   such a name is hidden with it (`{"field": "password", "rule": "min", "value": 8}`): `!password` shows
   it, with the passwords.
