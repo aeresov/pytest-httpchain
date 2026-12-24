@@ -9,19 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `import har` and `import curl` make a secret in a JSON body a placeholder whatever the body's
-  `Content-Type`. Under one that does not say JSON (`application/x-amz-json-1.1`, `text/plain`), or
-  without one, a password was written into the scenario in clear. So it was in JSON sent as
-  `application/json` that has a member twice, `NaN` or a number past the largest float, a byte-order
-  mark, or more than 100 levels.
-- `import har` and `import curl` also make these fields of a body placeholders: a `value` or `input`
-  whose secret name is beside or around it (`{"type": "password", "value": "..."}`,
-  `key=DB_PASSWORD&value=...`), a `cookie` or `set-cookie` field, and the secret fields of a form that
-  starts with a list's index (`[0].Password=...`). They were written in clear too. If you imported requests like these, look for their passwords in the scenario, and
-  replace those you shared or committed.
+- **Heads-up:** `import har` and `import curl` wrote the secrets of some request bodies into the
+  scenario in clear. If you imported requests like these, look for their passwords in the scenario,
+  and replace those you shared or committed. Each is a placeholder now:
+  - in JSON sent under a `Content-Type` that does not say so (`application/x-amz-json-1.1`,
+    `text/plain`) or without one, and in JSON sent as `application/json` that has a member twice,
+    `NaN` or a number past the largest float, a byte-order mark, or more than 100 levels;
+  - a `value` or `input` whose secret name is beside or around it
+    (`{"type": "password", "value": "..."}`, `key=DB_PASSWORD&value=...`);
+  - a `cookie` or `set-cookie` field;
+  - in a form that starts with a list's index (`[0].Password=...`);
+  - in a form or multipart body of a HAR file that gives its type in `postData` alone, without a
+    `Content-Type` header. The request is also sent as that type.
 - A JSON body that an import writes as `text` with a placeholder in it keeps the rest as recorded:
   its spacing, and its numbers and strings as they were spelled. It was written again as JSON.
-- The variable an import names after a secret is at most 60 characters long, as a stage's name is.
+- An import names the variable of a secret with a very long name after the end of that name, its last
+  60 characters or so.
 
 ## [0.24.0] - 2026-12-24
 

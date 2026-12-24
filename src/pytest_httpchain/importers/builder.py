@@ -219,9 +219,10 @@ _LIST_FORM = re.compile(r"\s*\[[^][\s,\"{}=&]*\][^\s\"{=&]*=")
 _NAME_WORD = re.compile(r"[^0-9A-Za-z]+")
 _MAX_STAGE_NAME = 60
 
-# How much of a name a placeholder's own takes, and a note quotes: what is
-# beside a `value` can be a text of any length.
+# How much of a name a placeholder's own takes, and a note quotes (`_name_end`):
+# what is beside a `value` can be a text of any length.
 _MAX_SECRET_NAME = 60
+_FIRST_WORD = re.compile(r"[0-9A-Za-z]+")
 
 _NOT_JSON = object()
 
@@ -238,6 +239,13 @@ _REQUEST_KEYS = ("method", "url", "params", "headers", "auth", "body", "timeout"
 def media_type(content_type: str | None) -> str:
     """A Content-Type's media type, lowercase and without parameters."""
     return (content_type or "").split(";", 1)[0].strip().lower()
+
+
+def has_body_form(content_type: str) -> bool:
+    """Whether the import reads a body of this type, rather than write its
+    text: JSON, a form or a multipart one."""
+    media = media_type(content_type)
+    return media in (_FORM, _MULTIPART) or _is_json_type(media)
 
 
 def parse_cookie_header(value: str) -> list[tuple[str, str]]:
@@ -298,9 +306,22 @@ def _json_member(name: str | None) -> tuple[str, str]:
     return ("body", "the JSON body") if name is None else (name, f"JSON body member {_quoted(name)}")
 
 
+def _name_end(name: str) -> str:
+    """The end of a long name, from a word on, and any other name whole: its
+    last words say which secret it is (ASP.NET's
+    ``ctl00$MainContent$...$NewPassword``)."""
+    if len(name) <= _MAX_SECRET_NAME:
+        return name
+    # With the character before, which tells whether the first word is whole.
+    end = name[-_MAX_SECRET_NAME - 1 :]
+    cut = _FIRST_WORD.match(end)
+    return end[cut.end() :] or end[1:] if cut else end
+
+
 def _quoted(name: str) -> str:
-    """A field's name as a placeholder's note quotes it, a long one cut."""
-    return repr(name) if len(name) <= _MAX_SECRET_NAME else f"{name[:_MAX_SECRET_NAME]!r}..."
+    """A field's name as a placeholder's note quotes it (`_name_end`)."""
+    end = _name_end(name)
+    return repr(name) if end == name else f"...{end!r}"
 
 
 def _form_pairs(text: str) -> list[tuple[str, str]] | None:
@@ -368,12 +389,12 @@ def _joined_text(pieces: list[tuple[str, str | None]], separator: str) -> str:
 
 
 def _var_name(base: str) -> str:
-    """``base`` as a variable name a template can read: lowercase words
-    joined by ``_``, of its start when it is long, never a keyword, a
-    built-in's name or ``response``,
-    which would shadow what the engine provides, nor one whose environment
-    variable the shell sets itself (``PWD``, ``OLDPWD``: a directory)."""
-    name = _NAME_WORD.sub("_", base[:_MAX_SECRET_NAME]).strip("_").lower() or "secret"
+    """``base`` (`_name_end`) as a variable name a template can read:
+    lowercase words joined by ``_``, never a keyword, a built-in's name or
+    ``response``, which would shadow what the engine provides, nor one whose
+    environment variable the shell sets itself (``PWD``, ``OLDPWD``: a
+    directory)."""
+    name = _NAME_WORD.sub("_", _name_end(base)).strip("_").lower() or "secret"
     if name[0].isdigit():
         name = f"v_{name}"
     if keyword.iskeyword(name) or keyword.issoftkeyword(name) or name in TEMPLATE_BUILTINS or name in ("response", "pwd", "oldpwd"):
@@ -499,10 +520,12 @@ class _Builder:
     def placeholder(self, base: str, value: str, what: str, stage: str) -> str:
         """The ``vars`` entry standing for ``value`` in ``stage``."""
         name = _var_name(base)
-        entry = self._secrets.get((name, value))
+        # Two long names that end alike are two secrets.
+        key = (name if len(base) <= _MAX_SECRET_NAME else base, value)
+        entry = self._secrets.get(key)
         if entry is None:
             var = self._unique(name, self._vars)
-            entry = self._secrets[(name, value)] = Placeholder(var, var.upper(), what)
+            entry = self._secrets[key] = Placeholder(var, var.upper(), what)
         # Stages are built in order, so one already listed is the last.
         if not entry.stages or entry.stages[-1] != stage:
             entry.stages.append(stage)
@@ -523,9 +546,9 @@ class _Builder:
         ``name`` is what the field it stands under is judged by
         (`member_names`), None outside any. An object under such a name is
         judged by its own members' names: in a JSON Schema document,
-        ``"password": {"type": "string"}`` holds none. Nor is ``NaN`` or a
-        number past the largest float one, which ``json_loads`` would send as
-        ``nan`` or ``inf``."""
+        ``"password": {"type": "string"}`` holds none. ``NaN`` and a number
+        past the largest float are no secrets either: ``json_loads`` would send
+        them as ``nan`` and ``inf``."""
         if isinstance(value, str) and _hidden(value):
             return True
         if name is None or value is None or value == "" or isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):

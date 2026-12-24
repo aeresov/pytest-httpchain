@@ -557,10 +557,11 @@ environment variable, the way the docs pass a secret (see
       each of a list's under that name. An object under the name is judged by its
       own members, since a JSON Schema's `"password": {"type": "string"}` holds
       none;
-    - a field or member called `value` or `input`, which says nothing itself, when
-      what is beside it names a secret (`{"name": "DB_PASSWORD", "value": "..."}`,
-      `{"type": "password", "value": "..."}`), or the JSON member it is in does. It
-      is named after that (`db_password`);
+    - a field or member called `value` or `input`, which says nothing itself, by
+      the secret name a `name`, a `key` or the last item of a `loc` beside it
+      gives (`{"name": "DB_PASSWORD", "value": "..."}`), beside a `type` that is
+      `password`, or in a JSON member with a secret name. It is named after that
+      (`db_password`);
 - the same when the name is on no list but ends in a word for a secret, as the
   report hides it too, however it is cased or joined: a token, secret, password, passphrase,
   credential, signature, assertion, JWT, one-time password (`otp`), or an API,
@@ -592,7 +593,9 @@ sent as `null`, as a `json` body sends a `null`; in a JSON body written as
 A number is read with `json_loads`, which an unset one fails.
 
 Everything else is copied as recorded, and a secret can be among it: one under
-a name that does not say so (`key`, `code`, `session_id`), in a URL's path, in
+a name that does not say so (`key`, `code`, `session_id`), in a `value` that
+another member names (`path` in a JSON Patch or SCIM request) or a form's nested
+name holds (`variables[][value]`), in a URL's path, in
 the query of a URL that a body field, a parameter or a header other than those
 three holds, in a GraphQL query's text, in JSON that is itself the text of a
 JSON member, a form field or a multipart part, in bytes recorded as base64, or
