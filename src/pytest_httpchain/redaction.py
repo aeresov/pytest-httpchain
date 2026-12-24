@@ -99,11 +99,12 @@ _UNNAMED = 3  # ``value`` or ``input``: named by the members beside it
 # order they are asked (`Redaction.label`).
 _LABELS = ("name", "key", "loc", "path", "type")
 
-# The names in a path written as text (`Redaction._path_end`): a JSON
-# Pointer's (``/users/3/password``), or one with dots, brackets or colons
-# (``users[3].password``, ``$['password']``, SCIM's ``urn:...:User:password``).
-# SCIM's filter (``emails[type eq "work"].value``) is matched as no name.
-_PATH_NAME = re.compile(r"\[[^\]]*\s[^\]]*\]|([^/.:\[\]'\"]+)")
+# A step of a path written with dots and brackets (`_path_names`): what a
+# bracket holds, a quoted ``]`` included, or a name between them.
+_PATH_STEP = re.compile(r"""\[((?:"[^"]*"|'[^']*'|[^]["'])*+)\]|([^].[]+)""")
+_QUOTED = re.compile(r"""\s*(?:"([^"]*)"|'([^']*)')\s*""")
+# What SCIM puts before an attribute's name: its schema.
+_SCHEMA_URN = re.compile(r"^(?i:urn):(?:[^:[]*:)+")
 
 
 def names_secret(name: str) -> bool:
@@ -126,6 +127,24 @@ def is_url(text: str) -> bool:
     """Whether the whole of ``text`` is a URL that may carry credentials: with
     a scheme, or from a ``/`` on (a link the server gave relative)."""
     return _URL.fullmatch(text) is not None
+
+
+def _path_names(path: str) -> list[str]:
+    """The names, and the indexes, in a path written as text: with slashes,
+    as a JSON Pointer has them (``/users/3/password``), each whole whatever is
+    in it, or with dots and brackets (``users[3].password``,
+    ``$['a.password']``), where a filter (``emails[type eq "work"].value``)
+    is none. Of a long path, those at its end."""
+    end = _SCHEMA_URN.sub("", path[-_MAX_KNOWN_NAME:], count=1)
+    if path.startswith(("/", "#/")) or ("/" in end and "[" not in end):
+        return [name.replace("~1", "/").replace("~0", "~") for name in end.split("/")]
+    names = []
+    for bracket, name in _PATH_STEP.findall(end):
+        if quoted := _QUOTED.fullmatch(bracket):
+            names.append(quoted[1] or quoted[2] or "")
+        elif " " not in bracket and "?" not in bracket:
+            names.append(name or bracket)
+    return names
 
 
 class Redaction:
@@ -311,13 +330,13 @@ class Redaction:
         """The name that what is at the end of ``path`` goes by in a body: the
         last one that is no index (nor JSON Pointer's ``-``, a list's end) and
         no ``value`` or ``input``. A path is a list of names, or text
-        (`_PATH_NAME`), of any length: read from its end alone."""
-        steps: Iterable[Any] = ()
+        (`_path_names`)."""
+        steps: list[Any] = []
         if issubclass(type(path), str):
-            steps = _PATH_NAME.findall(str.__str__(path)[-_MAX_KNOWN_NAME:])
+            steps = _path_names(str.__str__(path))
         elif issubclass(type(path), list | tuple):
-            steps = path
-        for step in reversed(list(steps)):
+            steps = list(path)
+        for step in reversed(steps):
             if issubclass(type(step), str) and (name := str.__str__(step)) and name != "-" and not name.isdecimal() and not self.names_nothing(name):
                 return name
         return None

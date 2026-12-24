@@ -258,6 +258,23 @@ def test_multipart_value_takes_the_secret_name_beside_it(fields, hidden):
     assert parse_qsl(copy_body(urlencode(fields).encode(), FORM, DEFAULT_REDACTION).content.decode(), keep_blank_values=True) == list(expected.items())
 
 
+def test_multipart_label_is_looked_for_once():
+    """Each look reads every part's headers: one for each ``value`` of a body
+    that has thousands would take minutes."""
+
+    class Counted(Redaction):
+        looks = 0
+
+        def label(self, members):
+            self.looks += 1
+            return super().label(members)
+
+    redaction = Counted(message_keys=["pin"])
+    values = [('name="value"', b"p%d" % i) for i in range(50)]
+    copy = copy_body(multipart(*values, ('name="key"', b"pin")), MULTIPART, redaction)
+    assert (len(copy.changes), redaction.looks) == (50, 1)
+
+
 def test_multipart_value_that_is_a_file():
     """A file sent as ``value`` is named so too, text or not; a file that is
     larger than any name is not read for one."""

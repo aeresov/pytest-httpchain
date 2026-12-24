@@ -9,7 +9,7 @@ import pytest
 
 from pytest_httpchain.connections import Arrival, ConnectionExchange, Connections, ExchangeRecord, Miss, ReaderEnd
 from pytest_httpchain.models import ConnectionExpect
-from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION
+from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, Redaction
 from pytest_httpchain.report_formatter import format_connection_exchange, format_curl, format_request, format_response
 from pytest_httpchain.wire_codec import RESPONSE_CODEC_EXTENSION, pack_msgpack
 from tests.unit import connections_test_helpers as helpers
@@ -582,6 +582,12 @@ _CHUNK = 1 << 20  # report_formatter._DECODE_CHUNK
 )
 def test_format_request_multipart_body(request_, expected):
     assert format_request(request_).split("\n\n", 1)[1] == expected
+
+
+def test_multipart_body_is_shown_by_the_rules_given():
+    request = _multipart_request((b'Content-Disposition: form-data; name="key"', b"pin"), (b'Content-Disposition: form-data; name="value"', b"p1"))
+    assert "\n\np1\n" in format_request(request)
+    assert "\n\n[REDACTED]\n" in format_request(request, Redaction(message_keys=["pin"]))
 
 
 def test_large_multipart_body_is_decoded_only_as_far_as_it_is_shown():

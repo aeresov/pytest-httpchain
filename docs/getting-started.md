@@ -168,6 +168,8 @@ A name that is too vague to guess is not hidden: `key`, `code`, `pin`, `tokens`,
 -   an XML or HTML body, JSON that is malformed or cut off, an event stream, and JSON sent line by line;
 -   a password typed into a GraphQL query (pass it in `variables`), and JSON held in a JSON string or in a multipart field;
 -   a secret one level below its name, under a name of its own: DynamoDB's `{"password": {"S": "p1"}}`;
+-   the `value` of a form's nested name, whatever the names beside it say: `variables[][key]=DB_PASSWORD&variables[][value]=p1`;
+-   the rejected value of a pydantic field that takes several types, whose `loc` ends in the type tried: `{"loc": ["body", "password", "int"], "input": "p1"}`;
 -   a value that a member of another name describes, such as the rejected one that Spring (`rejectedValue` beside `field`), class-validator (`value` beside `property`) or an older express-validator (`value` beside `param`) repeats in a validation error;
 -   a token in a URL's path, in free text, or in a URL that any other header holds, such as `Link` or `X-Callback-Url`: add that header to `httpchain_redact_headers`, beside the default names;
 -   in a failure message: a failed `contains` or `matches` operand that is not a JWT; an expected value whose expression names no secret (`Parameter.Value`) or found a harmless string (`access_token || error`); a secret written in the expression itself; a save pattern or a template error that quotes a saved token;
@@ -178,7 +180,12 @@ A name that is too vague to guess is not hidden: `key`, `code`, `pin`, `tokens`,
 -   a parametrized value, which becomes part of the test's name;
 -   what pytest's `--showlocals` prints, and anything logged at DEBUG: the context dumps the plugin logs there hold saved values such as tokens, and httpcore's connection trace lists every response header as received, `Set-Cookie` included. Do not capture DEBUG logs in a CI run against real credentials.
 
-One harmless thing is hidden: a reason that is plain text under a secret name outside `errors`, such as Spring's `{"password": "size must be between 8 and 64"}`. `!password` shows it, and every password with it.
+Two harmless things are hidden:
+
+-   a reason that is plain text under a secret name outside `errors`, such as Spring's `{"password": "size must be between 8 and 64"}`;
+-   a count or a setting beside the path of a page or an endpoint that ends in such a name: `{"path": "/oauth/token", "value": 523}`.
+
+`!password` or `!token` shows it, and every password or token with it.
 
 ## IDE Support
 

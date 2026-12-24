@@ -384,8 +384,23 @@ class TestMessage:
             ("$['user']['pin']", "pin"),
             ('$["user"]["pin"]', "pin"),
             ("urn:ietf:params:scim:schemas:core:2.0:User:pin", "pin"),
+            ("secret/db/pin", "pin"),
+            ("user[pin]", "pin"),
             (["body", "user", "pin"], "pin"),
             (("body", "pin"), "pin"),
+            # A name is whole where the path marks its ends, whatever is in
+            # it, and is judged as a body's field is: `api.key` is a secret,
+            # `max.token` a count.
+            ("/config/stripe.api.key", "stripe.api.key"),
+            ("config/stripe.api.key", "stripe.api.key"),
+            ("#/config/Stripe:Api:Key", "Stripe:Api:Key"),
+            ("/config/a~1b~0password", "a/b~password"),
+            ('config["stripe.api.key"]', "stripe.api.key"),
+            ("$['DB PASSWORD']", "DB PASSWORD"),
+            ("$.paths['/a.b/pin']['x/api.key']", "x/api.key"),
+            (["config", "stripe.api.key"], "stripe.api.key"),
+            ("/limits/max.token", None),
+            ("limits['max.token']", None),
             # What is no name of its own is passed over: an index, JSON
             # Pointer's end of a list, a `value`, SCIM's filter.
             ("/apiKeys/0", "apiKeys"),
@@ -393,6 +408,9 @@ class TestMessage:
             ("apiKeys[0]", "apiKeys"),
             ("/pin/value", "pin"),
             ('pin[type eq "work"].value', "pin"),
+            ('apiKeys[display eq "a]b.c"].value', "apiKeys"),
+            ('urn:ietf:params:scim:schemas:core:2.0:User:apiKeys[type eq "a:b"].value', "apiKeys"),
+            ("pin[?(@.id=='password')].value", "pin"),
             (["body", "apiKeys", 0], "apiKeys"),
             (["body", "pin", "0", "Input"], "pin"),
             # The last name alone: what a secret one holds has its own.
@@ -419,12 +437,15 @@ class TestMessage:
         patch = {"path": "/user/password", "value": "p1"}
         assert Redaction(message_keys=["!password"]).message(patch) == patch
         assert Redaction(message_keys=["!value"]).message(patch) == patch
+        dotted = {"path": "/config/db.password", "value": "p1"}
+        assert Redaction(message_keys=["!db.password"]).message(dotted) == dotted
+        assert Redaction(message_keys=["db.pin"]).message({"path": "/config/db.pin", "value": "p1"})["value"] == REDACTED
 
     def test_label_of_a_long_path_is_read_from_its_end(self):
         """A ``path`` can be a text of any length, and an unclosed bracket
         would be looked for again from each one before it."""
         started = time.perf_counter()
-        assert DEFAULT_REDACTION.label({"path": "[" * 100_000 + "/password"}.items()) == "password"
+        assert DEFAULT_REDACTION.label({"path": "[" * 100_000 + ".password"}.items()) == "password"
         assert time.perf_counter() - started < 1
 
     def test_is_a_copy(self):
