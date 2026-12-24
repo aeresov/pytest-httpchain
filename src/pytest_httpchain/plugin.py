@@ -130,15 +130,16 @@ class JsonModule(pytest.Module):
             raise pytest.Collector.CollectError(f"Cannot build test class for {self.path}: {e}") from None
         dummy_module = types.ModuleType("generated")
         setattr(dummy_module, self.name, CarrierClass)
-        # Consumed by _getobj(); pytest.Class resolves the class off it.
+        # Consumed by _getobj().
         self._generated_module = dummy_module
-        # A file collected twice (--keep-duplicates) has another class each time.
-        self.obj = dummy_module
         json_class = JsonClass.from_parent(
             self,
             path=self.path,
             name=self.name,
         )
+        # Not left to pytest, which reads it off the module as it is needed: a
+        # file collected twice (--keep-duplicates) has another class each time.
+        json_class.obj = CarrierClass
         json_class.stash[_SCENARIO_DATA] = test_data
 
         markers = []
