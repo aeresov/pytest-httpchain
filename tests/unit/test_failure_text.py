@@ -442,6 +442,7 @@ def test_expected_of_the_same_sentence(expected, shown):
         pytest.param("not allowed: 'p2'-y'", f"not allowed: '{R}'", id="another-value-with-the-quote-and-a-sign"),
         pytest.param("not allowed: 'p2-y'!'", f"not allowed: '{R}'", id="another-value-that-ends-in-the-quote"),
         pytest.param("not allowed: 'p2-y', 'ab'", f"not allowed: '{R}', 'ab'", id="another-value-and-more"),
+        pytest.param("not allowed: 'p1-x',not allowed: 'ab'", f"not allowed: '{R}',not allowed: 'ab'", id="and-more-without-a-space"),
         pytest.param("not allowed: 'it's me'", f"not allowed: '{R}'", id="another-value-with-an-apostrophe"),
     ],
 )
@@ -461,6 +462,44 @@ def test_expected_of_the_same_sentence_that_has_the_password_as_a_word(password)
     assert found.value == [shown, "'ab' is odd"]
     assert view.expected("[].message", ["The password 'p2-y' is short", "'cd' is odd"], actual, found) == [shown, "'cd' is odd"]
     assert view.expected("[].message", [actual[0], "'cd' is odd"], actual, found) == [shown, "'cd' is odd"]
+
+
+def test_expected_of_the_same_sentence_without_spaces():
+    message = "密码'p1-x'太短"
+    view = BodyView.of_response(httpx.Response(200, json={"path": "password", "value": "p1-x", "message": message}), DEFAULT_REDACTION)
+    found = view.found("message", message)
+    assert view.expected("message", "密码'p1-x'太长;密码'p1-x'太短", message, found) == f"密码'{R}'太长;密码'{R}'太短"
+    assert view.expected("message", "密码'p2-y'太短", message, found) == f"密码'{R}'太短"
+
+
+@pytest.mark.parametrize("password", ["rock 'n' roll", "dogs' life", "P@ss 'w0rd'! 1"])
+def test_expected_of_the_same_sentence_whose_password_has_its_quotes(password):
+    errors = [{"field": "password", "value": password, "message": f"not allowed: '{password}'"}, {"field": "name", "value": "ab", "message": "'ab' is odd"}]
+    view = BodyView.of_response(httpx.Response(200, json=errors), DEFAULT_REDACTION)
+    actual = [error["message"] for error in errors]
+    found = view.found("[].message", actual)
+    assert found.value == [f"not allowed: '{R}'", "'ab' is odd"]
+    assert view.expected("[].message", [actual[0], "'cd' is odd"], actual, found) == [f"not allowed: '{R}'", "'cd' is odd"]
+
+
+def test_expected_of_one_of_the_same_sentences():
+    """Each is known by its own password, and by the longest that is there."""
+    values = ["p1-x", "p2-y", "p2-y', 'z"]
+    errors = [{"field": "password", "value": value, "message": f"not allowed: '{value}'"} for value in values]
+    view = BodyView.of_response(httpx.Response(200, json=errors), DEFAULT_REDACTION)
+    actual = [error["message"] for error in errors]
+    found = view.found("[].message", actual)
+    for value in values:
+        assert view.expected("[].message", [f"not allowed: '{value}',not allowed: 'ab'"], actual, found) == [f"not allowed: '{R}',not allowed: 'ab'"]
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_expected_of_a_sentence_that_starts_like_a_shorter_one(order):
+    errors = [{"field": "password", "value": "p1-x", "message": "'p1-x' is bad"}, {"field": "password", "value": "p2-y", "message": "'p1-x' is bad: must equal 'p2-y'"}][::order]
+    view = BodyView.of_response(httpx.Response(200, json=errors), DEFAULT_REDACTION)
+    actual = [error["message"] for error in errors]
+    found = view.found("[].message", actual)
+    assert view.expected("[].message", ["'p1-x' is bad: must equal 'p3-z'"], actual, found) == [f"'{R}' is bad: must equal '{R}'"]
 
 
 def test_expected_of_the_same_sentence_that_goes_on():

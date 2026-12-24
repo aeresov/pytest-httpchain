@@ -19,7 +19,7 @@ import functools
 import itertools
 import json
 import re
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple, Self
 
@@ -579,10 +579,11 @@ _MEMBER = re.compile(r'(?<!\\)\\*"\s*:\s*\\*"\Z')
 @dataclass(frozen=True)
 class _Sentences:
     """Sentences an expression found that quote a secret, as one about a
-    refused password does: as they show, and the secrets. And the texts found
-    that show as they are."""
+    refused password does: as they show, with the secrets each has, by their
+    place in it, and all the secrets. And the texts found that show as they
+    are."""
 
-    shown: tuple[str, ...]
+    shown: Mapping[str, Sequence[Collection[str]]]
     secrets: frozenset[str]
     plain: frozenset[str]
 
@@ -600,10 +601,10 @@ class _Sentences:
             return value
         if value in self.secrets or (len(value) >= _MIN_PART and any(value in secret for secret in self.secrets)):
             return REDACTED
-        for start, pieces in self._around:
-            if value.startswith(start) and (quoted := _quoted_between(value, len(start), pieces)) is not None:
+        for start, quotes in self._around:
+            if value.startswith(start) and (quoted := _quoted_between(value, len(start), quotes)) is not None:
                 values, end = quoted
-                same = start + "".join((text and REDACTED) + piece for text, piece in zip(values, pieces, strict=True))
+                same = start + "".join((text and REDACTED) + piece for text, (_, piece) in zip(values, quotes, strict=True))
                 return same + Repeated(values).hidden_in(self._without_words(hidden_in(value[end:])))
         return self._without_words(hidden_in(value))
 
@@ -611,9 +612,12 @@ class _Sentences:
         return self._words.sub(REDACTED, text) if self.secrets else text
 
     @functools.cached_property
-    def _around(self) -> list[tuple[str, list[str]]]:
-        """What each sentence starts with, and what follows each secret in it."""
-        return [(start, pieces) for start, *pieces in (sentence.split(REDACTED) for sentence in self.shown)]
+    def _around(self) -> list[tuple[str, list[tuple[Collection[str], str]]]]:
+        """What each sentence starts with, and what secrets stand in each of
+        its quotes, with what follows them. The longest first, for one may
+        start with another."""
+        sentences = sorted(self.shown.items(), key=lambda sentence: len(sentence[0]), reverse=True)
+        return [(start, list(zip(secrets, pieces, strict=True))) for (start, *pieces), secrets in ((shown.split(REDACTED), secrets) for shown, secrets in sentences)]
 
     @functools.cached_property
     def _words(self) -> re.Pattern[str]:
@@ -626,19 +630,27 @@ class _Sentences:
         return re.compile("|".join(words))
 
 
-def _quoted_between(text: str, at: int, pieces: list[str]) -> tuple[list[str], int] | None:
+def _quoted_between(text: str, at: int, quotes: list[tuple[Collection[str], str]]) -> tuple[list[str], int] | None:
     """What ``text`` has in the quotes of a sentence, and where that ends in
-    it: ``at`` the first quoted, and with the sentence's own ``pieces`` after
-    each. None where it is another sentence. More may follow, and be what a
-    check failed for, so a value ends where the piece after it first stands,
-    and holds no closing quote that a text goes on after (``ab' is odd, 'cd``)."""
+    it: ``at`` the first quoted, and with the sentence's own piece after each.
+    None where it is another sentence. More may follow, and be what a check
+    failed for. So a value is the sentence's own secret where that stands
+    there. Any other ends where the piece after it first stands, and holds no
+    closing quote that a text goes on after (``ab' is odd, 'cd``)."""
     values: list[str] = []
-    for number, piece in enumerate(pieces, 1):
+    for number, (secrets, piece) in enumerate(quotes, 1):
+        own = max((secret for secret in secrets if text.startswith(secret, at) and text.startswith(piece[0], at + len(secret))), key=len, default="")
+        if own:
+            if not text.startswith(piece, at + len(own)):
+                return None
+            values.append(own)
+            at += len(own) + len(piece)
+            continue
         quote = re.escape(piece[0])
         # What may stand between a quote that closes and the space after it,
         # which tell it from one in a value. A few, for a text may be all signs.
         signs = rf"[^\w\s{quote}]{{0,3}}"
-        if number < len(pieces) or re.search(r"\w", piece):
+        if number < len(quotes) or re.search(r"\w", piece):
             end = text.find(piece, at)
         else:
             # Quotes alone, which a value may hold: these close it.
@@ -655,7 +667,7 @@ def _sentences(actual: Any, shown: Any) -> _Sentences | None:
     """The sentences in a value found, which shows as ``shown``, where all it
     hides is what they quote. Else None, as where an expression made a text of
     an object (`to_string(user)`), whose members JSON has in quotes."""
-    sentences: list[str] = []
+    sentences: dict[str, list[set[str]]] = {}
     secrets: set[str] = set()
     plain: set[str] = set()
     seen: set[tuple[int, int]] = set()
@@ -672,11 +684,13 @@ def _sentences(actual: Any, shown: Any) -> _Sentences | None:
             if not isinstance(real, str) or not _is_quoting(copy) or _is_json_container(real):
                 return None
             cuts = shown_parts(real, copy)
-            secrets.update(real[start:end] for start, end in zip(cuts[1:-1:2], cuts[2:-1:2], strict=True) if start < end)
-            sentences.append(copy)
+            held = [real[start:end] for start, end in zip(cuts[1:-1:2], cuts[2:-1:2], strict=True)]
+            secrets.update(filter(None, held))
+            for there, secret in zip(sentences.setdefault(copy, [set() for _ in held]), held, strict=True):
+                there.add(secret)
             if len(sentences) > _MAX_SENTENCES or len(secrets) > _MAX_SENTENCES:
                 return None
-    return _Sentences(tuple(dict.fromkeys(sentences)), frozenset(secrets), frozenset(plain))
+    return _Sentences(sentences, frozenset(secrets), frozenset(plain))
 
 
 def _is_quoting(shown: str) -> bool:
