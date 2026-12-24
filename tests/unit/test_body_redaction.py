@@ -509,6 +509,9 @@ def test_json_scalars():
         ("d", '"', '"\\""'),
     ]
     assert scalars("7") == [(None, 7, "7")]
+    # What an object of `params` holds goes by the name around it, as in a copy.
+    assert scalars('{"field": "password", "params": {"value": "p1", "min": 8}}') == [("field", "password", '"password"'), ("password", "p1", '"p1"'), ("min", 8, "8")]
+    assert scalars('{"token": {"params": {"value": "t1"}, "parameters": "a=1"}}') == [("token", "t1", '"t1"'), ("parameters", "a=1", '"a=1"')]
     assert json_scalars("[]", DEFAULT_REDACTION) == []
     assert json_scalars('{"a": 1} {"a": 2}', DEFAULT_REDACTION) is None
     # A value that names nothing goes by the secret name beside it, else by

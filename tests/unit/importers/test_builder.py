@@ -449,8 +449,8 @@ SECRETS = [
     ),
     # A change log's old and new value, by the field they were in.
     pytest.param(
-        {"headers": [("Content-Type", "application/json")], "body": TextData('[{"field": "user.password", "newValue": "s3cret-1"}, {"field": "title", "newValue": "Dr"}]')},
-        {"body": {"json": [{"field": "user.password", "newValue": "{{ password }}"}, {"field": "title", "newValue": "Dr"}]}},
+        {"headers": [("Content-Type", "application/json")], "body": TextData('[{"field": "user.password", "newValue": "s3cret-1"}, {"key": "title", "params": {"value": "Dr"}}]')},
+        {"body": {"json": [{"field": "user.password", "newValue": "{{ password }}"}, {"key": "title", "params": {"value": "Dr"}}]}},
         [("PASSWORD", "JSON body member 'password'")],
         id="new-value-of-a-field",
     ),
