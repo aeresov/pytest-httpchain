@@ -43,6 +43,8 @@ from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, ResponseCodec, pa
 # The largest text without a name of its own (a whole body, a multipart part)
 # that is read to see whether it is a JWT or a URL.
 _MAX_UNNAMED_TEXT = 1 << 16
+# The largest multipart part that is read to see whether it names a secret.
+_MAX_LABEL = 1 << 12
 
 
 class BodyCopy(NamedTuple):
@@ -562,7 +564,7 @@ class Multipart:
         """The secret name a ``value`` and an ``input`` take from the parts
         beside them, wherever these stand, as an object's members do
         (`Redaction.label`). Read once, and only for a body that has one."""
-        return self._redaction.label((self._name(part), self._text(part)) for part in self.parts if part.end - part.start <= _MAX_UNNAMED_TEXT)
+        return self._redaction.label((self._name(part), self._text(part)) for part in self.parts if part.end - part.start <= _MAX_LABEL)
 
 
 def split_multipart(content: bytes, content_type: str, redaction: Redaction) -> Multipart | None:

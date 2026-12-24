@@ -16,10 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in a form and in JSON.
 - A `value` or `input` beside a `path` that ends in a secret name is hidden as well, as in JSON Patch
   (`{"op": "replace", "path": "/users/3/password", "value": "..."}`), SCIM and the errors of
-  express-validator and Valibot, and in connection messages. `import har` and `import curl` write a
-  placeholder for it. An index at the end of a `path` or a `loc` is passed over
-  (`["body", "apiKeys", 0]`). A count or a setting beside such a `path` is hidden with it
-  (`{"path": "/oauth/token", "value": 523}`): `!token` in `httpchain_redact_message_keys` shows it.
+  express-validator 7 and Valibot, and in connection messages. So is one beside a `loc` written as
+  text (`body.password`), and beside a `path` or a `loc` that ends in an index
+  (`["body", "apiKeys", 0]`). `import har` and `import curl` write a placeholder for it. A count or a
+  setting beside such a `path` is hidden with it (`{"path": "/oauth/token", "value": 523}`): `!token`
+  in `httpchain_redact_message_keys` shows it, and every other `token` with it.
 
 ## [0.24.1] - 2026-12-24
 

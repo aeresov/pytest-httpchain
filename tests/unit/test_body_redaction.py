@@ -283,12 +283,12 @@ def test_multipart_label_is_looked_for_once():
 
 def test_multipart_value_that_is_a_file():
     """A file sent as ``value`` is named so too, text or not; a file that is
-    larger than any name is not read for one."""
+    larger than any name is not searched for one, which takes a while."""
     named = ('name="key"', b"SIGNING_KEY")
     assert copy_body(multipart(named, ('name="value"; filename="k.der"', b"\xff\x00")), MULTIPART, DEFAULT_REDACTION).content == multipart(
         named, ('name="value"; filename="k.der"', REDACTED.encode())
     )
-    upload = multipart(('name="key"; filename="a.txt"', b"x" * 100_000 + b" password"), ('name="value"', b"p1"))
+    upload = multipart(('name="key"; filename="a.txt"', b"x" * 5_000 + b" password"), ('name="value"', b"p1"))
     assert copy_body(upload, MULTIPART, DEFAULT_REDACTION).content is upload
 
 

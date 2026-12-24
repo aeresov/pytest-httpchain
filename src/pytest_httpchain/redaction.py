@@ -153,7 +153,7 @@ def _step_name(step: Any) -> Any:
     the step."""
     if isinstance(step, Mapping | list):
         members = step.items() if isinstance(step, Mapping) else (pair for pair in step if type(pair) is tuple and len(pair) == 2)
-        return next((member for key, member in members if key == "key"), None)
+        return next((member for key, member in members if issubclass(type(key), str) and key == "key"), None)
     return step
 
 
@@ -338,8 +338,8 @@ class Redaction:
 
     def _path_end(self, path: Any) -> str | None:
         """The name that what is at the end of ``path`` goes by in a body: the
-        last one that is no index (nor JSON Pointer's ``-``, a list's end) and
-        no ``value`` or ``input``. A path is a list of names (`_step_name`),
+        last one that is no index (nor JSON Pointer's ``-``, a list's end),
+        unless an entry lists that number, and no ``value`` or ``input``. A path is a list of names (`_step_name`),
         or text (`_path_names`)."""
         steps: list[Any] = []
         if issubclass(type(path), str):
@@ -347,7 +347,10 @@ class Redaction:
         elif issubclass(type(path), list | tuple):
             steps = list(path)
         for step in map(_step_name, reversed(steps)):
-            if issubclass(type(step), str) and (name := str.__str__(step)) and name != "-" and not name.isdecimal() and not self.names_nothing(name):
+            if not issubclass(type(step), str):
+                continue
+            name = str.__str__(step)
+            if self.redacts_message_key(name) or not (name in ("", "-") or name.isdecimal() or self.names_nothing(name)):
                 return name
         return None
 

@@ -448,6 +448,22 @@ class TestMessage:
         assert Redaction(message_keys=["!db.password"]).message(dotted) == dotted
         assert Redaction(message_keys=["db.pin"]).message({"path": "/config/db.pin", "value": "p1"})["value"] == REDACTED
 
+    @pytest.mark.parametrize("path", [["body", "554"], "/fields/554", "fields[554]", [{"key": "554"}]])
+    def test_label_of_a_path_that_ends_in_a_listed_number(self, path):
+        """A number an entry names is that name (a FIX tag), and no index."""
+        message = {"loc": path, "input": "p1"}
+        assert Redaction(message_keys=["554"]).message(message) == {"loc": path, "input": REDACTED}
+        assert DEFAULT_REDACTION.message(message) == message
+
+    def test_label_of_a_path_compares_no_bytes_with_a_string(self):
+        """MessagePack's map can have a key of bytes, and comparing one with a
+        string raises in an interpreter started with -bb: a failure's message
+        became that error."""
+        message = {"path": [{b"id": 1, "key": "password"}], "input": "p1"}
+        code = f"from pytest_httpchain.redaction import DEFAULT_REDACTION as R\nprint(R.message({message!r})['input'])"
+        done = subprocess.run([sys.executable, "-bb", "-c", code], capture_output=True, text=True, check=False)
+        assert (done.returncode, done.stdout) == (0, f"{REDACTED}\n"), done.stderr
+
     def test_label_of_a_long_path_is_read_from_its_end(self):
         """A ``path`` can be a text of any length, and an unclosed bracket
         would be looked for again from each one before it."""
