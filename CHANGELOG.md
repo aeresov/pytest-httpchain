@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `import har` and `import curl` make a secret in a JSON body a placeholder whatever the body's
+  `Content-Type`. Under one that does not say JSON (`application/x-amz-json-1.1`, `text/plain`), or
+  without one, a password was written into the scenario in clear. So it was in JSON sent as
+  `application/json` that has a member twice, `NaN` or a number past the largest float, a byte-order
+  mark, or more than 100 levels. If you imported such a request, look for its password in the
+  scenario, and replace the password if you shared or committed the file.
+- A JSON body that an import writes as `text` with a placeholder in it keeps the rest as recorded:
+  its spacing, and its numbers and strings as they were spelled. It was written again as JSON.
+
 ## [0.24.0] - 2026-12-24
 
 ### Changed

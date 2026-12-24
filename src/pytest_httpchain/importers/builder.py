@@ -56,7 +56,6 @@ import keyword
 import math
 import re
 import tempfile
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -64,6 +63,7 @@ from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit
 
 from pydantic import ValidationError
 
+from pytest_httpchain.body_redaction import json_scalars
 from pytest_httpchain.errors import HttpChainError
 from pytest_httpchain.jsonref import REF_KEYS
 from pytest_httpchain.models import GraphQLBody
@@ -282,15 +282,6 @@ def _hidden(value: str) -> bool:
     ``[REDACTED]``, or a URL holding that. Any other text around one is a text
     of its own, sent as recorded."""
     return value == REDACTED or (REDACTED in value and is_url(value))
-
-
-def _holds_hidden(value: Any) -> bool:
-    """Whether a JSON value is, or holds, a hidden one (`_hidden`)."""
-    if isinstance(value, dict):
-        return any(map(_holds_hidden, value.values()))
-    if isinstance(value, list):
-        return any(map(_holds_hidden, value))
-    return isinstance(value, str) and _hidden(value)
 
 
 def _json_member(name: str | None) -> tuple[str, str]:
@@ -611,39 +602,38 @@ class _Builder:
 
     # --- bodies ---
 
-    def _json(self, value: Any, text: Callable[[str], str], secret: Callable[[str | None, str | int | float], Any]) -> Any:
-        """A JSON body's value, each string passed through ``text``, and each
-        string or number held by a member the redaction rules would hide as a
-        query parameter (``password``, ``token``, in a list under it too), and
-        each string hidden already (`_hidden`), replaced by
-        ``secret(name, value)``, the name that of the nearest member, None
-        outside any. An object under such a name is judged by its own members'
-        names: in a JSON Schema document, ``"password": {"type": "string"}``
-        holds none."""
-
-        def walk(item: Any, name: str | None, secret_name: bool) -> Any:
-            if isinstance(item, dict):
-                return {key: walk(member, key, self.redaction.redacts_query_param(key)) for key, member in item.items()}
-            if isinstance(item, list):
-                return [walk(member, name, secret_name) for member in item]
-            if isinstance(item, str):
-                return secret(name, item) if _hidden(item) or (secret_name and item) else text(item)
-            return secret(name, item) if secret_name and isinstance(item, int | float) and not isinstance(item, bool) else item
-
-        return walk(value, None, False)
+    def is_secret_member(self, name: str | None, value: Any) -> bool:
+        """Whether a value of a JSON body, no object or list, is a secret:
+        hidden already (`_hidden`), or a string or a number held by a member
+        the redaction rules would hide as a query parameter (``password``,
+        ``token``, in a list under it too). ``name`` is the nearest member's,
+        None outside any. An object under such a name is judged by its own
+        members' names: in a JSON Schema document, ``"password": {"type":
+        "string"}`` holds none."""
+        if isinstance(value, str):
+            return _hidden(value) or (bool(value) and name is not None and self.redaction.redacts_query_param(name))
+        if value is None or isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):
+            return False
+        return name is not None and self.redaction.redacts_query_param(name)
 
     def json_value(self, value: Any, stage: str) -> Any:
         """A ``json`` body: strings escaped, and a secret member's string a
         placeholder, its number one read as JSON (``json_loads``), which an
         unset one fails, so that it is sent as the number it was."""
 
-        def secret(name: str | None, member: str | int | float) -> str:
+        def walk(item: Any, name: str | None) -> Any:
+            if isinstance(item, dict):
+                return {key: walk(member, key) for key, member in item.items()}
+            if isinstance(item, list):
+                return [walk(member, name) for member in item]
+            if not self.is_secret_member(name, item):
+                return escape(item) if isinstance(item, str) else item
             base, what = _json_member(name)
-            if isinstance(member, str):
-                return self.secret(base, member, what, stage)
-            return "{{ json_loads(" + self.placeholder(base, json.dumps(member), what, stage) + ") }}"
+            if isinstance(item, str):
+                return self.secret(base, item, what, stage)
+            return "{{ json_loads(" + self.placeholder(base, json.dumps(item), what, stage) + ") }}"
 
-        return self._json(value, escape, secret)
+        return walk(value, None)
 
     def graphql(self, value: Any, stage: str) -> dict[str, Any] | None:
         """A JSON body that is a GraphQL request as a ``graphql`` body, else
@@ -682,44 +672,33 @@ class _Builder:
             return None
         return {"query": body["query"], "variables": self.json_value(variables, stage)} | ({"operation_name": body["operation_name"]} if "operation_name" in body else {})
 
-    def json_text(self, text: str, value: Any, stage: str) -> str:
-        """A JSON body as ``text``, for one a ``json`` body cannot hold (a
-        member named ``$ref``) or one of another Content-Type: the text as recorded, or, with secrets in it,
-        the value written again as JSON with each secret a placeholder
+    def json_text(self, text: str, stage: str) -> str | None:
+        """A JSON body with a secret in it as ``text``, for one a ``json``
+        body does not send as it was sent: of another Content-Type, holding a
+        member named ``$ref`` or one that stands twice, nested too deep. The
+        text as recorded, but for each secret, where it stood a placeholder
         encoding it as JSON as it renders (``json_dumps``, which sends an
         unset one as ``null``, as a ``json`` body does; ``json_loads`` for a
-        number, which fails)."""
-        # A string no recorded one is: a NUL is `\u0000` in the text.
-        marker = "\x00"
-        while json.dumps(marker)[1:-1] in text:
-            marker += "\x00"
-        templates: dict[str, str] = {}
-
-        def secret(name: str | None, member: str | int | float) -> str:
-            sentinel = f"{marker}{len(templates)}{marker}"
-            base, what = _json_member(name)
-            if isinstance(member, str):
-                var = self.placeholder(base, member, what, stage)
-                templates[json.dumps(sentinel)] = "{{ json_dumps(" + var + ") }}"
-            else:
-                var = self.placeholder(base, json.dumps(member), what, stage)
-                templates[json.dumps(sentinel)] = "{{ json_loads(" + var + ") }}"
-            return sentinel
-
-        walked = self._json(value, lambda string: string, secret)
-        if not templates:
-            return escape(text)
-        # The text between the placeholders escaped piece by piece, each
-        # before one closed: a `}}` of the JSON after a placeholder (an
-        # object's end) closes no escape before it.
-        dumped = json.dumps(walked, ensure_ascii=False)
+        number, which fails). None for a text that is no JSON, or holds no
+        secret."""
+        document = text.removeprefix("\ufeff")
+        mark = text[: len(text) - len(document)]
         pieces: list[tuple[str, str | None]] = []
-        start = 0
-        for found in re.finditer("|".join(re.escape(quoted) for quoted in templates), dumped):
-            pieces.append((dumped[start : found.start()], templates[found.group(0)]))
-            start = found.end()
-        pieces.append((dumped[start:], None))
-        return _joined_text(pieces, "")
+        end = 0
+        for name, value, start, stop in json_scalars(document) or ():
+            if not self.is_secret_member(name, value):
+                continue
+            base, what = _json_member(name)
+            written = document[start:stop]
+            if written.startswith('"'):
+                template = "{{ json_dumps(" + self.placeholder(base, value, what, stage) + ") }}"
+            else:
+                template = "{{ json_loads(" + self.placeholder(base, written, what, stage) + ") }}"
+            pieces.append((document[end:start], template))
+            end = stop
+        if not pieces:
+            return None
+        return mark + _joined_text([*pieces, (document[end:], None)], "")
 
     def multipart(self, parts: tuple[Part, ...], stage: str) -> dict[str, Any]:
         """``{"fields": ..., "files": ...}``: a text field without a type or
@@ -802,19 +781,15 @@ class _Builder:
                             f"Stage {stage!r}: its JSON body is written as text: a json body could not hold its member {reference!r},"
                             " which the scenario file would read as a reference"
                         )
-                        return {"text": self.json_text(text, value, stage)}, False
                 if _hidden(text):
                     return {"text": self.secret("body", text, "the body", stage)}, False
-                if REDACTED in text and (value := _loads_json(text)) is not _NOT_JSON and _json_shape(value)[0] <= _MAX_JSON_DEPTH and _holds_hidden(value):
-                    # JSON of another type (`application/x-amz-json-1.1`, a
-                    # log's `text/plain`), some of whose values were hidden.
-                    return {"text": self.json_text(text, value, stage)}, False
+                # Whatever its type: JSON is sent as `application/x-amz-json-1.1`
+                # and `text/plain`, and by curl's -d as a form.
+                if (written := self.json_text(text, stage)) is not None:
+                    return {"text": written}, False
                 if media == _FORM:
                     # What curl's -d sends is typed so whatever it is: JSON or
                     # XML is no form, and an `=` in it separates no field.
-                    value = _loads_json(text)
-                    if isinstance(value, dict | list) and _json_shape(value)[0] <= _MAX_JSON_DEPTH:
-                        return {"text": self.json_text(text, value, stage)}, False
                     if text.lstrip().startswith(("{", "[", "<")):
                         return {"text": escape(text)}, False
                     if (pairs := _form_pairs(text)) is not None and _mappable([name for name, _ in pairs]) and not self.any_secret(pairs):

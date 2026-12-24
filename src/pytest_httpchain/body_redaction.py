@@ -343,6 +343,36 @@ def _json_copy(content: bytes, content_type: str, redaction: Redaction) -> BodyC
     return BodyCopy(decoded.encoded("".join(pieces)), tuple((change.real, change.shown) for change in changes), tuple(written))
 
 
+class JsonScalar(NamedTuple):
+    """One value of a JSON text that is no container: what it is, as `_scan`
+    reads it, and where it stands in the text."""
+
+    # The member it stands under, through any lists between them, or None.
+    name: str | None
+    value: Any
+    start: int
+    end: int
+
+
+def json_scalars(text: str) -> list[JsonScalar] | None:
+    """The values of a JSON text that are no containers, in the text's order,
+    or None for a text that is no JSON. For a caller that hides by rules of its
+    own, in place too (the importers)."""
+    if (tree := _scan(text)) is None:
+        return None
+    found: list[JsonScalar] = []
+    pending: list[tuple[_Array | _Object, str | None]] = [(tree, None)]
+    while pending:
+        container, inherited = pending.pop()
+        for slot, item in enumerate(container):
+            name, value = item if isinstance(container, _Object) else (inherited, item)
+            if (place := container.places[slot]) is None:
+                pending.append((value, name))
+            else:
+                found.append(JsonScalar(name, value, *place))
+    return sorted(found, key=lambda scalar: scalar.start)
+
+
 def _scan(text: str) -> _Array | None:
     """A JSON text as a tree of `_Array` and `_Object`, held in an `_Array` of
     its own (`_changes`), or None at the first token that makes it none.
