@@ -19,6 +19,9 @@ and sends them itself. Only the entries imported count, since the client sees
 only their responses. The client sends none of them for a request with a
 Cookie header of its own, so a request that sent both kinds sends only the
 client's, and a note names the others.
+
+A body whose Content-Type header was not recorded is sent as the type its
+``postData`` names, where that is one the import reads (`has_body_form`).
 """
 
 import json
@@ -35,6 +38,7 @@ from pytest_httpchain.importers.builder import (
     RecordedBody,
     RecordedRequest,
     TextData,
+    has_body_form,
     media_type,
     parse_cookie_header,
 )
@@ -146,12 +150,16 @@ def _entry_request(entry: dict[str, Any], jar: dict[str, str], notes: list[str],
                 f" from sending those its responses set ({', '.join(set_earlier)})"
             )
         cookies = []
+    body = _body(request.get("postData"), notes, where)
+    mime = _string(request.get("postData"), "mimeType")
+    if body is not None and mime and has_body_form(mime) and not any(name.lower() == "content-type" for name, _ in headers):
+        headers.append(("Content-Type", mime))
     return RecordedRequest(
         method=request["method"].upper(),
         url=request["url"],
         headers=headers,
         cookies=cookies,
-        body=_body(request.get("postData"), notes, where),
+        body=body,
         # Each redirect is an entry of its own.
         follow_redirects=False,
         status=entry["response"]["status"],

@@ -565,15 +565,12 @@ def test_a_query_goes_by_its_own_names():
     assert _request(url="https://x.test/a?cookie=accept&key=token&value=x") == {"url": "/a", "params": {"cookie": "accept", "key": "token", "value": "x"}}
 
 
-def test_a_long_name_is_cut():
-    """What is beside a ``value`` can be a text of any length: the variable
-    is named after its start, and the note quotes that."""
-    label = "Please help me reset it, I cannot sign in to my account any more: forgotten password"
-    result = build_scenario([RecordedRequest(**{"url": "https://x.test/a", **_text(json.dumps({"name": label, "value": ["s1", "s2"]}), _JSON)})], description="t")
-    start = "please_help_me_reset_it_i_cannot_sign_in_to_my_account_any"
-    what = "JSON body member 'Please help me reset it, I cannot sign in to my account any '..."
-    assert [(entry.var, entry.what) for entry in result.placeholders] == [(start, what), (f"{start}_2", what)]
-    assert _valid(result.scenario)
+def test_one_secret_under_two_spellings_is_one_variable():
+    """A key sent as ``X-Api-Key`` and again as ``x_api_key`` is set once."""
+    requests = [RecordedRequest("GET", "https://x.test/a", headers=[(name, "s1")]) for name in ("X-Api-Key", "x_api_key")]
+    result = build_scenario(requests, description="t")
+    assert [entry.var for entry in result.placeholders] == ["x_api_key"]
+    assert [list(stage["request"]["headers"].values()) for stage in result.scenario["stages"]] == [["{{ x_api_key }}"]] * 2
 
 
 def test_url_userinfo_without_either_holds_no_secret():
@@ -782,6 +779,47 @@ def test_a_hidden_body_is_named_as_one():
         [RecordedRequest("POST", "https://x.test/a", **{key: value for key, value in _text('"[REDACTED]"', _JSON).items() if key != "method"})], description="t"
     )
     assert [(entry.env, entry.what) for entry in result.placeholders] == [("BODY", "the JSON body")]
+
+
+_LONG = "ctl00$MainContent$ChangeUserPassword$ChangePasswordContainerID"
+
+
+@pytest.mark.parametrize(
+    ("fields", "placeholders"),
+    [
+        # An ASP.NET page's names say what they hold last.
+        pytest.param(
+            {"method": "POST", "body": PartsData((Part(f"{_LONG}$CurrentPassword", value="s1"), Part(f"{_LONG}$NewPassword", value="s2")))},
+            [
+                ("changeuserpassword_changepasswordcontainerid_currentpassword", "multipart field ...'$ChangeUserPassword$ChangePasswordContainerID$CurrentPassword'"),
+                ("changeuserpassword_changepasswordcontainerid_newpassword", "multipart field ...'$ChangeUserPassword$ChangePasswordContainerID$NewPassword'"),
+            ],
+            id="field",
+        ),
+        # What is beside a `value` can be a text of any length.
+        pytest.param(
+            _text(json.dumps({"name": "x" * 80 + " " + "y" * 80 + "password", "value": "s1"}), _JSON),
+            [("y" * 52 + "password", "JSON body member ...'" + "y" * 52 + "password'")],
+            id="one-long-word",
+        ),
+        # Two names that end alike are two secrets, though a report hid what
+        # they hold alike.
+        pytest.param(
+            {"method": "POST", "body": PartsData((Part(f"a$Login$Password${_LONG}$Password", value="[REDACTED]"), Part(f"b$Login$Password${_LONG}$Password", value="[REDACTED]")))},
+            [
+                ("changeuserpassword_changepasswordcontainerid_password", "multipart field ...'$ChangeUserPassword$ChangePasswordContainerID$Password'"),
+                ("changeuserpassword_changepasswordcontainerid_password_2", "multipart field ...'$ChangeUserPassword$ChangePasswordContainerID$Password'"),
+            ],
+            id="names-ending-alike",
+        ),
+    ],
+)
+def test_a_long_name_is_cut_to_its_end(fields, placeholders):
+    """The end of a name is what says which secret it is: a placeholder is
+    named after that, from a word on, and its note quotes it."""
+    result = build_scenario([RecordedRequest(**{"url": "https://x.test/a", **fields})], description="t")
+    assert [(entry.var, entry.what) for entry in result.placeholders] == placeholders
+    assert _valid(result.scenario)
 
 
 @pytest.mark.parametrize(

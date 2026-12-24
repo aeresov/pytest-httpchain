@@ -230,6 +230,50 @@ def test_multipart_params_that_are_no_part_are_skipped():
     assert request.body == PartsData((Part("a", value="1"),))
 
 
+@pytest.mark.parametrize(
+    ("post_data", "body"),
+    [
+        pytest.param(
+            {"mimeType": "application/x-www-form-urlencoded; charset=UTF-8", "params": [{"name": "user", "value": "ann"}, {"name": "password", "value": "s3cret"}]},
+            {"text": "user=ann&password={{ quote(password) }}"},
+            id="form",
+        ),
+        pytest.param(
+            {"mimeType": "multipart/form-data; boundary=x", "text": '--x\r\nContent-Disposition: form-data; name="password"\r\n\r\ns3cret\r\n--x--\r\n'},
+            {"multipart": {"fields": {"password": "{{ password }}"}}},
+            id="multipart",
+        ),
+        pytest.param({"mimeType": "application/json", "text": '{"password": "s3cret"}'}, {"json": {"password": "{{ password }}"}}, id="json"),
+    ],
+)
+def test_the_type_of_a_body_whose_header_was_not_recorded(post_data, body):
+    """A HAR file without the headers still says what a body is, which the
+    request is sent as; a recorded header says it first."""
+    requests, _ = read_har(_har(_entry("https://x.test/a", "POST", postData=post_data)), source="x.har")
+    request = build_scenario(requests, description="t").scenario["stages"][0]["request"]
+    assert request["body"] == body
+    assert request.get("headers", {}) == ({"Content-Type": post_data["mimeType"]} if "text" in body else {})
+
+    recorded = [{"name": "content-type", "value": "text/x"}]
+    [request], _ = read_har(_har(_entry("https://x.test/a", "POST", headers=recorded, postData=post_data)), source="x.har")
+    assert request.headers == [("content-type", "text/x")]
+
+
+@pytest.mark.parametrize(
+    "post_data",
+    [
+        # What the plugin's own export writes for a body without a type.
+        pytest.param({"mimeType": "application/octet-stream", "text": "a"}, id="a-type-that-says-nothing"),
+        pytest.param({"mimeType": "application/json", "text": ""}, id="no-body"),
+        pytest.param({"mimeType": "", "text": "a"}, id="empty"),
+        pytest.param({"text": "a"}, id="none"),
+    ],
+)
+def test_no_type_is_made_up(post_data):
+    [request], _ = read_har(_har(_entry("https://x.test/a", "POST", postData=post_data)), source="x.har")
+    assert request.headers == []
+
+
 def test_form_recorded_as_params_only():
     har = _har(
         _entry("https://x.test/f", "POST", postData={"mimeType": "application/x-www-form-urlencoded", "params": [{"name": "a", "value": "1 2"}, {"name": "b", "value": "&"}]})
