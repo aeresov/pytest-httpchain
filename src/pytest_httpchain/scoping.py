@@ -435,6 +435,12 @@ def saved_in_step(response_step: ResponseStep) -> set[str]:
             return set()
 
 
+def saves_unnamed(response_step: ResponseStep) -> bool:
+    """Whether the step saves under names the scenario does not give, as a
+    ``user_functions`` save does (`saved_in_step`)."""
+    return isinstance(response_step, SaveStep) and not isinstance(response_step.save, JMESPathSave | RegexSave | SubstitutionsSave)
+
+
 def saved_in_response(stage: Stage) -> set[str]:
     """Names one stage's response steps save."""
     saved: set[str] = set()
@@ -662,7 +668,7 @@ def response_step_templates(stage: Stage, raw_response: Any) -> Iterator[tuple[A
         else:
             yield step_raw, visible
         prior_saves |= frozenset(saved_in_step(step))
-        if isinstance(step, SaveStep) and not isinstance(step.save, JMESPathSave | RegexSave | SubstitutionsSave):
+        if saves_unnamed(step):
             opaque_save_seen = True
 
 

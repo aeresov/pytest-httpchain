@@ -319,7 +319,7 @@ httpchain: added login, create order; cleanup: delete order
 
 More than five stages, or those of several scenarios, are counted, and named with `-v`. With `-n` the line comes at the end of the run, and `-q` leaves it out.
 
-**What is added.** Every stage before the last one you picked, and the `always_run` stages after it, except one that reads a value, or uses a connection, that no stage in the run provides. If nothing is missing before your pick, nothing is added: picking `login` runs `login` alone. A [parametrized](../advanced/parametrization.md) stage is added with all its instances, unless you picked some of them.
+**What is added.** Every stage before the last one you picked and, once one was added, the `always_run` stages after it. A stage that reads a value, or uses a connection, that no stage in the run provides stays out. If nothing is missing before your pick, nothing is added: picking `login` runs `login` alone. A [parametrized](../advanced/parametrization.md) stage is added with all its instances, unless you picked some of them.
 
 **What stays out.** A stage you rule out, with `--deselect` or by a `-k` or `-m` expression that excludes something it has. A stage that only lacks what you asked for is added:
 
@@ -330,18 +330,21 @@ More than five stages, or those of several scenarios, are counted, and named wit
 | `-m "not slow"` | stages marked `slow` stay out |
 | `-m smoke`, with one stage marked | the stages before it are added |
 
-Only these options rule a stage out. One that your `conftest.py` or another plugin deselects is put back like any other missing stage, also in a run that picks nothing. To keep it from running, have the conftest add a `skip` mark to it instead.
+Only these options rule a stage out. One that your `conftest.py` or another plugin deselects is put back like any other missing stage, also in a run that picks nothing. To keep it from running, have the conftest add a `skip` mark to it instead, in a `pytest_collection_modifyitems` hook that is plain or `tryfirst`. When you pick by node id, such a hook therefore gets the scenario's other stages as well, also those that will not run (not with `--sw`).
 
-A stage that reads a value only stages left out save stays out too. If a stage before your pick stays out, pytest-httpchain warns and says which option did it: your pick runs without what that stage would have saved. If it then fails, the failure names the missing stage too.
+A stage that reads a value only stages left out save stays out too. The scenario does not say what a [user function](responses.md#user-function-save) saves, so a stage that reads such a value is added. If the value turns out to be missing before it has sent its request, it is skipped: `Not run: order_id was never saved`.
 
-**When an added stage fails.** A stage you picked that cannot run because of it is reported as failed, not skipped, so that `--lf` picks it again: `Not run: the earlier stage 'login', run for this one, failed`. The same goes for a stage `--lf` runs because it failed last time. Any other stage the failure stops is skipped, as in a full run, and so is an added cleanup stage that reads a value never saved.
+If a stage before your pick stays out, pytest-httpchain warns and says which option did it: your pick runs without what that stage would have saved. If it then fails, the failure names the missing stage too.
+
+**When an added stage fails.** A stage you picked that cannot run because of it is reported as failed, not skipped, so that `--lf` picks it again: `Not run: the earlier stage 'login', run for this one, failed`. The same goes for a stage `--lf` runs because it failed last time. With `--sw`, which keeps its own record of where to go on, it is skipped, and `--sw-skip` ignores the failures of the stages added as well as that of the stage it goes on from. Any other stage the failure stops is skipped, as in a full run. So is an added cleanup stage that reads a value the failed stage did not get to save.
 
 What to keep in mind:
 
 -   A pick sends the requests of every stage before it, those that change data and all of a [load stage](../advanced/parallel.md)'s included.
 -   A broken early stage blocks a pick that would pass without it. Leave the stage out with `--deselect`, or turn this off.
 -   `-x`, `--sw` and a reached `--maxfail` stop the run at a failure, before its cleanup stages.
--   A plugin that divides a run into groups, such as pytest-split, repeats the start of a chain in each group that has a part of it.
+-   A plugin that divides a run into groups, such as pytest-split, repeats the start of a chain in each group that has a part of it. A group that has only the start does not run the cleanup.
+-   A plugin that counts deselected tests itself, such as pytest-json-report or pytest-testmon, still counts the added stages among them.
 
 To run only what you pick, set [`httpchain_complete_chains`](../getting-started.md#configuration) to `false`, or for a single run pass `-o httpchain_complete_chains=false`. pytest-httpchain then warns when a stage runs without the ones before it.
 
@@ -487,8 +490,8 @@ certificate is checked as httpx checks one from `HTTPS_PROXY`: against the
 system's CA store and certifi's bundle.
 A `client` value that fails validation, such as a proxy URL from the
 environment with an unencoded `/` in its password, is reported without the
-value, which may be a credential: the message says what is wrong with it, and
-the scenario's initialization failure is every later stage's skip reason too.
+value, which may be a credential: the message says what is wrong with it. Each
+later stage gives the same reason for not running.
 
 **The connection pool** has no limit by default: over HTTP/1.1,
 `max_concurrency` bounds a `parallel` stage's connections. httpx's own default
@@ -617,7 +620,7 @@ def tenant(request):
 
 This runs `create[acme]`, `read[acme]`, `create[globex]`, `read[globex]`. Each chain starts the way the scenario's first run does. Nothing the previous chain saved is visible, and a stage failure there does not skip this one. The chain gets its own [HTTP client](#the-shared-http-client), so no cookies carry over.
 
-The scenario's `substitutions`, `auth`, `ssl` and `client` are not resolved again for each chain. They cannot refer to fixtures (see above), so no param can change them. They resolve once, when the first chain starts, and every chain uses the result. A user function there runs once, however many params there are. If resolving them fails, every later stage skips, in every chain.
+The scenario's `substitutions`, `auth`, `ssl` and `client` are not resolved again for each chain. They cannot refer to fixtures (see above), so no param can change them. They resolve once, when the first chain starts, and every chain uses the result. A user function there runs once, however many params there are. If resolving them fails, no later stage runs, in any chain.
 
 If you [pick some of the stages](#running-part-of-a-scenario), the stages before them are added for the params you picked only: `-k "read and acme"` runs `create[acme]` and `read[acme]`. When an option keeps an earlier stage out, the warning names the chain that runs without it, as in `the chain for tenant='acme'`.
 

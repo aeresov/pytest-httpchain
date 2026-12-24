@@ -1201,8 +1201,8 @@ def validate_proxy_url(value: Any, handler: ValidatorFunctionWrapHandler) -> str
     The messages do not quote the URL, nor do those of ``client.base_url``:
     their userinfo is credentials (httpx sends it as ``Proxy-Authorization``
     or ``Authorization``), and the value is usually rendered from a secret,
-    at scenario initialization, whose failure message is also the skip reason
-    of every later stage. ``ClientConfig`` hides pydantic's ``input_value``
+    at scenario initialization, whose failure message every later stage
+    repeats. ``ClientConfig`` hides pydantic's ``input_value``
     for the same reason.
     """
     v = _literal_url(value, handler)

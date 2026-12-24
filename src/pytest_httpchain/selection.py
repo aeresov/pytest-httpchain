@@ -88,6 +88,7 @@ class Selection:
         self._counted: set[int] = set()
         self._shown: dict[int, pytest.Item] = {}
         self._left_out: list[str] = []
+        self._passed_over: set[str] = set()
         self.positions: dict[int, int] = {}
         """Every scenario item's place in collection order, by ``id(item)``:
         what orders the instances of a stage once items were added."""
@@ -127,11 +128,15 @@ class Selection:
             self._announce(item)
         items.extend(self._shown.values())
 
-    def hide_again(self, items: list[pytest.Item]) -> None:
+    def hide(self, items: list[pytest.Item]) -> None:
         """Take what `show_left_out` put into ``items`` out again: it is no
-        part of the selection. Called once every other hook has run without
-        refusing its options; `complete` is called even when one did."""
+        part of the selection."""
         items[:] = [item for item in items if id(item) not in self._shown]
+
+    def narrowed(self, items: list[pytest.Item]) -> None:
+        """Every other hook has run on ``items`` without refusing its options;
+        `complete` is called even when one did."""
+        self.hide(items)
         self._narrowed = True
 
     def complete(self, items: list[pytest.Item]) -> None:
@@ -153,6 +158,14 @@ class Selection:
         option rules it out: the later ones may miss what it saved or did."""
         for message in self._left_out:
             warn_at_collection_finish(message)
+
+    def before_stepwise(self, report: pytest.TestReport) -> None:
+        """Have ``--sw-skip``, about to see ``report``, ignore the failure of
+        the stage ``--sw`` goes on from. It ignores one, and that of a stage
+        added before would be it: a run that fails for both would stop at the
+        same stage each time."""
+        if report.failed and report.nodeid in self._passed_over and (stepwise := self._config.pluginmanager.get_plugin("stepwiseplugin")) is not None:
+            stepwise.skip = True
 
     def summary(self) -> dict[str, Added]:
         """The stages added to each scenario, for `summary_lines`."""
@@ -198,20 +211,30 @@ class Selection:
 
         done = complete_chain(cls.scenario, chain.scenario.raw, {stage_index(item) for item in chain.picked}, left_out)
         for stage in (*done.earlier, *done.cleanup):
-            cleanup = done.cleanup.get(stage)
-            entry = StageEntry(added=True) if cleanup is None else StageEntry(added=True, after_gap=cleanup.after_gap, needs=cleanup.needs)
+            cleanup = stage in done.cleanup
+            entry = StageEntry(added=True, after_gap=done.cleanup.get(stage, False), skips_unsaved=cleanup or any(missing < stage for missing in done.left_out))
             for item in allowed(stage):
                 item.stash[ENTRY] = entry
                 join_xdist_group(item, first)
-                self.added.append((item, cleanup is not None))
+                self.added.append((item, cleanup))
 
         def left_out_before(stage: int) -> list[str]:
             return [f"'{stages[earlier].name}' ({why})" for earlier, why in done.left_out.items() if earlier < stage]
 
+        # --sw picks every stage from the last failed one on, and keeps its own
+        # record of it. The one failure --sw-skip ignores must not cause another.
+        stepwise = bool(self._config.getoption("stepwise", False))
+        if done.earlier and self._config.getoption("stepwise_skip", False):
+            self._passed_over.update(item.nodeid for stage in done.earlier for item in allowed(stage))
+            self._passed_over.add(first.nodeid)
         for item in chain.picked:
-            missing = left_out_before(stage_index(item))
+            stage = stage_index(item)
+            missing = left_out_before(stage)
             without = f"the earlier stage{'s' if len(missing) > 1 else ''} {', '.join(missing)}" if missing else None
-            item.stash[ENTRY] = StageEntry(fails_if_stopped=bool(done.earlier) or item.nodeid in self._last_failed, without=without)
+            item.stash[ENTRY] = StageEntry(
+                fails_if_stopped=not stepwise and (bool(done.earlier) or item.nodeid in self._last_failed),
+                without=without,
+            )
         if done.left_out:
             names = ", ".join(left_out_before(len(stages)))
             self._left_out.append(f"Scenario '{scenario_nodeid(first)}': the chain{describe_chain(first, chain.key)} runs without the earlier stage(s) {names}")

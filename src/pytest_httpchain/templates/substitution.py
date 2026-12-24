@@ -24,7 +24,7 @@ from simpleeval import (
 )
 
 from pytest_httpchain.errors import INTERRUPTS
-from pytest_httpchain.templates.exceptions import TemplatesError
+from pytest_httpchain.templates.exceptions import TemplatesError, UndefinedNameError
 from pytest_httpchain.templates.expressions import contains_escape, extract_template_expression, find_templates, render_text
 from pytest_httpchain.templates.functions import HELPER_FUNCTIONS
 
@@ -425,7 +425,7 @@ def _eval_expr(evaluator: _Evaluator, expr: str, *, as_text: bool = False) -> An
             "where it may be null, say what to write instead, as in {{ value or '' }}"
         ) from None
     except NameNotDefined as e:
-        raise TemplatesError(f"Undefined variable in expression '{display}': {e}") from e
+        raise UndefinedNameError(f"Undefined variable in expression '{display}': {e}", e.name) from e
     except FunctionNotDefined as e:
         raise TemplatesError(f"Unknown function in expression '{display}': {e}") from e
     except AttributeDoesNotExist as e:

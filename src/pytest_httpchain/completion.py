@@ -97,21 +97,13 @@ def left_out_by(item: pytest.Item, *, keyword: str, markexpr: str, deselect: Seq
 
 
 @dataclass(frozen=True, slots=True)
-class Cleanup:
-    """An ``always_run`` stage added after the last picked one."""
-
-    needs: frozenset[str]
-    """The values it reads that only an earlier stage's save provides."""
-    after_gap: bool
-    """Whether a stage before it is not in the run."""
-
-
-@dataclass(frozen=True, slots=True)
 class Completion:
     """What one chain gets back, by stage index (`complete_chain`)."""
 
     earlier: tuple[int, ...] = ()
-    cleanup: Mapping[int, Cleanup] = field(default_factory=dict)
+    cleanup: Mapping[int, bool] = field(default_factory=dict)
+    """The ``always_run`` stages after the last picked one, each with whether a
+    stage before it is not in the run."""
     left_out: Mapping[int, str] = field(default_factory=dict)
     """The stages before the last picked one that stay out, each with why."""
 
@@ -129,6 +121,10 @@ def complete_chain(scenario: Scenario, raw: dict[str, Any], picked: Collection[i
     saves each value it reads, and may have opened the connection it uses.
     Each one added counts as in the run for the next. ``raw`` is the resolved
     scenario ``scenario`` was made from.
+
+    The scenario does not name what a user function saves, so a stage that
+    reads such a value is added: the run tells whether it is there
+    (`carrier.Carrier._never_saved`).
     """
     last = max(picked)
     missing = [stage for stage in range(last) if stage not in picked]
@@ -156,12 +152,12 @@ def complete_chain(scenario: Scenario, raw: dict[str, Any], picked: Collection[i
             run.add(stage)
             earlier.append(stage)
 
-    cleanup: dict[int, Cleanup] = {}
+    cleanup: dict[int, bool] = {}
     if earlier:
         for stage in range(last + 1, len(scenario.stages)):
             if scenario.stages[stage].always_run is False or left_out(stage) is not None or unsaved(stage) or not _finds_connection(scenario, stage, run):
                 continue
-            cleanup[stage] = Cleanup(needs=frozenset(flow().stages[stage].consumes).difference(flow().scenario_vars), after_gap=any(before not in run for before in range(stage)))
+            cleanup[stage] = any(before not in run for before in range(stage))
             run.add(stage)
     return Completion(tuple(earlier), cleanup, out)
 

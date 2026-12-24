@@ -149,7 +149,7 @@ You picked a later stage, with `--lf`, `--sw`, `-k`, `-m` or its node id, and it
 
 **Solutions:**
 
--   To keep one stage out, rule it out: `--deselect` with its node id, or `-k "read and not login"`
+-   To keep one stage out, rule it out: `--deselect` with its node id, or `-k "read and not delete"`. A stage that reads what it saves stays out too
 -   To run only what you pick, pass `-o httpchain_complete_chains=false`
 
 ### "Not run: the earlier stage ... failed"
@@ -157,6 +157,10 @@ You picked a later stage, with `--lf`, `--sw`, `-k`, `-m` or its node id, and it
 The stage you picked sent nothing: the stage named failed before it, and stopped the chain. Fix that one first. Yours is reported as failed, not skipped, so that `pytest --lf` runs it again until it passes.
 
 "Not run: the scenario's initialization failed" means the same of the scenario's `substitutions`, `client`, `ssl` or `auth`: the first stage of the run has the full error.
+
+### "... was never saved"
+
+A stage skipped with this reason, `Not run: ...` or `Cleanup skipped: ...`, reads a value that no stage of this run saved: an earlier stage that may save it failed, was skipped, or was left out. Only a stage you did not pick yourself is skipped for this. If the earlier stages all passed, it fails: look for a misspelt name.
 
 ### Verification Failures
 

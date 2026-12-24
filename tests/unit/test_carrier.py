@@ -40,6 +40,7 @@ import pytest_httpchain.templates.substitution as substitution_module
 from pytest_httpchain.carrier import (
     Carrier,
     IterationResult,
+    StageEntry,
     _context_dump,
     _merged_saves,
     _StagePlan,
@@ -3489,6 +3490,93 @@ class TestScenarioRerunReset:
         assert {name: getattr(cls, name) for name in fresh_stage_state()} == fresh_stage_state()
 
 
+# A stage before one nobody picked, that may save any value and has not.
+NEVER_SAVED = {"name": "create", "skip_if": True, "request": {"url": "http://t.test/"}, "response": [{"save": {"user_functions": ["savers:create"]}}]}
+
+
+class TestUnpickedStage:
+    """A stage nobody picked, that reads a value never saved."""
+
+    @staticmethod
+    def _run(respond: Callable[[httpx.Request], httpx.Response] = lambda request: httpx.Response(200), fixtures: dict[str, Any] | None = None, **fields: Any) -> str:
+        """How it ends after `NEVER_SAVED`, as text: a skip raised in a test skips the test."""
+        delete = {"name": "delete", "always_run": True, "request": {"url": "http://t.test/{{ gone }}"}, **fields}
+        scenario = Scenario.model_validate({"stages": [NEVER_SAVED, delete]})
+        with (
+            _answered(respond, scenario=scenario, entry=StageEntry(added=True, skips_unsaved=True)) as carrier,
+            pytest.raises((pytest.skip.Exception, pytest.fail.Exception)) as ended,
+        ):
+            carrier.execute_stage(scenario.stages[1], fixtures or {})
+        return f"{type(ended.value).__name__}: {ended.value.msg}"
+
+    def test_is_skipped(self):
+        assert self._run() == "Skipped: Cleanup skipped: gone was never saved"
+
+    @pytest.mark.parametrize("rerun", [False, True], ids=["once", "after-a-teardown"])
+    @pytest.mark.parametrize(
+        ("statuses", "ended"),
+        [
+            pytest.param([200], pytest.fail.Exception, id="passed"),
+            pytest.param([500], pytest.skip.Exception, id="failed"),
+            pytest.param([200, 500], pytest.skip.Exception, id="one-instance-failed"),
+        ],
+    )
+    def test_fails_when_every_stage_before_it_passed(self, statuses, ended, rerun):
+        """None of them can have been meant to save the value. ``statuses``
+        answer the instances of the one there is."""
+        create = {
+            "name": "create",
+            "request": {"url": "http://t.test/"},
+            "response": [{"verify": {"status": 200}}, {"save": {"user_functions": ["tests.unit.response_steps_test_helpers:saves_item_id"]}}],
+        }
+        delete = {"name": "delete", "always_run": True, "request": {"url": "http://t.test/{{ gone }}"}}
+        scenario = Scenario.model_validate({"stages": [create, delete]})
+        answers = iter(statuses)
+        with _answered(lambda request: httpx.Response(next(answers), json={"id": 1}), scenario=scenario, entry=StageEntry(added=True, skips_unsaved=True)) as carrier:
+            for status in statuses:
+                with nullcontext() if status == 200 else pytest.raises(pytest.fail.Exception):
+                    carrier.execute_stage(scenario.stages[0], {})
+            if rerun:
+                start = carrier.start_item()
+                carrier.teardown_class()
+                carrier.restart_item(start)
+            with pytest.raises((pytest.skip.Exception, pytest.fail.Exception), match="gone") as raised:
+                carrier.execute_stage(scenario.stages[1], {})
+        assert raised.type is ended
+
+    def test_fails_when_a_context_manager_does_on_exit(self):
+        """What it holds was not released."""
+
+        @contextmanager
+        def lease():
+            yield "x"
+            raise RuntimeError("not released")
+
+        ended = self._run(fixtures={"lease": lease}, request={"url": "http://t.test/{{ lease() }}/{{ gone }}"})
+        assert ended.startswith("Failed: ")
+        assert "Exiting the context manager from fixture 'lease' failed: RuntimeError: not released" in ended
+
+    def test_fails_when_another_iteration_sent_a_request(self):
+        """Iteration 1 finds the value missing while iteration 0's request,
+        which fails, is on its way."""
+        sent = threading.Event()
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            sent.set()
+            time.sleep(0.1)
+            return httpx.Response(500)
+
+        ended = self._run(
+            respond,
+            {"wait": lambda: sent.wait(5)},
+            request={"url": "http://t.test/{{ i == 0 or (wait() and gone) }}"},
+            parallel={"foreach": [{"individual": {"i": [0, 1]}}]},
+            response=[{"verify": {"status": 200}}],
+        )
+        assert ended.startswith("Failed: Parallel execution failed at iteration 1: ")
+        assert "'gone'" in ended
+
+
 class TestConnectionStages:
     """A connection stage end to end in the carrier, on an in-process adapter
     (`tests.unit.connections_test_helpers`): the step's order, what the
@@ -3536,6 +3624,28 @@ class TestConnectionStages:
             carrier.teardown_class()
         assert not readers()
         return outcomes
+
+    @pytest.mark.parametrize(
+        ("step", "outcome"),
+        [
+            pytest.param({"send": {"id": "{{ gone }}"}}, "skipped: Cleanup skipped: gone was never saved", id="send"),
+            pytest.param({"expect": {"match": {"id": "{{ gone }}"}, "timeout": 2}}, "skipped: Cleanup skipped: gone was never saved", id="expect-alone"),
+            pytest.param({"send": {"id": 1}, "expect": {"match": {"id": "{{ gone }}"}, "timeout": 2}}, "failed: ", id="expect-after-a-send"),
+            pytest.param({"expect": {"timeout": 2}}, "failed: ", id="response-to-a-message"),
+        ],
+    )
+    def test_a_stage_nobody_picked_without_a_value(self, step, outcome):
+        """It is skipped only while it has neither sent nor taken a message."""
+        from tests.unit import connections_test_helpers as helpers
+
+        helpers.peer("carrier", reply=lambda message: [{"id": 1}])
+        hello = {"name": "hello", "connection": {"name": "dev", "open": True, "send": {"id": 0}}}
+        bye = {"name": "bye", "always_run": True, "connection": {"name": "dev", **step}, "response": [{"verify": {"expressions": ["{{ gone }}"]}}]}
+        carrier, scenario = self._carrier([NEVER_SAVED, hello, bye])
+        carrier.entry = StageEntry(added=True, skips_unsaved=True)
+        *_, ended = self._run(carrier, scenario)
+        assert ended.startswith(outcome)
+        assert "gone" in ended
 
     @pytest.mark.parametrize("step", ["verify", "save"])
     def test_exception_quoting_a_sent_secret_hides_it(self, step):

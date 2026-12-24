@@ -264,7 +264,7 @@ class ClientConfig(StrictModel):
     # Credentials live here (headers, params, the URLs' userinfo), typically
     # rendered from the environment once per scenario: a value that then fails
     # validation must not be printed, in the scenario's initialization failure
-    # or in every later stage's skip reason, which repeats it. The URL fields'
+    # or in what every later stage reports, which repeats it. The URL fields'
     # own messages do not quote it either (`validate_proxy_url`).
     model_config = ConfigDict(hide_input_in_errors=True)
 

@@ -5,6 +5,9 @@ meet pytest's selections, totals and reports, on the scenario of
 `tests.integration.helpers.orders`.
 """
 
+import json
+from typing import Any
+
 import pytest
 
 from tests.integration.helpers import INLINE, LINE_JSON_ADAPTER, connection_stage, line_json_scenario, orders, outcomes, stage
@@ -138,6 +141,77 @@ def test_a_mended_stage_passes_when_run_again(pytester, run_scenario, monkeypatc
     again.assert_outcomes(passed=5)
 
 
+@pytest.mark.parametrize(
+    ("scenario", "broken", "runs", "ran"),
+    [
+        # The stages before health passed, so this run picks delete with it.
+        pytest.param(orders(), "health", 1, "PPFSP", id="health"),
+        # delete fails too, for want of an order, and the next run picks it.
+        pytest.param(orders(), "create", 2, "PFSSF", id="create"),
+        pytest.param(orders(), "login", 2, "FSSSF", id="login"),
+        pytest.param(orders(create={"fixtures": ["missing"]}), "login", 3, "FESSF", id="fixture"),
+    ],
+)
+def test_stepwise_skip_goes_on_past_the_failure(pytester, run_scenario, monkeypatch, scenario, broken, runs, ran):
+    """It ignores the failure of the stage --sw goes on from, and those of the
+    stages added before that one are no others: each run gets further, in as
+    many ``runs`` as when none are added."""
+    pytester.makepyfile(test_zebra="def test_after():\n    pass\n")
+    monkeypatch.setenv("BREAK", broken)
+    run_scenario(scenario, args=("--sw",))
+    for _ in range(runs):
+        again = pytester.runpytest("-v", "--sw", "--sw-skip")
+    words = {"P": "PASSED", "F": "FAILED", "S": "SKIPPED", "E": "ERROR"}
+    assert outcomes(again) == [f"{name} {words[letter]}" for name, letter in zip(IDS, ran, strict=True)]
+    again.assert_outcomes(passed=ran.count("P") + 1, failed=ran.count("F"), skipped=ran.count("S"), errors=ran.count("E"))
+
+
+@pytest.mark.parametrize(("args", "goes_on"), [(("--sw", "--sw-skip"), True), (("--sw",), False)], ids=["sw-skip", "sw"])
+def test_stepwise_stops_at_an_added_stage_that_fails(pytester, run_scenario, monkeypatch, args, goes_on):
+    """Without --sw-skip, and goes on from there."""
+    monkeypatch.setenv("BREAK", "read")
+    run_scenario(orders(), args=("--sw",))
+    monkeypatch.setenv("BREAK", "login")
+    assert len(outcomes(pytester.runpytest("-v", *args))) == (5 if goes_on else 1)
+
+
+# Divides a run as pytest-split does: from a plugin of that name, registered as
+# pytest is configured, last of the hooks that change the items, by their count.
+SPLITTER = """
+import pytest
+
+def pytest_addoption(parser):
+    parser.addoption("--splits", type=int)
+    parser.addoption("--group", type=int)
+
+class Splitter:
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(self, config, items):
+        size = -(-len(items) // config.option.splits)
+        start = size * (config.option.group - 1)
+        config.hook.pytest_deselected(items=items[:start] + items[start + size:])
+        items[:] = items[start:start + size]
+
+def pytest_configure(config):
+    config.pluginmanager.register(Splitter(), "pytestsplitplugin")
+"""
+
+
+@pytest.mark.parametrize("trylast", [False, True], ids=["plain-hook", "trylast-hook"])
+@pytest.mark.parametrize(("group", "ran"), [(1, ["login PASSED", "create SKIPPED", "health PASSED", "delete SKIPPED"]), (2, [])], ids=["first-group", "second-group"])
+def test_picked_stages_are_split_evenly(pytester, run_scenario, group, ran, trylast):
+    """The stages they need, shown to a conftest's hook, which can mark them,
+    are no part of what is divided: a group of nothing else would run no test."""
+    pytester.syspathinsert()
+    marker = CREATE_MARKER.format(mark="skip")
+    pytester.makepyfile(splitter=SPLITTER, marker=marker.replace("def ", "@pytest.hookimpl(trylast=True)\ndef ") if trylast else marker)
+    pytester.path.joinpath("test_second.http.json").write_text(json.dumps(orders()))
+    picked = [IDS["health"], "test_second.http.json::second::test 2 - health"]
+    result = run_scenario(orders(), args=("-v", "-p", "splitter", "-p", "marker", "--splits", "2", "--group", str(group), *picked))
+    assert outcomes(result) == ran
+    result.assert_outcomes(passed=2, skipped=2, deselected=1)
+
+
 def test_only_the_picked_params_chain_is_completed(run_scenario):
     result = run_scenario(orders() | {"fixtures": ["tenant"]}, args=("-v", "-k", "read and beta"))
     assert outcomes(result) == ["login[beta] PASSED", "create[beta] PASSED", "health[beta] PASSED", "read[beta] PASSED", "delete[beta] PASSED"]
@@ -225,6 +299,114 @@ def test_what_a_stage_that_did_not_run_reports(run_scenario, monkeypatch, scenar
     result.stdout.fnmatch_lines([line])
     if not args:
         result.stdout.no_fnmatch_line("*Not run*")
+
+
+def _by_function(name: str) -> dict[str, Any]:
+    """A stage's response whose saves the scenario does not name."""
+    return {"response": [{"verify": {"expressions": [f"{{{{ '{name}' not in env('BREAK', '') }}}}"]}}, {"save": {"user_functions": [f"savers:{name}"]}}]}
+
+
+SAVES_ORDER = {"create": _by_function("create")}
+READS_NOTHING = {"request": {"url": "/ok"}}
+CHECKS_ORDER = READS_NOTHING | {"response": [{"verify": {"expressions": ["{{ order_id }}"]}}]}
+NO_ORDER = "SKIPPED*: order_id was never saved"
+
+
+@pytest.mark.parametrize(
+    ("scenario", "broken", "args", "ran", "line"),
+    [
+        pytest.param(orders(**SAVES_ORDER), "", ("-k", "read"), "PPPPP", "*5 passed*", id="saved"),
+        pytest.param(orders(**SAVES_ORDER), "", ("-k", "health and not create"), "P-P-S", "SKIPPED*Cleanup skipped: order_id was never saved", id="cleanup"),
+        pytest.param(orders(**SAVES_ORDER), "create", ("-k", "read"), "PFSFS", NO_ORDER, id="save-failed"),
+        pytest.param(
+            orders(**SAVES_ORDER, delete=READS_NOTHING), "", ("-k", "delete and not create"), "P-PSP", "SKIPPED*Not run: order_id was never saved", id="stage-before-the-pick"
+        ),
+        # What only a stage skipped for that would have saved.
+        pytest.param(
+            orders(**SAVES_ORDER, health={"request": {"url": "/{{ order_id and 'ok' }}"}, **SAVES_PAID}, read={"request": {"url": "/{{ paid and 'ok' }}"}}, delete=READS_NOTHING),
+            "",
+            ("-k", "delete and not create"),
+            "P-SSP",
+            "SKIPPED*Not run: paid was never saved",
+            id="stage-after-one-skipped",
+        ),
+        # The scenario names neither parameter, and says what to do without a tenant.
+        pytest.param(
+            orders(
+                **SAVES_ORDER,
+                delete={
+                    "request": {"url": "/ok", "headers": {"X-Reads": "{{ order_id }}{{ sku }}{{ tenant if exists('tenant') else 'none' }}"}},
+                    "substitutions": [{"vars": {"rows": [{"sku": "a"}, {"sku": "b"}]}}],
+                    "parallel": {"foreach": [{"combinations": "{{ rows }}"}]},
+                },
+            ),
+            "",
+            ("-k", "read"),
+            "PPPPP",
+            "*5 passed*",
+            id="names-the-scenario-does-not-tell",
+        ),
+        pytest.param(
+            orders(**SAVES_ORDER, delete={"parallel": {"repeat": 2, "thresholds": {"min_success_ratio": 0.5}}}),
+            "create",
+            ("-k", "read"),
+            "PFSFS",
+            NO_ORDER,
+            id="parallel-that-runs-on-after-failures",
+        ),
+        # Nothing is left out before it, so it fails as in a full run.
+        pytest.param(orders(create={"request": {"url": "/{{ typo }}"}}), "", ("-k", "read"), "PFSFS", "*Undefined variable*'typo'*", id="undefined"),
+        # Every stage before delete ran, so nothing but the scenario explains it.
+        pytest.param(orders(delete={"request": {"url": "/{{ ordr_id }}"}}), "", ("-k", "read"), "PPPPF", "*Undefined variable*'ordr_id'*", id="misspelt"),
+        pytest.param(
+            orders(**SAVES_ORDER, delete={"request": {"url": "/{{ ordr_id }}"}}), "", ("-k", "read"), "PPPPF", "*Undefined variable*'ordr_id'*", id="not-what-the-function-saves"
+        ),
+        # login, left out, saves a token, and says so.
+        pytest.param(
+            orders(create={"request": {"url": "/{{ tokn }}"}}), "", ("-k", "health and not login"), "-FF-S", "*Undefined variable*'tokn'*", id="misspelt-after-one-left-out"
+        ),
+        # What create saves has a name, whatever login's function saves: delete
+        # would only fail, and read block a pick.
+        pytest.param(orders(login=_by_function("login"), delete=CHECKS_ORDER), "", ("-k", "health and not create"), "P-P--", "*2 passed*", id="named-by-the-one-left-out"),
+        # It has sent its request by then: no stage to call skipped.
+        pytest.param(
+            orders(**SAVES_ORDER, delete=CHECKS_ORDER),
+            "",
+            ("-k", "health and not create"),
+            "P-P-F",
+            "*Undefined variable*'order_id'*",
+            id="after-its-request",
+        ),
+    ],
+)
+def test_an_added_stage_without_a_value_it_reads(pytester, run_scenario, monkeypatch, scenario, broken, args, ran, line):
+    """It is skipped, and stops nothing, over a value that an earlier stage may
+    save which failed, was skipped or is not in the run. ``ran`` as in the test
+    above."""
+    pytester.syspathinsert()
+    pytester.makepyfile(savers="def login(response):\n    return {'token': 'x'}\n\ndef create(response):\n    return {'order_id': 'x'}\n")
+    monkeypatch.setenv("BREAK", broken)
+    result = run_scenario(scenario, args=("-v", "-rs", *args))
+    words = {"P": "PASSED", "F": "FAILED", "S": "SKIPPED"}
+    assert outcomes(result) == [f"{name} {words[letter]}" for name, letter in zip(IDS, ran, strict=True) if letter != "-"]
+    result.stdout.fnmatch_lines([line])
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        orders(delete={"request": {"url": "/{{ ordr_id }}"}}),
+        orders(create={"skip_if": True}, read=READS_NOTHING),
+    ],
+    ids=["misspelt", "never-saved"],
+)
+def test_stepwise_fails_the_same_cleanup_again(pytester, run_scenario, scenario):
+    """It was run to see whether that cleanup is fixed. No stage before it
+    failed, so the run does not explain the missing value."""
+    run_scenario(scenario, args=("--sw",))
+    again = pytester.runpytest("-v", "--sw")
+    assert outcomes(again)[-1] == "delete FAILED"
+    again.stdout.fnmatch_lines(["httpchain: added login, create, health, read"])
 
 
 def test_lf_keeps_a_stage_that_did_not_run(pytester, run_scenario, monkeypatch):
