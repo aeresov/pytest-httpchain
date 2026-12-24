@@ -17,6 +17,7 @@ sessions, readers and waits).
 
 import functools
 import inspect
+import itertools
 import json
 import logging
 import math
@@ -83,6 +84,8 @@ from pytest_httpchain.scoping import (
     iteration_context,
     response_step_context,
     saved_in_response,
+    saved_in_stage,
+    saves_unnamed,
     stage_start_context,
     with_saves,
     with_stage_substitutions,
@@ -98,7 +101,7 @@ from pytest_httpchain.stage_settings import (
     setting_number,
     threshold_limits,
 )
-from pytest_httpchain.templates import TemplatesError, walk
+from pytest_httpchain.templates import TemplatesError, UndefinedNameError, walk
 from pytest_httpchain.utils import INTERRUPTS as _INTERRUPTS
 from pytest_httpchain.utils import describe_exception as _describe_exception
 from pytest_httpchain.utils import process_substitutions
@@ -117,6 +120,16 @@ _STAGE_FAILURE_EXCEPTIONS = (StageExecutionError, TemplatesError, ValidationErro
 # pytest.fail() raise from a user function (XFailed is a Failed). Anything else
 # is an interrupt or a plugin bug, and propagates as it is.
 _STAGE_OUTCOMES = (*_STAGE_FAILURE_EXCEPTIONS, pytest.skip.Exception, pytest.fail.Exception)
+
+
+def _undefined_name(outcome: BaseException) -> str | None:
+    """The name a stage's failure says is not defined, if that is why it
+    failed, and all that did: a context manager may have failed on exit too."""
+    cause: BaseException | None = outcome
+    while cause is not None and not isinstance(cause, UndefinedNameError | _IterationExitError):
+        cause = cause.__cause__
+    return cause.name if isinstance(cause, UndefinedNameError) else None
+
 
 # Makes _ensure_initialized's check-then-act atomic under thread-based runners.
 _INIT_LOCK = threading.Lock()
@@ -454,6 +467,7 @@ def fresh_stage_state() -> dict[str, Any]:
         "last_connection_exchange": None,
         "_connection_record": None,
         "_connection_params_context": None,
+        "_began_exchange": False,
     }
 
 
@@ -473,6 +487,7 @@ def fresh_chain_state() -> dict[str, Any]:
         "_connections_lost": frozenset(),
         "aborted": False,
         "stopped_by": None,
+        "_passed": frozenset(),
         "active_context_managers": [],
     }
 
@@ -511,8 +526,10 @@ class StageEntry:
     after_gap: bool = False
     """An added cleanup stage before which one is not in the run: a template
     ``always_run`` decides, as after a failure, whether it has work to do."""
-    needs: frozenset[str] = frozenset()
-    """What an added cleanup stage reads that an earlier stage saves."""
+    skips_unsaved: bool = False
+    """Not picked, and skipped, not failed, when it reads a value an earlier
+    stage did not get to save (`Carrier._never_saved`), before it has sent
+    anything."""
     without: str | None = None
     """On a picked stage, the earlier ones an option left out, and which."""
 
@@ -532,6 +549,7 @@ class ItemStart:
     client_kwargs: dict[str, Any] | None
     client_config: ClientConfig | None
     global_context: ChainMap[str, Any]
+    passed: frozenset[int]
     cookies: httpx.Cookies | None
     connections_opened: frozenset[str]
     connections_open: frozenset[str]
@@ -825,6 +843,10 @@ class Carrier:
     # The stage whose failure aborted the chain, by index, and whether it was
     # added to the run (`StageEntry.added`).
     stopped_by: ClassVar[tuple[int, bool] | None] = None
+    # The chain's stages that passed, and so saved what they save, by id().
+    _passed: ClassVar[frozenset[int]] = frozenset()
+    # Whether the running stage sent a request or a message, or took one.
+    _began_exchange: ClassVar[bool] = False
     # The running stage's, set by the plugin as its item is set up.
     entry: ClassVar[StageEntry] = StageEntry()
     last_request: ClassVar[httpx.Request | None] = None
@@ -910,6 +932,7 @@ class Carrier:
             client_kwargs=cls._client_kwargs,
             client_config=cls._client_config,
             global_context=cls.global_context,
+            passed=cls._passed,
             cookies=httpx.Cookies(cls.client.cookies) if cls.client is not None else None,
             connections_opened=cls.connections.opened(),
             connections_open=cls.connections.open_now(),
@@ -934,7 +957,7 @@ class Carrier:
         from it again. One the item's own attempt made is kept, unless the
         teardown dropped it.
         """
-        cls.aborted, cls.stopped_by, cls._init_failed = start.aborted, start.stopped_by, start.init_failed
+        cls.aborted, cls.stopped_by, cls._init_failed, cls._passed = start.aborted, start.stopped_by, start.init_failed, start.passed
         if start.initialized:
             cls._initialized, cls._client_kwargs, cls._client_config = True, start.client_kwargs, start.client_config
             cls.global_context = start.global_context
@@ -974,9 +997,6 @@ class Carrier:
     def _check_may_run(cls, stage: Stage, stage_fixtures: dict[str, Any]) -> None:
         """Skip the stage, or fail it (`_stop_stage`), when an earlier failure
         stops it, and skip an added cleanup stage with nothing to clean up."""
-        if missing := sorted(cls.entry.needs - cls.global_context.keys()):
-            # It would fail on them, over a stage nobody asked for.
-            pytest.skip(reason=f"Cleanup skipped: {', '.join(missing)} {'was' if len(missing) == 1 else 'were'} never saved")
         if not cls.aborted:
             if cls.entry.after_gap and not cls._resolve_always_run(stage, stage_fixtures):
                 pytest.skip(reason="always_run is false, and stages before this one are not in the run")
@@ -998,7 +1018,7 @@ class Carrier:
         Deferred from collection so ``--collect-only`` and IDE discovery neither
         run user code nor allocate a client per scenario. Runs at most once per
         scenario, success or failure: side-effectful substitutions and auth are
-        never re-invoked, and after a failure every later stage skips, in every
+        never re-invoked, and after a failure no later stage runs, in any
         chain. Only a rerun plugin's next attempt at the item that ran it runs
         it again, once it failed or the class was torn down (`restart_item`). A
         later chain only gets a client of its own, built from the arguments the
@@ -1102,6 +1122,8 @@ class Carrier:
         # Reset before anything can fail or skip: a stage that never records an
         # exchange must report nothing, not the previous stage's.
         cls._apply_state(fresh_stage_state())
+        # A parametrized stage passes when its every instance does.
+        cls._passed -= {id(stage)}
 
         # Ahead of the always_run machinery: a failed initialization leaves no
         # context and no client, so no stage runs.
@@ -1169,6 +1191,8 @@ class Carrier:
         except _STAGE_OUTCOMES as e:
             # Held back, a skip or an xfail too: exiting the context managers may fail the stage.
             outcome = e
+            if (name := cls._never_saved(stage, e)) is not None:
+                outcome = pytest.skip.Exception(f"{'Not run' if stage.always_run is False else 'Cleanup skipped'}: {name} was never saved")
             if run is not None and run.began and cls.last_parallel_stats is None:
                 # A user function's skip, xfail or fail() ended the stage at
                 # an iteration: the summary says how the others ended.
@@ -1216,6 +1240,22 @@ class Carrier:
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug("updates for global context: %s", _context_dump(saves))
         cls.global_context = with_saves(cls.global_context, saves)
+        cls._passed |= {id(stage)}
+
+    @classmethod
+    def _never_saved(cls, stage: Stage, outcome: BaseException) -> str | None:
+        """The value whose lack is a reason to skip ``stage``, that has just
+        ended in ``outcome`` (`StageEntry.skips_unsaved`): an earlier stage may
+        save it, and failed, was skipped, or is not in the run. Any other name
+        that is not defined is the scenario's own mistake, or a stage's that
+        passed without saving it, which a full run fails for too."""
+        if not cls.entry.skips_unsaved or cls._began_exchange or (name := _undefined_name(outcome)) is None:
+            return None
+        assert cls.scenario is not None, "create_test_class() seeds cls.scenario"
+        for earlier in itertools.takewhile(lambda other: other is not stage, cls.scenario.stages):
+            if id(earlier) not in cls._passed and (name in saved_in_stage(earlier) or any(saves_unnamed(step) for step in earlier.response)):
+                return name
+        return None
 
     @classmethod
     def _build_stage_fixtures(cls, fixture_kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -1290,7 +1330,7 @@ class Carrier:
                 secondary_exchanges.extend(run.failure_exchanges(but=shown))
             cls._record_exchanges(completed, failed=shown, attempted=total, attempts=plan.retry.attempts, secondary=secondary_exchanges)
             if violated:
-                raise StageExecutionError(threshold_failure(violated, [(idx, str(failure)) for idx, failure in tolerated]))
+                raise StageExecutionError(threshold_failure(violated, [(idx, str(failure)) for idx, failure in tolerated])) from (tolerated[0][1] if tolerated else None)
             # Every iteration passed, or failed and was tolerated, so
             # `results` holds a result for each that passed, None for the
             # others: entry i of a collected list is iteration i's.
@@ -1589,6 +1629,7 @@ class Carrier:
         """
         try:
             assert cls.client is not None, "_ensure_initialized() builds cls.client before any request"
+            cls._began_exchange = True
             return cls.client.request(**request_kwargs)
         except httpx.TimeoutException as e:
             raise _request_error("HTTP request timed out", e, cls.redaction) from e
@@ -2012,12 +2053,14 @@ class Carrier:
                 # Before the send: a reply can arrive before send() returns.
                 after = session.mark()
                 since = time.monotonic()
+                cls._began_exchange = True
                 record.sent_return = bound[SENT_NAME] = session.send(outgoing)
 
             if step.expect is not None:
                 assert session is not None, "a step that expects has a session"
                 subject = cls._expect(stage, step, session, iter_context, bound, record, after=after, since=since, ended_before=ended_before)
                 if subject.present:
+                    cls._began_exchange = True
                     bound[MESSAGE_META_NAME] = subject.message
 
             try:

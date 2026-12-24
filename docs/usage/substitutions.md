@@ -635,7 +635,7 @@ This covers every optional field that takes a template: `verify.status`,
 `retry.max_delay`, `request.auth`, and
 scenario-level `ssl.cert` and `client.base_url`, `client.proxy`,
 `client.max_connections` and `client.max_keepalive_connections` (which fail
-scenario initialization: the first stage fails, and every later stage skips). A header matcher written as one template
+scenario initialization: the first stage fails, and no later stage runs). A header matcher written as one template
 (`"Content-Type": "{{ matcher }}"`) is covered too: a key the rendered matcher
 sets to `null` fails, naming the field and that template, while a key it leaves
 out is simply not checked.

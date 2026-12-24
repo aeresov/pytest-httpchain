@@ -285,7 +285,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         selection.show_left_out(items)
     result = yield
     if selection is not None:
-        selection.hide_again(items)
+        selection.narrowed(items)
     apply_xdist_group_nodeids(items)
     regroup_carrier_items(items, config.stash[_ORIGINAL_POSITIONS], config.stash.get(_SCENARIO_CHAIN_ARGS, None))
     return result
@@ -620,6 +620,36 @@ class _LoggedAborts:
             cls.abort(stage_index(last[0]))
 
 
+class _BeforeStepwise:
+    """Shows `Selection.before_stepwise` each report. An object, as is
+    `_LoggedAborts`."""
+
+    def __init__(self, selection: Selection) -> None:
+        self._selection = selection
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        self._selection.before_stepwise(report)
+
+
+class _BeforeSplit:
+    """Has pytest-split divide the picked stages alone. It goes by the number
+    of items, and a group of only the stages `Selection.show_left_out` showed
+    the other plugins would run no test. Both hooks are ``trylast``, of which
+    the one registered later runs later: this one is registered after a
+    conftest's, which may mark what is shown, and before pytest-split's."""
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(self, config: pytest.Config, items: list[pytest.Item]) -> None:
+        if config.pluginmanager.has_plugin("pytestsplitplugin") and (selection := config.stash.get(SELECTION, None)) is not None:
+            selection.hide(items)
+
+
+@pytest.hookimpl(specname="pytest_configure", tryfirst=True)
+def pytest_httpchain_configure_first(config: pytest.Config) -> None:
+    config.pluginmanager.register(_BeforeSplit())
+
+
 def pytest_configure(config: pytest.Config) -> None:
     config.pluginmanager.register(_LoggedAborts(config))
 
@@ -667,7 +697,8 @@ def pytest_configure(config: pytest.Config) -> None:
     logging.getLogger("httpx").addFilter(httpx_log_filter)
 
     if _getbool(ConfigOptions.COMPLETE_CHAINS):
-        config.stash[SELECTION] = Selection(config)
+        config.stash[SELECTION] = selection = Selection(config)
+        config.pluginmanager.register(_BeforeStepwise(selection))
 
     config.stash[_PREVIOUS_MAX_COMPREHENSION_LENGTH] = get_max_comprehension_length()
     set_max_comprehension_length(max_comprehension_length)

@@ -11,20 +11,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Heads-up:** picking a stage runs the stages before it as well, and the `always_run` stages after
-  it, so the run sends their requests too. This holds for `--lf`, `--sw`, `-k`, `-m` and a node id,
-  which is how an IDE runs one test. A stage run without the earlier ones failed on what those would
-  have saved, so `pytest --lf` could not pass, however the stage was fixed. See
+- **Heads-up:** picking a stage runs the stages before it as well and, if any were added, the
+  `always_run` stages after it, so the run sends their requests too. This holds for `--lf`, `--sw`,
+  `-k`, `-m` and a node id, which is how an IDE runs one test. A stage run without the earlier ones
+  failed on what those would have saved, so `pytest --lf` could not pass, however the stage was
+  fixed. See
   [Running part of a scenario](https://aeresov.github.io/pytest-httpchain/usage/scenarios/#running-part-of-a-scenario).
   - The added stages are tests of their own, counted as selected, and a line under pytest's
     `collected` names them: `httpchain: added login, create order; cleanup: delete order`.
   - A stage you rule out stays out: with `--deselect`, or by a `-k` or `-m` expression that excludes
     something it has (`-m "not slow"`). The warning about a chain that runs without an earlier stage
-    now says which option left it out.
+    now says which option left it out. A warning filter that matches its old text (`were deselected`)
+    has to match the new one: `runs without the earlier stage`. With the setting below off, the old
+    text stays.
   - A stage that a `conftest.py` or another plugin deselects is put back and sends its request, also
-    in a run that picks nothing. To keep it from running, add a `skip` mark to it there instead.
-  - A picked stage that an earlier failure stops is reported as failed, not skipped, so that `--lf`
-    does not forget it: `Not run: the earlier stage 'login', run for this one, failed`.
+    in a run that picks nothing. To keep it from running, add a `skip` mark to it there instead, in a
+    plain or `tryfirst` hook.
+  - A picked stage that an earlier failure stops is reported as failed, not skipped, if stages were
+    added before it or `--lf` runs it because it failed last time. So `--lf` does not forget it:
+    `Not run: the earlier stage 'login', run for this one, failed`. With `--sw` it is skipped.
   - `httpchain_complete_chains = false` goes back to running only what was picked, as does
     `-o httpchain_complete_chains=false` for one run.
 

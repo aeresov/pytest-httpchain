@@ -117,7 +117,7 @@ def complete(raw: dict[str, Any], picked: set[int], out: tuple[int, ...] = ()) -
 )
 def test_complete_chain(picked, out, earlier, cleanup, left_out):
     done = complete(ORDERS, picked, out)
-    assert (done.earlier, {stage: c.after_gap for stage, c in done.cleanup.items()}, dict(done.left_out)) == (earlier, cleanup, left_out)
+    assert (done.earlier, dict(done.cleanup), dict(done.left_out)) == (earlier, cleanup, left_out)
 
 
 def test_a_value_the_scenario_also_declares_is_there():
@@ -126,16 +126,6 @@ def test_a_value_the_scenario_also_declares_is_there():
     raw = {**ORDERS, "substitutions": [{"vars": {"token": "guest"}}]}
     done = complete(raw, {3}, (0,))
     assert (done.earlier, dict(done.left_out)) == ((1, 2), {0: "left out by X"})
-
-
-def test_a_cleanup_does_not_need_a_value_the_scenario_also_declares():
-    """It is there when no stage saved it."""
-    raw = {**ORDERS, "substitutions": [{"vars": {"order_id": "none"}}]}
-    assert complete(raw, {3}).cleanup[4].needs == frozenset()
-
-
-def test_a_cleanup_names_the_values_it_needs():
-    assert complete(ORDERS, {3}).cleanup[4].needs == {"order_id"}
 
 
 @pytest.mark.parametrize(("out", "cleanup"), [((), {4, 5, 6}), ((5,), {4})])
