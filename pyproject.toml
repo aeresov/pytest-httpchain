@@ -266,7 +266,9 @@ containers = ["pytest_httpchain"]
 exhaustive = true
 layers = [
     "plugin | cli",
-    "factory",
+    # chains is the item side of a scenario's stage order, which the plugin's
+    # hooks call.
+    "factory | chains",
     # importers is the cli's `import` command, beside carrier and independent
     # of it: it builds on validation, templates and redaction, and nothing on
     # a lower layer, the domain packages included, may import it.
