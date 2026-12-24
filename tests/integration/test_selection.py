@@ -103,9 +103,10 @@ def test_every_item_is_announced_once(pytester, run_scenario, args):
     assert sorted(line for line in result.outlines if line.startswith("announced")) == [f"announced test {i} - {name}" for i, name in enumerate(IDS)]
 
 
-def test_a_file_collected_twice_runs_twice(run_scenario):
+@pytest.mark.parametrize("again", ["test_inline.http.json", INLINE, IDS["read"]], ids=["file", "scenario", "stage"])
+def test_a_file_collected_twice_runs_twice(run_scenario, again):
     """Two complete runs, neither with a stage or a save of the other."""
-    result = run_scenario(orders(), args=("-v", "--keep-duplicates", "test_inline.http.json", IDS["read"]))
+    result = run_scenario(orders(), args=("-v", "--keep-duplicates", "test_inline.http.json", again))
     assert outcomes(result) == ALL + ALL
 
 
