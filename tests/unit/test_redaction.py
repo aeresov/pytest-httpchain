@@ -425,6 +425,13 @@ class TestMessage:
             ([], None),
             ([["pin"]], None),
             (7, None),
+            # A step may be an object, as Valibot writes it: its `key` is the
+            # name, or the index.
+            ([{"type": "object", "key": "user"}, {"type": "object", "key": "pin", "value": "x"}], "pin"),
+            ([{"type": "object", "key": "pin"}, {"type": "array", "key": 0}], "pin"),
+            ([{"key": "pin"}, {"key": "title"}], None),
+            ([{"key": "pin"}, {"index": 0}, {"key": ["title"]}], "pin"),
+            (["pin", ["key", "title"], ["title"], []], "pin"),
             (None, None),
             ({"pin": 1}, None),
         ],

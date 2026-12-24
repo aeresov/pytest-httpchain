@@ -46,6 +46,12 @@ def multipart(*parts: tuple[str, bytes]) -> bytes:
         # An object put at a secret path is walked, as it is under that name.
         pytest.param('{"path": "/token", "value": {"id": 7, "secret": "s"}}', '{"path": "/token", "value": {"id": 7, "secret": "[REDACTED]"}}', id="object-of-a-path"),
         pytest.param('{"path": "/users/3/title", "value": "x"}', None, id="value-of-a-harmless-path"),
+        # Valibot's errors, whose path has an object for each step.
+        pytest.param(
+            '{"issues": [{"input": "p1", "path": [{"type": "object", "input": {"password": "p1"}, "key": "password", "value": "p1"}]}]}',
+            '{"issues": [{"input": "[REDACTED]", "path": [{"type": "object", "input": {"password": "[REDACTED]"}, "key": "password", "value": "[REDACTED]"}]}]}',
+            id="input-of-a-path-of-objects",
+        ),
         pytest.param('{"apiKeys": ["k-1", 22, [3]]}', '{"apiKeys": ["[REDACTED]", "[REDACTED]", ["[REDACTED]"]]}', id="lists"),
         pytest.param('{"apiKeys": [{"id": 1, "value": "k-1"}]}', '{"apiKeys": [{"id": 1, "value": "[REDACTED]"}]}', id="value-in-a-list"),
         # In a list, one line with a space in it is a sentence about the field.
