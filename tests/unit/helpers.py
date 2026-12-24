@@ -3,10 +3,12 @@
 A plain helpers module (not conftest.py, which pytest treats as a plugin file,
 not an import target)::
 
-    from tests.unit.helpers import NOT_FOUND, TOO_DEEP_TO_PARSE, TOO_DEEP_TO_WALK, on_bounded_stack
+    from tests.unit.helpers import NOT_FOUND, TOO_DEEP_TO_PARSE, TOO_DEEP_TO_WALK, in_less_than, on_bounded_stack
 """
 
+import sys
 import threading
+import time
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -244,3 +246,20 @@ class StrUnreadable(str):
     @property
     def __class__(self) -> type:
         raise RuntimeError("factory failed")
+
+
+@contextmanager
+def in_less_than(seconds: float) -> Generator[None]:
+    """For what an algorithm that grows with the square of its input would
+    take far longer for. In processor time, for the suite runs in parallel, and
+    without the tracer of a coverage run: Python code takes several times as
+    long under it, and a loop inside a C function does not."""
+    tracer = sys.gettrace()
+    sys.settrace(None)
+    started = time.process_time()
+    try:
+        yield
+    finally:
+        taken = time.process_time() - started
+        sys.settrace(tracer)
+    assert taken < seconds

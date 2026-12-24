@@ -2,7 +2,6 @@
 
 import json
 import math
-import time
 import tracemalloc
 from typing import Any
 
@@ -14,6 +13,7 @@ import pytest
 from pytest_httpchain.failure_text import BodyView, Shown, compared, replacer
 from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, Redaction
 from pytest_httpchain.redaction import REDACTED as R
+from tests.unit.helpers import in_less_than
 
 
 @pytest.mark.parametrize(
@@ -400,10 +400,9 @@ def test_expected_of_very_many_sentences():
     errors = [{"field": "password", "value": f"p1-{n}", "message": f"{n}: 'p1-{n}' is bad"} for n in range(10_000)]
     view = BodyView.of_response(httpx.Response(200, json=errors), DEFAULT_REDACTION)
     actual = [error["message"] for error in errors]
-    started = time.process_time()
-    assert view.expected("[].message", actual[1:], actual, view.found("[].message", actual)) == R
-    assert view.expected("[:9].message", actual[:2], actual[:9], view.found("[:9].message", actual[:9])) == [f"0: '{R}' is bad", f"1: '{R}' is bad"]
-    assert time.process_time() - started < 5
+    with in_less_than(10):
+        assert view.expected("[].message", actual[1:], actual, view.found("[].message", actual)) == R
+        assert view.expected("[:9].message", actual[:2], actual[:9], view.found("[:9].message", actual[:9])) == [f"0: '{R}' is bad", f"1: '{R}' is bad"]
 
 
 def test_exception_text_of_a_secret_that_is_all_quotes():
@@ -535,11 +534,10 @@ def _one_letter() -> tuple[bytes, str, str]:
 
 @pytest.mark.parametrize("made", [_tokens, _codes, _refusals, _audit_log, _one_letter])
 def test_search_does_not_grow_with_the_secrets(made):
-    """One pass over the text, not one for each secret: that took 28 s."""
+    """One pass over the text, not one for each secret or its length: that took 20 s and more."""
     content, text, secret = made()
-    started = time.process_time()
-    shown = _exception_text(text, httpx.Response(200, content=content))
-    assert time.process_time() - started < 5
+    with in_less_than(10):
+        shown = _exception_text(text, httpx.Response(200, content=content))
     assert secret in text
     assert secret not in shown
 
