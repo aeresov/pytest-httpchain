@@ -566,9 +566,9 @@ environment variable, the way the docs pass a secret (see
     - a field or member called `value` or `input`, which says nothing itself, by
       the secret name a `name` or a `key` beside it gives
       (`{"name": "DB_PASSWORD", "value": "..."}`), the last one in a `path` or a
-      `loc` (`/users/3/password` in a JSON Patch or SCIM request), beside a `type`
-      that is `password`, or in a JSON member with a secret name. It is named
-      after that (`db_password`);
+      `loc` (`/users/3/password` in a JSON Patch, `password` in a SCIM request),
+      beside a `type` that is `password`, or in a JSON member with a secret name.
+      It is named after that (`db_password`);
 - the same when the name is on no list but ends in a word for a secret, as the
   report hides it too, however it is cased or joined: a token, secret, password, passphrase,
   credential, signature, assertion, JWT, one-time password (`otp`), or an API,

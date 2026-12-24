@@ -235,6 +235,8 @@ def test_exception_text_of_other_bodies():
     upload = httpx.Request("POST", "https://x.test/", data={"value": "p1", "key": "DB_PASSWORD"}, files={"f": b"x" * 10_000})
     upload.read()
     assert _exception_text("got 'p1' for 'DB_PASSWORD'", answered(upload)) == f"got '{R}' for 'DB_PASSWORD'"
+    opened = BodyView.of_response(answered(upload), Redaction(message_keys=["!DB_PASSWORD"]))
+    assert opened.exception_text("got 'p1' for 'DB_PASSWORD'") == "got 'p1' for 'DB_PASSWORD'"
 
 
 @pytest.mark.parametrize("quoted", [str, repr, lambda text: repr(text.encode())], ids=["text", "repr", "repr-of-bytes"])
