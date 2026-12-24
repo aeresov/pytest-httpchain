@@ -28,6 +28,7 @@ Configuration options can be set in `pytest.ini` or `pyproject.toml` under `[too
 | `httpchain_redact_query_params` | `access_token refresh_token id_token api_key apikey client_secret password token` | The same for the query parameters of a URL, one in a `Location`, `Content-Location` or `Referer` header or in a body included |
 | `httpchain_redact_message_keys` | both lists above, lowercased | The same for the fields of HTTP bodies and the keys of a [connection stage](usage/connections.md#reports)'s messages, at any depth. Empty shows bodies and messages whole |
 | `httpchain_har_redact` | `false` | Apply the same redaction to [HAR files](#har-export) |
+| `httpchain_complete_chains` | `true` | When you pick only some of a scenario's stages (`--lf`, `-k`, a node id, ...), run the stages before them and the cleanup after them as well. See [Running part of a scenario](usage/scenarios.md#running-part-of-a-scenario) |
 
 The pre-0.10 un-prefixed names (`suffix`, `ref_parent_traversal_depth`, ...)
 were deprecated through the 0.10 series and removed in 0.11.
@@ -40,6 +41,7 @@ httpchain_suffix = "http"
 httpchain_ref_parent_traversal_depth = 3
 httpchain_max_comprehension_length = 50000
 httpchain_max_parallel_iterations = 10000
+httpchain_complete_chains = true
 ```
 
 ### HAR export

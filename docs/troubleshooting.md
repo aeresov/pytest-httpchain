@@ -143,6 +143,21 @@ One stage failure stops the entire chain by default. This is intentional to prev
 -   Use `always_run: true` for cleanup stages that must execute regardless of prior failures
 -   Check test output for specific error messages from failed verifications
 
+### A Stage I Did Not Pick Ran
+
+You picked a later stage, with `--lf`, `--sw`, `-k`, `-m` or its node id, and it needs the ones before it. The line `httpchain: added ...` under `collected ...` says which stages were added. See [Running part of a scenario](usage/scenarios.md#running-part-of-a-scenario).
+
+**Solutions:**
+
+-   To keep one stage out, rule it out: `--deselect` with its node id, or `-k "read and not login"`
+-   To run only what you pick, pass `-o httpchain_complete_chains=false`
+
+### "Not run: the earlier stage ... failed"
+
+The stage you picked sent nothing: the stage named failed before it, and stopped the chain. Fix that one first. Yours is reported as failed, not skipped, so that `pytest --lf` runs it again until it passes.
+
+"Not run: the scenario's initialization failed" means the same of the scenario's `substitutions`, `client`, `ssl` or `auth`: the first stage of the run has the full error.
+
 ### Verification Failures
 
 A failing verify step lists every check that failed, numbered in the order the
