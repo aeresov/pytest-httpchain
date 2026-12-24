@@ -339,6 +339,9 @@ where the password is a word of that; in a list of up to 100 such sentences too:
 JMESPath 'message' doesn't match: expected "`password` is required", got "`password` (`[REDACTED]`) is too short"
 ```
 
+Where the sentence expected is the same but for the password, the one it has is
+hidden as well, and the two read alike.
+
 What an expression works out from a hidden value is hidden as well, whole
 (`length(access_token)`) or where the hidden value is in it
 (`join('-', [access_token, role])` shows `"[REDACTED]-admin"`): what is shown is

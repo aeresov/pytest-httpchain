@@ -395,6 +395,60 @@ def test_expected_of_a_sentence_that_quotes_very_many_secrets():
     assert view.expected("[-1].message", "none", message, view.found("[-1].message", message)) == R
 
 
+@pytest.mark.parametrize(
+    ("expected", "shown"),
+    [
+        # What differs is after the password, or is another text in quotes.
+        pytest.param(
+            "Path `password` (`p1-x`) is short., name: Path `name` (`ab`) is short.", f"Path `password` (`{R}`) is short., name: Path `name` (`ab`) is short.", id="and-more"
+        ),
+        pytest.param(
+            "Path `password` (`p2-y`) is short., name: Path `name` (`ab`) is short.",
+            f"Path `password` (`{R}`) is short., name: Path `name` (`ab`) is short.",
+            id="another-value-and-more",
+        ),
+        pytest.param("Path `password` (`p2-y`) is short.", f"Path `password` (`{R}`) is short.", id="another-value"),
+        pytest.param("Path `password` (`p`2`) is short.", f"Path `password` (`{R}`) is short.", id="another-value-with-the-quote"),
+        pytest.param("Path `password` (`p2\ny`) is short.", f"Path `password` (`{R}`) is short.", id="another-value-of-two-lines"),
+        pytest.param("Path `password` (`p1-x`) is short. Not p1-x", f"Path `password` (`{R}`) is short. Not {R}", id="the-value-again"),
+        pytest.param("Path `password` (``) is short.", "Path `password` (``) is short.", id="no-value"),
+    ],
+)
+def test_expected_of_the_same_sentence(expected, shown):
+    message = "Path `password` (`p1-x`) is short."
+    view = BodyView.of_response(httpx.Response(200, json={"path": "password", "value": "p1-x", "message": message}), DEFAULT_REDACTION)
+    assert view.expected("message", expected, message, view.found("message", message)) == shown
+
+
+def test_expected_of_the_same_sentence_that_quotes_two():
+    """One is the value itself, in brackets as the marker is, the other is not."""
+    message = "[p1-x] is not [p1-x]"
+    view = BodyView.of_response(httpx.Response(200, json={"path": "password", "value": "p1-x", "message": message}), DEFAULT_REDACTION)
+    assert view.expected("message", "[p1-x] is not [p2-y]", message, view.found("message", message)) == f"[{R}] is not [{R}]"
+
+
+def test_expected_of_what_is_found_and_equals_a_secret():
+    value = "twelve-chars-x"
+    view = BodyView.of_response(httpx.Response(200, json={"password": value, "name": value}), DEFAULT_REDACTION)
+    assert view.found("name", value) == Shown(value, False)
+    assert view.expected("name", value, value, view.found("name", value)) == value
+    assert view.expected("name", f"not {value}", value, view.found("name", value)) == f"not {R}"
+
+
+def test_expected_of_what_is_found_beside_a_sentence():
+    """A text the message shows as found tells nothing where it is expected."""
+    errors = [
+        {"field": "password", "value": "password123", "message": "'password123' is short"},
+        {"field": "name", "value": "ab", "message": "'ab' is short"},
+    ]
+    view = BodyView.of_response(httpx.Response(200, json=errors), DEFAULT_REDACTION)
+    actual = [[error["field"], error["message"]] for error in errors]
+    found = view.found("[].[field, message]", actual)
+    assert found.value == [["password", f"'{R}' is short"], ["name", "'ab' is short"]]
+    assert view.expected("[].[field, message]", [["name", "'ab' is short"], ["password", "too common"]], actual, found) == [["name", "'ab' is short"], ["password", "too common"]]
+    assert view.expected("[].[field, message]", [["word1", "'cd' is short"]], actual, found) == [[R, f"'{R}' is short"]]
+
+
 def test_expected_of_very_many_sentences():
     """No message shows that many. Each compared with each took a minute."""
     errors = [{"field": "password", "value": f"p1-{n}", "message": f"{n}: 'p1-{n}' is bad"} for n in range(10_000)]

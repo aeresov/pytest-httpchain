@@ -409,7 +409,7 @@ class BodyView:
         if not self._redaction.message_keys or _hides_nothing(expected):
             return expected
         harmless = (isinstance(actual, str) and actual != "") or (isinstance(actual, int | float) and not isinstance(actual, bool))
-        found_sentences = _sentences(actual, found.value) if found.hidden else _Sentences()
+        found_sentences = _sentences(actual, found.value)
         if found_sentences is None or (not found.hidden and not harmless and self._names_secret(expression)):
             return REDACTED
         if self.hides:
@@ -579,25 +579,30 @@ _MEMBER = re.compile(r'(?<!\\)\\*"\s*:\s*\\*"\Z')
 @dataclass(frozen=True)
 class _Sentences:
     """Sentences an expression found that quote a secret, as one about a
-    refused password does: as they show, and the secrets."""
+    refused password does: as they show, and the secrets. And the texts found
+    that show as they are."""
 
-    shown: tuple[str, ...] = ()
-    secrets: frozenset[str] = frozenset()
+    shown: tuple[str, ...]
+    secrets: frozenset[str]
+    plain: frozenset[str]
 
     def expected(self, value: Any, hidden_in: Callable[[str], str]) -> Any:
         """What may be shown of a value wanted where these were found. It says
-        more than the marker would: a text shows as a same sentence does,
-        which has another value in the secret's place, or is hidden as far as
-        ``hidden_in`` hides it, and where a secret is a word of it: not in
-        ``shorter``, where a server refused the password ``short``."""
+        more than the marker would: a text is hidden as far as ``hidden_in``
+        hides it, where a secret is a word of it (not in ``shorter``, where a
+        server refused the password ``short``), and where it is one of the
+        sentences with another value in the secret's place. One that is found
+        and shown is shown."""
         if not isinstance(value, str):
             return REDACTED if text_of(value) in self.secrets else value
+        if value in self.plain:
+            return value
         if value in self.secrets or (len(value) >= _MIN_PART and any(value in secret for secret in self.secrets)):
             return REDACTED
-        if (same := next((sentence for sentence in self.shown if _fits(sentence, value)), None)) is not None:
-            return same
         hidden = hidden_in(value)
-        return self._words.sub(REDACTED, hidden) if self.secrets else hidden
+        if self.secrets:
+            hidden = self._words.sub(REDACTED, hidden)
+        return next((same for sentence in self.shown if (same := _same_sentence(sentence, hidden)) is not None), hidden)
 
     @functools.cached_property
     def _words(self) -> re.Pattern[str]:
@@ -610,12 +615,30 @@ class _Sentences:
         return re.compile("|".join(words))
 
 
+def _same_sentence(shown: str, text: str) -> str | None:
+    """``text`` as ``shown`` is, a sentence with what it quotes hidden, where
+    it starts with that sentence, whatever it has in those quotes. Else None:
+    the rest may be what a check failed for, so none of it is left out."""
+    first, *others = shown.split(REDACTED)
+    if not text.startswith(first):
+        return None
+    at = len(first)
+    for piece in others:
+        # Up to where the quotes close: `it's` does not close them.
+        quoted = re.compile(rf"{re.escape(REDACTED)}|.+?(?={re.escape(piece[0])}(?!\w))", re.DOTALL).match(text, at)
+        if quoted is None or not text.startswith(piece, quoted.end()):
+            return None
+        at = quoted.end() + len(piece)
+    return shown + text[at:]
+
+
 def _sentences(actual: Any, shown: Any) -> _Sentences | None:
     """The sentences in a value found, which shows as ``shown``, where all it
     hides is what they quote. Else None, as where an expression made a text of
     an object (`to_string(user)`), whose members JSON has in quotes."""
     sentences: list[str] = []
     secrets: set[str] = set()
+    plain: set[str] = set()
     seen: set[tuple[int, int]] = set()
     pending: list[tuple[Any, Any]] = [(actual, shown)]
     while pending:
@@ -624,7 +647,9 @@ def _sentences(actual: Any, shown: Any) -> _Sentences | None:
             if (pair := (id(real), id(copy))) not in seen:
                 seen.add(pair)
                 pending.extend((real[key], copy[key]) for key in (copy if isinstance(copy, Mapping) else range(len(copy))))
-        elif isinstance(copy, str) and (not isinstance(real, str) or copy != real):
+        elif isinstance(copy, str) and copy == real:
+            plain.add(copy)
+        elif isinstance(copy, str):
             if not isinstance(real, str) or not _is_quoting(copy) or _is_json_container(real):
                 return None
             cuts = shown_parts(real, copy)
@@ -632,7 +657,7 @@ def _sentences(actual: Any, shown: Any) -> _Sentences | None:
             sentences.append(copy)
             if len(sentences) > _MAX_SENTENCES or len(secrets) > _MAX_SENTENCES:
                 return None
-    return _Sentences(tuple(sentences), frozenset(secrets))
+    return _Sentences(tuple(dict.fromkeys(sentences)), frozenset(secrets), frozenset(plain))
 
 
 def _is_quoting(shown: str) -> bool:
