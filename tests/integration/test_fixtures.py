@@ -147,11 +147,11 @@ def test_param_chains_share_the_scenario_initialization(pytester, run_scenario, 
 
 
 def test_selection_orphaning_one_param_chain_warns(run_scenario):
-    """``--lf`` after read[alpha] and create[beta] failed selects just those two:
+    """With the setting off, ``--lf`` after read[alpha] and create[beta] failed selects just those two:
     every stage of the scenario is still selected, yet alpha's chain lost its
     head. The split-chain warning is checked per chain, so it fires, naming
     the chain; beta's, whole, is not mentioned."""
-    result = run_scenario(_per_tenant(stage("create"), stage("read")), args=("-k", "not (create and alpha)"))
+    result = run_scenario(_per_tenant(stage("create"), stage("read")), args=("-o", "httpchain_complete_chains=false", "-k", "not (create and alpha)"))
     result.assert_outcomes(passed=3, deselected=1)
     result.stdout.fnmatch_lines(["*earlier stage(s) [[]'create'[]] were deselected*the chain for tenant='alpha' remain selected*"])
     result.stdout.no_fnmatch_line("*tenant='beta'*")

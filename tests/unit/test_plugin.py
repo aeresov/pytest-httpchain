@@ -280,6 +280,7 @@ class TestPytestConfigure:
             # The same two wrappers as a non-integer above, around pytest's own
             # "invalid truth value" message.
             pytest.param(ConfigOptions.HAR_REDACT, "maybe", "invalid truth value 'maybe'", id="har-redact-not-a-boolean"),
+            pytest.param(ConfigOptions.COMPLETE_CHAINS, "maybe", "httpchain_complete_chains must be a boolean|invalid truth value", id="complete-chains-not-a-boolean"),
         ],
     )
     def test_invalid_config(self, pytester, option, value, match):

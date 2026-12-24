@@ -31,6 +31,37 @@ def stage(name: str, path: str = "/ok", *, request: dict[str, Any] | None = None
     }
 
 
+def orders(**fields: dict[str, Any]) -> dict[str, Any]:
+    """A scenario to pick stages of: login saves token, create reads it and
+    saves order_id, health needs nothing, read reads order_id, and so does the
+    cleanup, delete. A stage fails while the environment variable BREAK names
+    it. ``fields`` adds stage keys by stage name."""
+
+    def one(name: str, reads: str | None = None, saves: str | None = None, **more: Any) -> dict[str, Any]:
+        response: list[Any] = [{"verify": {"status": 200, "expressions": [f"{{{{ '{name}' not in env('BREAK', '') }}}}"]}}]
+        if saves:
+            response.append({"save": {"substitutions": [{"vars": {saves: "x"}}]}})
+        request = {"url": "/ok"} | ({"headers": {"X-Reads": f"{{{{ {reads} }}}}"}} if reads else {})
+        return {"name": name, "request": request, "response": response} | more | fields.get(name, {})
+
+    return {
+        "marks": ["usefixtures('api_root')"],
+        "client": {"base_url": "{{ env('HTTPCHAIN_EXAMPLE_API_ROOT') }}"},
+        "stages": [one("login", saves="token"), one("create", "token", "order_id"), one("health"), one("read", "order_id"), one("delete", "order_id", always_run=True)],
+    }
+
+
+# The node id of a scenario given to `run_scenario` as a dict.
+INLINE = "test_inline.http.json::inline"
+
+
+def outcomes(result: pytest.RunResult) -> list[str]:
+    """``["login PASSED", "create SKIPPED", ...]``: the stages of an inline
+    scenario that a ``-v`` run reports, in the order they ran. Their names
+    have no spaces."""
+    return [" ".join(line.partition(" - ")[2].split()[:2]) for line in result.outlines if line.startswith(f"{INLINE}::")]
+
+
 # The reference adapter of docs/usage/connections.md, an aux file for
 # `run_scenario`, and a connection to the examples' `line_json_server` through it.
 LINE_JSON_ADAPTER = "connections/line_json.py"

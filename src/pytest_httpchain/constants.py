@@ -96,3 +96,4 @@ class ConfigOptions(StrEnum):
     REDACT_QUERY_PARAMS = "httpchain_redact_query_params"
     REDACT_MESSAGE_KEYS = "httpchain_redact_message_keys"
     HAR_REDACT = "httpchain_har_redact"
+    COMPLETE_CHAINS = "httpchain_complete_chains"

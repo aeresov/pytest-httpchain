@@ -38,6 +38,7 @@ from pytest_httpchain.models import Scenario
 from pytest_httpchain.parallel_stats import ParallelStats
 from pytest_httpchain.redaction import DEFAULT_REDACT_HEADERS, DEFAULT_REDACT_MESSAGE_KEYS, DEFAULT_REDACT_QUERY_PARAMS, NO_REDACTION, Redaction
 from pytest_httpchain.report_formatter import format_connection_exchange, format_curl, format_request, format_response
+from pytest_httpchain.selection import SELECTION, Selection
 from pytest_httpchain.templates import get_max_comprehension_length, set_max_comprehension_length
 from pytest_httpchain.utils import INTERRUPTS, describe_exception, make_marker, xdist_group_names
 from pytest_httpchain.validation import check_scenario, load_with_diagnostics
@@ -135,6 +136,7 @@ class JsonModule(pytest.Module):
             path=self.path,
             name=self.name,
         )
+        json_class.stash[_SCENARIO_DATA] = test_data
 
         markers = []
         for mark_str in scenario.marks:
@@ -199,6 +201,10 @@ _LAST_ITEM: pytest.StashKey[tuple[pytest.Item, ItemStart]] = pytest.StashKey()
 # the rest.
 _SCENARIO_CHAIN_ARGS: pytest.StashKey[dict[type[Carrier], frozenset[str]]] = pytest.StashKey()
 
+# A scenario's resolved data, on its class node, for `Selection` to read its
+# data flow from.
+_SCENARIO_DATA: pytest.StashKey[dict[str, Any]] = pytest.StashKey()
+
 
 def _reject_ids_splitting_loadscope(items: list[pytest.Item]) -> None:
     """Fail collection when a ``::`` in a stage's test id would make
@@ -233,7 +239,8 @@ class JsonClass(pytest.Class):
     at ``pytest_collection_modifyitems``, and a node id on the command line
     (how an IDE runs one test) when the session matches the class's items to
     it. So the fixtures that split the scenario into chains are recorded here,
-    for `regroup_carrier_items`, and every stage's test id is checked here.
+    for `regroup_carrier_items`, and all its items, for `Selection` to put back
+    those a picked stage needs; and every stage's test id is checked here.
     """
 
     @override
@@ -246,6 +253,8 @@ class JsonClass(pytest.Class):
         self.config.stash.setdefault(_SCENARIO_CHAIN_ARGS, {}).update(split_by)
         for cls, names in split_by.items():
             warn_on_params_varying_across_stages(cls, items, names, self.nodeid)
+            if (selection := self.config.stash.get(SELECTION, None)) is not None:
+                selection.record(items, self.stash[_SCENARIO_DATA], names)
         return collected
 
 
@@ -261,6 +270,8 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     """
     config.stash[_ORIGINAL_POSITIONS] = {id(item): i for i, item in enumerate(items)}
     result = yield
+    if (selection := config.stash.get(SELECTION, None)) is not None:
+        selection.hide_again(items)
     apply_xdist_group_nodeids(items)
     regroup_carrier_items(items, config.stash[_ORIGINAL_POSITIONS], config.stash.get(_SCENARIO_CHAIN_ARGS, None))
     return result
@@ -269,12 +280,22 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_finish(session: pytest.Session) -> None:
     """Re-enforce chain contiguity after every sorter, including tryfirst
-    wrappers (``--ff``, ``--order-after-ff``). ``tryfirst`` so xdist workers
-    report the final, regrouped order to the controller.
+    wrappers (``--ff``, ``--order-after-ff``), and after every selection, the
+    last being ``--lf``'s, put back what the picked stages need. ``tryfirst``
+    so xdist workers report the final, regrouped order to the controller.
     """
-    positions = session.config.stash.get(_ORIGINAL_POSITIONS, {})
-    regroup_carrier_items(session.items, positions, session.config.stash.get(_SCENARIO_CHAIN_ARGS, None))
-    warn_on_split_chains(session.items)
+    stash = session.config.stash
+    positions = stash.get(_ORIGINAL_POSITIONS, {})
+    selection = stash.get(SELECTION, None)
+    if selection is not None:
+        selection.complete(session.items)
+        if selection.added:
+            positions = selection.positions
+    regroup_carrier_items(session.items, positions, stash.get(_SCENARIO_CHAIN_ARGS, None))
+    if selection is not None:
+        selection.warn_on_left_out()
+    else:
+        warn_on_split_chains(session.items)
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
@@ -443,6 +464,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
             list(DEFAULT_REDACT_MESSAGE_KEYS),
         ),
         (ConfigOptions.HAR_REDACT, "Apply the httpchain_redact_* rules to HAR files too.", "bool", False),
+        (ConfigOptions.COMPLETE_CHAINS, "When only some of a scenario's stages are picked, run the stages before them and the cleanup after them as well.", "bool", True),
     ]
     for option, help_text, ini_type, default in ini_options:
         # pytest does not render ini defaults in --help, so repeat them there.
@@ -594,6 +616,9 @@ def pytest_configure(config: pytest.Config) -> None:
     config.stash[_HAR_REDACTION] = redaction if _getbool(ConfigOptions.HAR_REDACT) else NO_REDACTION
     config.stash[_HTTPX_LOG_FILTER] = httpx_log_filter = _HttpxUrlRedaction(redaction)
     logging.getLogger("httpx").addFilter(httpx_log_filter)
+
+    if _getbool(ConfigOptions.COMPLETE_CHAINS):
+        config.stash[SELECTION] = Selection(config)
 
     config.stash[_PREVIOUS_MAX_COMPREHENSION_LENGTH] = get_max_comprehension_length()
     set_max_comprehension_length(max_comprehension_length)

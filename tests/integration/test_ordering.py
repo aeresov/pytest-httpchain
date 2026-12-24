@@ -116,9 +116,10 @@ def test_failed_first_keeps_chains_contiguous(pytester, run_scenario):
 def test_selection_dropping_earlier_stages_warns(run_scenario):
     """Reordering is defeated and chain-splitting dist modes are rejected, but
     pytest's selection mechanisms (-k, --lf, --deselect) can still silently
-    orphan a chain's tail. Selecting only a later stage must warn that the
-    survivors run without the deselected stages' saved context."""
-    result = run_scenario("save/test_save_jmespath.http.json", args=("-s", "-k", "use_saved_values"))
+    orphan a chain's tail when the setting that completes it is off. Selecting
+    only a later stage must warn that the survivors run without the deselected
+    stages' saved context."""
+    result = run_scenario("save/test_save_jmespath.http.json", args=("-s", "-o", "httpchain_complete_chains=false", "-k", "use_saved_values"))
     result.stdout.fnmatch_lines(["*were deselected*"])
 
 
@@ -136,7 +137,7 @@ def test_split_chain_warning_survives_filterwarnings_error(pytester, run_scenari
     cleanly instead, honoring the user's policy without crashing pytest."""
     pytester.makeini("[pytest]\nfilterwarnings =\n    error\n")
 
-    result = run_scenario("save/test_save_jmespath.http.json", args=("-k", "use_saved_values"), subprocess=True)
+    result = run_scenario("save/test_save_jmespath.http.json", args=("-o", "httpchain_complete_chains=false", "-k", "use_saved_values"), subprocess=True)
 
     result.stdout.no_fnmatch_line("*INTERNALERROR*")
     # A UsageError: pytest renders it on stderr and exits 4, rather than the

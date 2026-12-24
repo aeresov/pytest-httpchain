@@ -171,6 +171,26 @@ def apply_xdist_group_nodeids(items: list[pytest.Item]) -> None:
         setattr(item, "_id", type(node_id).parse(written))  # noqa: B010
 
 
+def join_xdist_group(item: pytest.Item, sibling: pytest.Item) -> None:
+    """Give ``item`` the ``@<group>`` suffix ``sibling``, of the same scenario,
+    has: under ``--dist loadgroup`` a stage without it runs on any worker.
+
+    pytest-xdist 3.8 writes it as the items are selected, into those it sees
+    then, so an item put back later may lack it. From 3.9 on it reads the
+    groups once the items are final and writes nothing.
+    """
+
+    def collected_id(node: pytest.Item) -> str:
+        assert node.parent is not None, "a stage's item belongs to its scenario's class"
+        return f"{node.parent.nodeid}::{node.name}"
+
+    group = sibling.nodeid.removeprefix(collected_id(sibling))
+    if group.startswith("@") and item.nodeid == collected_id(item):
+        # setattr as in `apply_xdist_group_nodeids`, which carries it over.
+        setattr(item, "_nodeid", item.nodeid + group)  # noqa: B010
+        apply_xdist_group_nodeids([item])
+
+
 def warn_on_params_varying_across_stages(cls: type[Carrier], items: list[pytest.Item], split_by: frozenset[str], scenario_id: str) -> None:
     """Warn when a fixture parametrized above function scope that not every
     stage requests is requested by two or more, and so varies in place across
@@ -214,9 +234,22 @@ def warn_on_params_varying_across_stages(cls: type[Carrier], items: list[pytest.
         )
 
 
+def warn_at_collection_finish(message: str) -> None:
+    """Warn from `pytest_collection_finish`. Unlike every other warning site in
+    the plugin, that hook has no warning-to-error recovery: promoted by
+    filterwarnings=error and escaping raw, the warning would end the session in
+    an INTERNALERROR traceback. A UsageError keeps the user's "warnings are
+    errors" policy while failing cleanly."""
+    try:
+        warnings.warn(ScenarioValidationWarning(message), stacklevel=3)
+    except ScenarioValidationWarning as promoted:
+        raise pytest.UsageError(str(promoted)) from None
+
+
 def warn_on_split_chains(items: list[pytest.Item]) -> None:
     """Warn when selection (``--lf``, ``-k``, ``--deselect``, ``--sw``) dropped
-    earlier stages of a chain while later ones remain.
+    earlier stages of a chain while later ones remain, and nothing puts them
+    back (`selection`, unless its setting is off).
 
     Reordering and dist-mode scattering are prevented outright, but pytest's
     selection mechanisms silently orphan a chain's tail: the surviving stages
@@ -242,18 +275,7 @@ def warn_on_split_chains(items: list[pytest.Item]) -> None:
             names = [scenario.stages[j].name for j in sorted(missing) if j < len(scenario.stages)]
             first = first_items[(cls, key)]
             chain = describe_chain(first, key)
-            try:
-                warnings.warn(
-                    ScenarioValidationWarning(
-                        f"Scenario '{scenario_nodeid(first)}': earlier stage(s) {names} were deselected (e.g. by --lf, -k, or --deselect) "
-                        f"while later stages of the chain{chain} remain selected; the surviving stages will run without their saved context"
-                    ),
-                    stacklevel=2,
-                )
-            except ScenarioValidationWarning as promoted:
-                # Promoted by filterwarnings=error. Unlike every other warning
-                # site in the plugin, this one runs inside pytest_collection_finish,
-                # which has no warning-to-error recovery — escaping raw would end
-                # the session in an INTERNALERROR traceback. A UsageError keeps
-                # the user's "warnings are errors" policy while failing cleanly.
-                raise pytest.UsageError(str(promoted)) from None
+            warn_at_collection_finish(
+                f"Scenario '{scenario_nodeid(first)}': earlier stage(s) {names} were deselected (e.g. by --lf, -k, or --deselect) "
+                f"while later stages of the chain{chain} remain selected; the surviving stages will run without their saved context"
+            )
