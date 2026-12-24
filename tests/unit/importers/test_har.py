@@ -260,6 +260,25 @@ _MULTIPART_TEXT = '--x-1\r\nContent-Disposition: form-data; name="password"\r\n\
             {"multipart": {"fields": {"password": "{{ password }}"}}},
             id="multipart-of-lines-without-boundary",
         ),
+        *(
+            pytest.param({"mimeType": mime, "text": _MULTIPART_TEXT.replace("x-1", boundary)}, {"multipart": {"fields": {"password": "{{ password }}"}}}, id=id)
+            for mime, boundary, id in (
+                ("multipart/form-data", "----WebKitFormBoundary7MA4YWxkTrZu0gW", "multipart-of-a-browser-without-boundary"),
+                ("multipart/form-data; boundary=", "x-1", "multipart-with-an-empty-boundary"),
+                # Hand-written clients', which no RFC allows and servers read.
+                ("multipart/form-data", "*****", "multipart-of-stars-without-boundary"),
+            )
+        ),
+        pytest.param(
+            {"mimeType": "multipart/form-data", "text": f"\r\n{_MULTIPART_TEXT}"},
+            {"multipart": {"fields": {"password": "{{ password }}"}}},
+            id="multipart-after-an-empty-line-without-boundary",
+        ),
+        pytest.param(
+            {"mimeType": "multipart/form-data", "text": _MULTIPART_TEXT.replace("s3cret", "s3cret\ud83d")},
+            {"multipart": {"files": {"password": {"base64": "{{ password }}", "filename": ""}}}},
+            id="multipart-with-half-a-character-without-boundary",
+        ),
         # A boundary the type gives is the one, whatever its characters.
         pytest.param(
             {"mimeType": 'multipart/form-data; boundary="x&1"', "text": _MULTIPART_TEXT.replace("x-1", "x&1")},
@@ -291,6 +310,7 @@ def test_the_type_of_a_body_whose_header_was_not_recorded(post_data, body):
         # Without the boundary, it says less than no type.
         pytest.param({"mimeType": "multipart/form-data", "text": "not multipart"}, id="multipart-of-no-parts"),
         pytest.param({"mimeType": "multipart/form-data", "text": "not base64!", "encoding": "base64"}, id="multipart-of-no-bytes"),
+        pytest.param({"mimeType": "multipart/form-data", "text": f"a note\r\n{_MULTIPART_TEXT}"}, id="multipart-further-on"),
         pytest.param({"mimeType": "", "text": "a"}, id="empty"),
         pytest.param({"text": "a"}, id="none"),
     ],

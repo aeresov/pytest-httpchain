@@ -1127,6 +1127,22 @@ def test_repeated_requests_build_in_linear_time():
             {"headers": {"Content-Type": "application/json"}, "body": {"text": TOO_DEEP_TO_WALK.decode()}},
             id="json-too-deep",
         ),
+        # Half of a surrogate pair is text as JSON spells it, and none in the
+        # scenario file: sent as it was spelled, a secret beside it hidden.
+        pytest.param(
+            "application/json",
+            TextData(r'{"title": "nice \ud83d", "password": "s3cret"}'),
+            {"headers": {"Content-Type": "application/json"}, "body": {"text": r'{"title": "nice \ud83d", "password": {{ json_dumps(password) }}}'}},
+            id="json-with-half-a-character",
+        ),
+        pytest.param("application/json", TextData(r'{"title": "nice \ud83d\ude00"}'), {"body": {"json": {"title": "nice \U0001f600"}}}, id="json-with-a-spelled-character"),
+        # What `curl -d` sends of a text that starts as a list's form does.
+        pytest.param(
+            "application/x-www-form-urlencoded",
+            TextData("[docs](http://x/?a=b)"),
+            {"headers": {"Content-Type": "application/x-www-form-urlencoded"}, "body": {"text": "[docs](http://x/?a=b)"}},
+            id="text-in-brackets",
+        ),
         pytest.param("text/plain", TextData("hi {{ x }}"), {"headers": {"Content-Type": "text/plain"}, "body": {"text": "hi \\{{ x }}"}}, id="text"),
         pytest.param(None, TextData("raw"), {"body": {"text": "raw"}}, id="text-untyped"),
         pytest.param(
@@ -1330,18 +1346,20 @@ def test_graphql_request_a_graphql_body_would_not_hold_is_json(recorded, note):
     assert json.loads(sent.content) == recorded
 
 
-def test_graphql_request_holding_a_lone_surrogate_is_refused_as_recorded_text_is():
-    """The query's check, whose parser quotes the surrogate in its message,
-    gets as far as the json body; writing the file refuses it, as it refuses
-    any recorded text holding one."""
-    recorded = {"query": '{ a(s: "\\\ud800") }', "variables": {}}
-    result = build_scenario(
-        [RecordedRequest("POST", "https://x.test/graphql", headers=[("Content-Type", "application/json")], body=TextData(json.dumps(recorded)))], description="t"
-    )
-    assert result.scenario["stages"][0]["request"]["body"] == {"json": recorded}
-    assert result.notes == []
+def test_lone_surrogate_a_body_spells_is_imported_and_one_it_holds_is_refused():
+    """JSON's escape of half a surrogate pair is text, which a body is sent
+    as, a GraphQL request's too. The half itself is none: writing the file
+    refuses it, naming it."""
+    spelled = json.dumps({"query": '{ a(s: "\ud800") }', "variables": {}})
+    texts = {}
+    for text in (spelled, "held \ud800"):
+        result = build_scenario([RecordedRequest("POST", "https://x.test/graphql", headers=[("Content-Type", "application/json")], body=TextData(text))], description="t")
+        assert result.notes == []
+        assert result.scenario["stages"][0]["request"]["body"] == {"text": text}
+        texts[text] = result.scenario
+    assert _valid(texts[spelled])
     with pytest.raises(ImportSourceError, match="a lone surrogate, which is no text"):
-        scenario_text(result.scenario)
+        scenario_text(texts["held \ud800"])
 
 
 # --- client settings ---

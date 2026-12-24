@@ -455,10 +455,10 @@ run's login sets its own. A request that also sent cookies no response set
 cookies: it sends the client's, and a note names the others. A multipart file
 whose content the browser did not record is sent empty, with a note.
 
-A JSON, form or multipart body recorded without a `Content-Type` header is read,
-and sent, as the type its `postData.mimeType` names. A multipart type without its
-boundary (the plugin's own HAR leaves it out there) gets the one the body starts
-with.
+A body recorded without a `Content-Type` header is read, and sent, as the type
+its `postData.mimeType` names, when that is JSON (`application/json`, `+json`),
+a form or multipart. A multipart type without its boundary (the plugin's own HAR
+leaves it out there) gets the one the body starts with.
 
 ### What a scenario gets
 
@@ -488,7 +488,8 @@ with.
   `multipart` body (its text fields, and its files by path, by recorded
   content, or as `base64` for bytes that are not text), and anything else, or
   what does not parse as its type says (JSON sent with curl's default form
-  type, a number too large for a float), the raw `text`. So is a form a `form`
+  type, a number too large for a float) or holds what a scenario file cannot
+  (half of a surrogate pair, `"\ud83d"`), the raw `text`. So is a form a `form`
   body would not send as it was (a name repeated apart from its first), a form
   holding a [secret](#secrets), and a JSON document or form with a member
   named as a [reference key](#reference-keys).
@@ -604,7 +605,8 @@ name holds (`variables[][value]`), in a URL's path, in the query of a URL that a
 body field, a parameter or a header other than those three holds, in a GraphQL
 query's text, in JSON that is itself the text of a JSON member, a form field or
 a multipart part, in bytes recorded as base64, or in a body that is no JSON,
-form or multipart one: XML, plain text, JSON documents one per line (also when
-curl's `-d` labels them a form), or a multipart body sent under a `Content-Type`
-that names no boundary, which no server can read. Read the scenario over before
-you commit it.
+form or multipart one: XML, plain text, JSON documents one per line, or a
+multipart body sent under a `Content-Type` that names no boundary, which no
+server can read. A body that is no JSON but starts with `{` or `<` is never read
+as a form, though curl's `-d` labels it one. Read the scenario over before you
+commit it.
