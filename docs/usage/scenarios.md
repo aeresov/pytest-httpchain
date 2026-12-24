@@ -278,6 +278,71 @@ As with `skip_if`, it is not reported when a stage that never skips saves the sa
 
 A scenario-level mark never counts for the stage that saves a value: scenario `marks` apply to every stage, so they skip or xfail the reading stage along with it.
 
+### Running part of a scenario
+
+A stage needs what the stages before it saved, sent and set up. So picking one runs those stages too, and the cleanup after it, however you pick: `--lf`, `--sw`, `-k`, `-m`, or a node id, which is how an IDE runs a single test. Fix a stage, run `pytest --lf`, and it passes.
+
+```json
+{
+    "client": {"base_url": "https://api.example.com"},
+    "stages": [
+        {
+            "name": "login",
+            "request": {"url": "/login", "method": "POST"},
+            "response": [{"save": {"jmespath": {"token": "token"}}}]
+        },
+        {
+            "name": "create order",
+            "request": {"url": "/orders", "method": "POST", "headers": {"Authorization": "Bearer {{ token }}"}},
+            "response": [{"save": {"jmespath": {"order_id": "id"}}}]
+        },
+        {
+            "name": "read order",
+            "request": {"url": "/orders/{{ order_id }}"},
+            "response": [{"verify": {"status": 200}}]
+        },
+        {
+            "name": "delete order",
+            "always_run": true,
+            "request": {"url": "/orders/{{ order_id }}", "method": "DELETE"}
+        }
+    ]
+}
+```
+
+With `pytest -k read` all four stages run, each reported as a test of its own, and pytest says which of them you did not pick:
+
+```text
+collected 4 items
+httpchain: added login, create order; cleanup: delete order
+```
+
+More than five stages, or those of several scenarios, are counted, and named with `-v`. With `-n` the line comes at the end of the run, and `-q` leaves it out.
+
+**What is added.** Every stage before the last one you picked, and the `always_run` stages after it, except one that reads a value, or uses a connection, that no stage in the run provides. If nothing is missing before your pick, nothing is added: picking `login` runs `login` alone. A [parametrized](../advanced/parametrization.md) stage is added with all its instances, unless you picked some of them.
+
+**What stays out.** A stage you rule out, with `--deselect` or by a `-k` or `-m` expression that excludes something it has. A stage that only lacks what you asked for is added:
+
+| Run | Result |
+| --- | --- |
+| `-k read` | `login`, `create order` and `delete order` are added |
+| `-k "read and not delete"` | `login` and `create order` are added, `delete order` stays out |
+| `-m "not slow"` | stages marked `slow` stay out |
+| `-m smoke`, with one stage marked | the stages before it are added |
+
+So does a stage that reads a value only stages left out save. If a stage before your pick stays out, pytest-httpchain warns and says which option did it: your pick runs without what that stage would have saved. If it then fails, the failure names the missing stage too.
+
+**When an added stage fails.** A stage you picked that cannot run because of it is reported as failed, not skipped, so that `--lf` picks it again: `Not run: the earlier stage 'login', run for this one, failed`. The same goes for a stage `--lf` runs because it failed last time. Any other stage the failure stops is skipped, as in a full run, and so is an added cleanup stage that reads a value never saved.
+
+What to keep in mind:
+
+-   A pick sends the requests of every stage before it, those that change data and all of a [load stage](../advanced/parallel.md)'s included.
+-   A broken early stage blocks a pick that would pass without it. Leave the stage out with `--deselect`, or turn this off.
+-   `-x`, `--sw` and a reached `--maxfail` stop the run at a failure, before its cleanup stages.
+-   A plugin that divides a run into groups, such as pytest-split, repeats the start of a chain in each group that has a part of it.
+
+To run only what you pick, set [`httpchain_complete_chains`](../getting-started.md#configuration) to `false`, or for a single run pass `-o httpchain_complete_chains=false`. pytest-httpchain then warns when a stage runs without the ones before it.
+
 ### The shared HTTP client
 
 Every stage in a scenario uses one `httpx.Client`, built lazily on the first
@@ -552,7 +617,7 @@ This runs `create[acme]`, `read[acme]`, `create[globex]`, `read[globex]`. Each c
 
 The scenario's `substitutions`, `auth`, `ssl` and `client` are not resolved again for each chain. They cannot refer to fixtures (see above), so no param can change them. They resolve once, when the first chain starts, and every chain uses the result. A user function there runs once, however many params there are. If resolving them fails, every later stage skips, in every chain.
 
-If you run only some of the tests, with `-k`, `--lf` or `--deselect`, and keep a later stage of a chain without an earlier one, pytest-httpchain warns and names the chain, as in `the chain for tenant='acme'`. The later stage runs without what the earlier one would have saved.
+If you [pick some of the stages](#running-part-of-a-scenario), the stages before them are added for the params you picked only: `-k "read and acme"` runs `create[acme]` and `read[acme]`. When an option keeps an earlier stage out, the warning names the chain that runs without it, as in `the chain for tenant='acme'`.
 
 A fixture with `params` does not split the scenario when it is function-scoped, or when only some stages request it (the stages without it belong to no single param). It varies in place instead, like a stage's [`parametrize`](../advanced/parametrization.md): each stage that requests it runs once per param, and all of them share one chain. This depends on which stages request the fixture, not on which of them you run: selecting only those stages, with `-k` or by node id (as an IDE runs a single test), does not split the scenario either.
 

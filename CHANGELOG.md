@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Heads-up:** picking a stage runs the stages before it as well, and the `always_run` stages after
+  it, so the run sends their requests too. This holds for `--lf`, `--sw`, `-k`, `-m` and a node id,
+  which is how an IDE runs one test. A stage run without the earlier ones failed on what those would
+  have saved, so `pytest --lf` could not pass, however the stage was fixed. See
+  [Running part of a scenario](https://aeresov.github.io/pytest-httpchain/usage/scenarios/#running-part-of-a-scenario).
+  - The added stages are tests of their own, counted as selected, and a line under pytest's
+    `collected` names them: `httpchain: added login, create order; cleanup: delete order`.
+  - A stage you rule out stays out: with `--deselect`, or by a `-k` or `-m` expression that excludes
+    something it has (`-m "not slow"`). The warning about a chain that runs without an earlier stage
+    now says which option left it out.
+  - A picked stage that an earlier failure stops is reported as failed, not skipped, so that `--lf`
+    does not forget it: `Not run: the earlier stage 'login', run for this one, failed`.
+  - `httpchain_complete_chains = false` goes back to running only what was picked, as does
+    `-o httpchain_complete_chains=false` for one run.
+
+### Fixed
+
+- A scenario collected twice in one run (`--keep-duplicates` with its file and one of its node ids)
+  runs twice, each time from the start. The two runs shared their saves and stopped each other's
+  stages.
+
 ## [0.23.0] - 2026-12-23
 
 ### Changed

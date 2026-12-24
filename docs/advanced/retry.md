@@ -286,6 +286,10 @@ connection is closed, and the rerun opens its own; the scenario's first stage th
 again, too. `pytest-retry` always does, `flaky` after the scenario's last stage, and
 pytest-rerunfailures when that one failed on a fixture's teardown.
 
+When you [pick a stage](../usage/scenarios.md#running-part-of-a-scenario) and one before it fails
+every rerun, the picked stage is reported as failed too, and is run again for nothing: each of its
+reruns fails at once, without a request.
+
 Prefer `retry` for what is known to take a few attempts: it waits as the scenario says, tells a
 failed check from a failed request, and does not need the plugin. The caveat on
 [non-idempotent requests](#non-idempotent-requests) holds for a rerun too.
