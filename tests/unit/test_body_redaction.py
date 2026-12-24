@@ -333,7 +333,7 @@ def test_same_value_that_nothing_names():
     """Valibot repeats a union's input in the issues of each of its members,
     which have no path. Another text there is shown."""
     nested = '[{"type": "string", "input": "p1-x"}, {"input": ["p1-x", 7.5]}, {"input": "p1-y"}, {"value": 7}]'
-    body = '{"issues": [{"input": "p1-x", "path": [{"key": "password"}], "issues": %s}], "id": "p1-x"}' % nested
+    body = '{"issues": [{"input": "p1-x", "path": [{"key": "password"}], "issues": ' + nested + '}], "id": "p1-x"}'
     assert shown(body) == body.replace('"input": "p1-x"', '"input": "[REDACTED]"').replace('["p1-x"', '["[REDACTED]"')
     # One that is named, by a name that is no secret, is a field's of its own.
     fields = '{"fields": [{"name": "signature", "value": "Jane Example"}, {"name": "full_name", "value": "Jane Example"}, {"loc": [], "input": ["Jane Example"]},'
