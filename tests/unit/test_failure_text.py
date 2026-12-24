@@ -231,6 +231,11 @@ def test_exception_text_of_other_bodies():
     assert _exception_text("got 'p1'", answered(multipart)) == f"got '{R}'"
     assert _exception_text(f"sent {content!r}", answered(multipart)) == f"sent {content.replace(b'p1', R.encode())!r}"
 
+    # Part by part, for a body the text is too short to quote whole.
+    upload = httpx.Request("POST", "https://x.test/", data={"value": "p1", "key": "DB_PASSWORD"}, files={"f": b"x" * 10_000})
+    upload.read()
+    assert _exception_text("got 'p1' for 'DB_PASSWORD'", answered(upload)) == f"got '{R}' for 'DB_PASSWORD'"
+
 
 @pytest.mark.parametrize("quoted", [str, repr, lambda text: repr(text.encode())], ids=["text", "repr", "repr-of-bytes"])
 def test_exception_text_of_part_of_a_body(quoted):

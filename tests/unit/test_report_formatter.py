@@ -570,6 +570,12 @@ _CHUNK = 1 << 20  # report_formatter._DECODE_CHUNK
             ("--XyZ\nH: 1\n\n" + "t" * 2000)[:1000] + "... (truncated)",
             id="part-past-what-is-shown",
         ),
+        # A `value` takes the secret name beside it, past what is shown too.
+        pytest.param(
+            _multipart_request((b'Content-Disposition: form-data; name="value"', b"p1"), (b"H: 1", b"t" * 2000), (b'Content-Disposition: form-data; name="key"', b"DB_PASSWORD")),
+            ('--XyZ\nContent-Disposition: form-data; name="value"\n\n[REDACTED]\n--XyZ\nH: 1\n\n' + "t" * 2000)[:1000] + "... (truncated)",
+            id="value-named-past-what-is-shown",
+        ),
         # Headers are shown as far as the report shows them.
         pytest.param(_multipart_request((b"H: " + "é".encode() * 3000, b"x")), ("--XyZ\nH: " + "é" * 3000)[:1000] + "... (truncated)", id="long-headers"),
     ],

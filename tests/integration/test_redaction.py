@@ -53,6 +53,9 @@ _WRONG_TYPE = {"properties": {"received": {"properties": {"access_token": {"type
 _LEAKS = named(
     ("json", "/echo/json", {"json": _LOGIN}, _WRONG_STATUS),
     ("form", "/echo/form", {"form": _LOGIN}, _WRONG_STATUS),
+    # Two whose secret has no name of its own, but one beside it.
+    ("multipart", "/echo/form", {"multipart": {"fields": {"user": "ann", "key": "DB_PASSWORD", "value": "s3cret-pass"}}}, _WRONG_STATUS),
+    ("json_patch", "/echo/json", {"json": [{"op": "replace", "path": "/users/ann/password", "value": "s3cret-pass"}]}, _WRONG_STATUS),
     ("graphql", "/graphql", {"graphql": _LOGIN_MUTATION}, _WRONG_STATUS),
     ("jmespath", "/echo/json", {"json": _LOGIN}, [{"verify": {"jmespath": {"received.access_token": "s3cret-expected"}}}]),
     ("not_contains", "/echo/json", {"json": _LOGIN}, [{"verify": {"body": {"not_contains": ["s3cret-token"]}}}]),

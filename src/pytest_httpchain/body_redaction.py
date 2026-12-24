@@ -9,7 +9,8 @@ A field is judged by its own name, by the rules a connection's messages go by
 - an object under a secret name is walked, its members judged by their own
   names, and so is a list, whose strings and numbers take its name;
 - ``value`` and ``input``, which name nothing, take the secret name beside
-  them (`Redaction.label`), or else the one of the object or list they are in;
+  them (`Redaction.label`), a multipart part's from the parts beside it, or
+  else the one of the object or list they are in;
 - a sentence in a list under a secret name (``{"password": ["This field is
   required."]}``), and what is directly inside ``errors``, says why the field
   was refused, and is shown.
@@ -31,6 +32,7 @@ import email.utils
 import json
 import re
 from collections.abc import Collection, Iterator
+from functools import cached_property
 from itertools import repeat
 from typing import Any, NamedTuple
 from urllib.parse import quote_plus, unquote_plus
@@ -77,8 +79,8 @@ def copy_body(content: bytes, content_type: str, redaction: Redaction, codec: Re
         return BodyCopy(REDACTED.encode(), ((text.strip(), REDACTED),))
     if content_type.partition(";")[0].strip().lower() == "application/x-www-form-urlencoded":
         return _form_copy(content, redaction)
-    if (multipart := split_multipart(content, content_type)) is not None:
-        return _multipart_copy(content, multipart[1], redaction)
+    if (multipart := split_multipart(content, content_type, redaction)) is not None:
+        return _multipart_copy(multipart)
     return BodyCopy(content)
 
 
@@ -512,8 +514,59 @@ class MultipartPart(NamedTuple):
     end: int
 
 
-def split_multipart(content: bytes, content_type: str) -> tuple[str, list[MultipartPart]] | None:
-    """A multipart body's boundary and parts, or None for a body that is not
+class Multipart:
+    """A multipart body taken apart (`split_multipart`), to be shown part by
+    part."""
+
+    def __init__(self, content: bytes, boundary: str, parts: list[MultipartPart], redaction: Redaction) -> None:
+        self.content = content
+        self.boundary = boundary
+        self.parts = parts
+        self._redaction = redaction
+
+    def shown(self, part: MultipartPart) -> str | None:
+        """What a part shows as, or None when it shows as sent. A part whose
+        name hides nothing is read, to look for a JWT or a URL, only up to
+        `_MAX_UNNAMED_TEXT`."""
+        size, redaction = part.end - part.start, self._redaction
+        if not size or not redaction.message_keys:
+            return None
+        name = self._name(part)
+        if redaction.names_nothing(name):
+            name = self._label
+        if redaction.shows_message_key(name):
+            return None
+        if redaction.redacts_message_key(name):
+            text = self._text(part) if size <= len(REDACTED) else ""
+            return None if text == REDACTED or is_boolean_text(text) else REDACTED
+        if size > _MAX_UNNAMED_TEXT:
+            return None
+        try:
+            text = self._text(part, errors="strict")
+        except UnicodeDecodeError:
+            return None
+        shown = redaction.string(text)
+        return None if shown == text else shown
+
+    def _name(self, part: MultipartPart) -> str | None:
+        """The field a part's ``Content-Disposition`` names."""
+        headers = self.content[part.headers : part.headers_end].decode(errors="replace")
+        name = email.message_from_string(headers).get_param("name", header="content-disposition")
+        return None if name is None else email.utils.collapse_rfc2231_value(name)
+
+    def _text(self, part: MultipartPart, errors: str = "replace") -> str:
+        return self.content[part.start : part.end].decode(errors=errors)
+
+    @cached_property
+    def _label(self) -> str | None:
+        """The secret name a ``value`` and an ``input`` take from the parts
+        beside them, wherever these stand, as an object's members do
+        (`Redaction.label`). Read once, and only for a body that has one."""
+        return self._redaction.label((self._name(part), self._text(part)) for part in self.parts if part.end - part.start <= _MAX_UNNAMED_TEXT)
+
+
+def split_multipart(content: bytes, content_type: str, redaction: Redaction) -> Multipart | None:
+    """A multipart body taken apart, or None for a body that is not
     multipart, or not delimited by the boundary its Content-Type names (a
     stage's own header can name another, or none).
 
@@ -537,44 +590,16 @@ def split_multipart(content: bytes, content_type: str) -> tuple[str, list[Multip
             return None
         parts.append(MultipartPart(headers, headers_end, headers_end + 4, end))
         start = end + len(separator)
-    return (boundary, parts) if content.startswith(b"--", start) else None
+    return Multipart(content, boundary, parts, redaction) if content.startswith(b"--", start) else None
 
 
-def shown_part(content: bytes, part: MultipartPart, redaction: Redaction) -> str | None:
-    """What a part of the multipart body ``content`` shows as, or None when it
-    shows as sent. A part whose name hides nothing is read, to look for a JWT
-    or a URL, only up to `_MAX_UNNAMED_TEXT`."""
-    size = part.end - part.start
-    if not size or not redaction.message_keys:
-        return None
-    name = _part_name(content[part.headers : part.headers_end])
-    if redaction.shows_message_key(name):
-        return None
-    if redaction.redacts_message_key(name):
-        text = content[part.start : part.end].decode(errors="replace") if size <= len(REDACTED) else ""
-        return None if text == REDACTED or is_boolean_text(text) else REDACTED
-    if size > _MAX_UNNAMED_TEXT:
-        return None
-    try:
-        text = content[part.start : part.end].decode()
-    except UnicodeDecodeError:
-        return None
-    shown = redaction.string(text)
-    return None if shown == text else shown
-
-
-def _part_name(headers: bytes) -> str | None:
-    """The field a part's ``Content-Disposition`` names."""
-    name = email.message_from_string(headers.decode(errors="replace")).get_param("name", header="content-disposition")
-    return None if name is None else email.utils.collapse_rfc2231_value(name)
-
-
-def _multipart_copy(content: bytes, parts: list[MultipartPart], redaction: Redaction) -> BodyCopy:
+def _multipart_copy(multipart: Multipart) -> BodyCopy:
+    content = multipart.content
     pieces: list[bytes] = []
     changes: list[tuple[Any, Any]] = []
     end = 0
-    for part in parts:
-        shown = shown_part(content, part, redaction)
+    for part in multipart.parts:
+        shown = multipart.shown(part)
         if shown is None:
             continue
         real = content[part.start : part.end]

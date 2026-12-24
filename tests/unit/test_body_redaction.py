@@ -4,6 +4,7 @@ export and the failure messages show in its place."""
 import json
 import random
 from typing import Any
+from urllib.parse import parse_qsl, urlencode
 
 import pytest
 
@@ -41,6 +42,10 @@ def multipart(*parts: tuple[str, bytes]) -> bytes:
         pytest.param('{"type": "password", "value": "p1"}', '{"type": "password", "value": "[REDACTED]"}', id="value-of-a-type"),
         pytest.param('{"loc": ["body", "password"], "input": "p1"}', '{"loc": ["body", "password"], "input": "[REDACTED]"}', id="input-of-a-loc"),
         pytest.param('{"key": "DB_PASSWORD", "value": "p1"}', '{"key": "DB_PASSWORD", "value": "[REDACTED]"}', id="value-of-a-key"),
+        pytest.param('[{"op": "add", "path": "/user/password", "value": "p1"}]', '[{"op": "add", "path": "/user/password", "value": "[REDACTED]"}]', id="value-of-a-path"),
+        # An object put at a secret path is walked, as it is under that name.
+        pytest.param('{"path": "/token", "value": {"id": 7, "secret": "s"}}', '{"path": "/token", "value": {"id": 7, "secret": "[REDACTED]"}}', id="object-of-a-path"),
+        pytest.param('{"path": "/users/3/title", "value": "x"}', None, id="value-of-a-harmless-path"),
         pytest.param('{"apiKeys": ["k-1", 22, [3]]}', '{"apiKeys": ["[REDACTED]", "[REDACTED]", ["[REDACTED]"]]}', id="lists"),
         pytest.param('{"apiKeys": [{"id": 1, "value": "k-1"}]}', '{"apiKeys": [{"id": 1, "value": "[REDACTED]"}]}', id="value-in-a-list"),
         # In a list, one line with a space in it is a sentence about the field.
@@ -225,6 +230,43 @@ def test_multipart():
 def test_multipart_part(disposition, content, expected):
     redaction = Redaction(message_keys=["!session"], query_params=["token"])
     assert copy_body(multipart((disposition, content)), MULTIPART, redaction).content == multipart((disposition, expected))
+
+
+@pytest.mark.parametrize(
+    ("fields", "hidden"),
+    [
+        pytest.param({"key": "DB_PASSWORD", "value": "p1"}, {"value"}, id="key"),
+        pytest.param({"input": "p1", "id": "7", "Name": "DB_PASSWORD"}, {"input"}, id="after-its-value"),
+        pytest.param({"type": "password", "Value": "p1", "value": "p2"}, {"Value", "value"}, id="type"),
+        pytest.param({"path": "/user/password", "value": "p1"}, {"value"}, id="path"),
+        pytest.param({"name": "Report", "value": "p1"}, set(), id="harmless"),
+        pytest.param({"value": "p1"}, set(), id="none"),
+        pytest.param({"key": "DB_PASSWORD", "value": "true"}, set(), id="boolean"),
+        pytest.param({"key": "DB_PASSWORD", "value": ""}, set(), id="empty"),
+    ],
+)
+def test_multipart_value_takes_the_secret_name_beside_it(fields, hidden):
+    """As a form's of the same fields does."""
+
+    def body(values: dict[str, str]) -> bytes:
+        return multipart(*((f'name="{name}"', value.encode()) for name, value in values.items()))
+
+    expected = {name: REDACTED if name in hidden else value for name, value in fields.items()}
+    copy = copy_body(body(fields), MULTIPART, DEFAULT_REDACTION)
+    assert copy.content == body(expected)
+    assert copy.changes == tuple((fields[name], REDACTED) for name in fields if name in hidden)
+    assert parse_qsl(copy_body(urlencode(fields).encode(), FORM, DEFAULT_REDACTION).content.decode(), keep_blank_values=True) == list(expected.items())
+
+
+def test_multipart_value_that_is_a_file():
+    """A file sent as ``value`` is named so too, text or not; a file that is
+    larger than any name is not read for one."""
+    named = ('name="key"', b"SIGNING_KEY")
+    assert copy_body(multipart(named, ('name="value"; filename="k.der"', b"\xff\x00")), MULTIPART, DEFAULT_REDACTION).content == multipart(
+        named, ('name="value"; filename="k.der"', REDACTED.encode())
+    )
+    upload = multipart(('name="key"; filename="a.txt"', b"x" * 100_000 + b" password"), ('name="value"', b"p1"))
+    assert copy_body(upload, MULTIPART, DEFAULT_REDACTION).content is upload
 
 
 @pytest.mark.parametrize("content_type", ["text/plain", FORM])

@@ -25,7 +25,7 @@ import httpx
 import jmespath
 import jsonschema
 
-from pytest_httpchain.body_redaction import BodyCopy, copy_body, redacted_value, shown_part, split_multipart
+from pytest_httpchain.body_redaction import BodyCopy, copy_body, redacted_value, split_multipart
 from pytest_httpchain.redaction import REDACTED, SHOWN_BYTES, URL_HEADERS, Redaction, cut, shown_bytes
 from pytest_httpchain.utils import request_content, response_text
 from pytest_httpchain.wire_codec import ResponseCodec, selected_codec, unpack_msgpack
@@ -414,11 +414,11 @@ class BodyView:
         content, content_type = request_content(request), request.headers.get("content-type", "")
         if not content or not self._redaction.message_keys:
             return
-        if not search.may_hold(len(content)) and (multipart := split_multipart(content, content_type)) is not None:
+        if not search.may_hold(len(content)) and (multipart := split_multipart(content, content_type, self._redaction)) is not None:
             # An upload, which the text cannot quote whole, is not copied for
             # the short fields beside its files.
-            for part in multipart[1]:
-                if search.may_hold(part.end - part.start) and (shown := shown_part(content, part, self._redaction)) is not None:
+            for part in multipart.parts:
+                if search.may_hold(part.end - part.start) and (shown := multipart.shown(part)) is not None:
                     real = content[part.start : part.end]
                     try:
                         search.value(real.decode(), shown)

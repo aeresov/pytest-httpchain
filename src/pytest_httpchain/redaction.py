@@ -97,7 +97,13 @@ _UNNAMED = 3  # ``value`` or ``input``: named by the members beside it
 
 # The members that name what an object's ``value`` or ``input`` is, in the
 # order they are asked (`Redaction.label`).
-_LABELS = ("name", "key", "loc", "type")
+_LABELS = ("name", "key", "loc", "path", "type")
+
+# The names in a path written as text (`Redaction._path_end`): a JSON
+# Pointer's (``/users/3/password``), or one with dots, brackets or colons
+# (``users[3].password``, ``$['password']``, SCIM's ``urn:...:User:password``).
+# SCIM's filter (``emails[type eq "work"].value``) is matched as no name.
+_PATH_NAME = re.compile(r"\[[^\]]*\s[^\]]*\]|([^/.:\[\]'\"]+)")
 
 
 def names_secret(name: str) -> bool:
@@ -282,23 +288,38 @@ class Redaction:
     def label(self, members: Iterable[tuple[Any, Any]]) -> str | None:
         """The secret name an object's ``value`` and ``input`` take from the
         ``members`` beside them, which have none of their own: what ``name``
-        or ``key`` says (``{"name": "DB_PASSWORD", "value": "p1"}``), the
-        last item of ``loc`` (a validation error's path), or ``password``
-        where ``type`` is exactly that (a form's field). The first that names
-        a secret, or None: a harmless ``name`` does not show what ``key``
-        calls a secret. The members' own names in any case, as AWS writes
-        them."""
+        or ``key`` says (``{"name": "DB_PASSWORD", "value": "p1"}``), what
+        ``loc`` or ``path`` leads to (`_path_end`: a validation error's, a
+        JSON Patch operation's), or ``password`` where ``type`` is exactly
+        that (a form's field). The first that names a secret, or None: a
+        harmless ``name`` does not show what ``key`` calls a secret. The
+        members' own names in any case, as AWS writes them."""
         named: list[tuple[int, Any]] = []
         for key, member in members:
             if issubclass(type(key), str) and (lowered := str.lower(key)) in _LABELS:
-                if lowered == "loc":
-                    member = member[-1] if issubclass(type(member), list | tuple) and member else None
+                if lowered in ("loc", "path"):
+                    member = self._path_end(member)
                 elif lowered == "type" and not (issubclass(type(member), str) and str.__str__(member) == "password"):
                     continue
                 named.append((_LABELS.index(lowered), member))
         for _, name in sorted(named, key=lambda found: found[0]):
             if self.redacts_message_key(name):
                 return str.__str__(name)
+        return None
+
+    def _path_end(self, path: Any) -> str | None:
+        """The name that what is at the end of ``path`` goes by in a body: the
+        last one that is no index (nor JSON Pointer's ``-``, a list's end) and
+        no ``value`` or ``input``. A path is a list of names, or text
+        (`_PATH_NAME`), of any length: read from its end alone."""
+        steps: Iterable[Any] = ()
+        if issubclass(type(path), str):
+            steps = _PATH_NAME.findall(str.__str__(path)[-_MAX_KNOWN_NAME:])
+        elif issubclass(type(path), list | tuple):
+            steps = path
+        for step in reversed(list(steps)):
+            if issubclass(type(step), str) and (name := str.__str__(step)) and name != "-" and not name.isdecimal() and not self.names_nothing(name):
+                return name
         return None
 
     def string(self, text: str) -> str:

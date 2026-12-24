@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Reports, failure messages and redacted HAR files showed a secret that a multipart body sends as a
+  name and a value (`key=DB_PASSWORD` and `value=...`, each a part). It is `[REDACTED]` now, as it is
+  in a form and in JSON.
+- A `value` or `input` beside a `path` that ends in a secret name is hidden as well, as in JSON Patch
+  (`{"op": "replace", "path": "/users/3/password", "value": "..."}`), SCIM and express-validator's
+  errors, and in connection messages. `import har` and `import curl` write a placeholder for it. An
+  index at the end of a `path` or a `loc` is passed over (`["body", "apiKeys", 0]`).
+
 ## [0.24.1] - 2026-12-24
 
 ### Fixed
