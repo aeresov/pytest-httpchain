@@ -22,9 +22,10 @@ from pytest_httpchain.completion import complete_chain, left_out_by
 
 @dataclass(frozen=True, slots=True, eq=False)
 class _Scenario:
-    """A collected scenario, before any selection (`Selection.record`)."""
+    """A collected scenario, before any selection (`Selection.record`): the
+    items of each of its chains, by stage."""
 
-    items: list[pytest.Item]
+    chains: dict[ChainKey, dict[int, list[pytest.Item]]]
     raw: dict[str, Any]
     split_by: frozenset[str]
 
@@ -96,8 +97,9 @@ class Selection:
     def record(self, items: list[pytest.Item], raw: dict[str, Any], split_by: frozenset[str]) -> None:
         """Remember every item of a scenario as it is collected. ``raw`` is
         its resolved data, ``split_by`` its `chains.chain_args`."""
-        scenario = _Scenario(items, raw, split_by)
+        scenario = _Scenario({}, raw, split_by)
         for item in items:
+            scenario.chains.setdefault(chain_key(item, split_by), {}).setdefault(stage_index(item), []).append(item)
             item.stash[_SCENARIO] = scenario
             self.positions[id(item)] = len(self.positions)
 
@@ -169,11 +171,7 @@ class Selection:
                 continue
             key = chain_key(item, scenario.split_by)
             if (chain := chains.get((id(scenario), key))) is None:
-                stages: dict[int, list[pytest.Item]] = {}
-                for sibling in scenario.items:
-                    if chain_key(sibling, scenario.split_by) == key:
-                        stages.setdefault(stage_index(sibling), []).append(sibling)
-                chain = chains[(id(scenario), key)] = _Chain(scenario, key, [], stages)
+                chain = chains[(id(scenario), key)] = _Chain(scenario, key, [], scenario.chains[key])
             chain.picked.append(item)
         return list(chains.values())
 
