@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A stage you rule out stays out: with `--deselect`, or by a `-k` or `-m` expression that excludes
     something it has (`-m "not slow"`). The warning about a chain that runs without an earlier stage
     now says which option left it out.
+  - A stage that a `conftest.py` or another plugin deselects is put back and sends its request, also
+    in a run that picks nothing. To keep it from running, add a `skip` mark to it there instead.
   - A picked stage that an earlier failure stops is reported as failed, not skipped, so that `--lf`
     does not forget it: `Not run: the earlier stage 'login', run for this one, failed`.
   - `httpchain_complete_chains = false` goes back to running only what was picked, as does

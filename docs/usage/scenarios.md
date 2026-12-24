@@ -330,7 +330,9 @@ More than five stages, or those of several scenarios, are counted, and named wit
 | `-m "not slow"` | stages marked `slow` stay out |
 | `-m smoke`, with one stage marked | the stages before it are added |
 
-So does a stage that reads a value only stages left out save. If a stage before your pick stays out, pytest-httpchain warns and says which option did it: your pick runs without what that stage would have saved. If it then fails, the failure names the missing stage too.
+Only these options rule a stage out. One that your `conftest.py` or another plugin deselects is put back like any other missing stage, also in a run that picks nothing. To keep it from running, have the conftest add a `skip` mark to it instead.
+
+A stage that reads a value only stages left out save stays out too. If a stage before your pick stays out, pytest-httpchain warns and says which option did it: your pick runs without what that stage would have saved. If it then fails, the failure names the missing stage too.
 
 **When an added stage fails.** A stage you picked that cannot run because of it is reported as failed, not skipped, so that `--lf` picks it again: `Not run: the earlier stage 'login', run for this one, failed`. The same goes for a stage `--lf` runs because it failed last time. Any other stage the failure stops is skipped, as in a full run, and so is an added cleanup stage that reads a value never saved.
 
