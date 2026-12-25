@@ -1,0 +1,36 @@
+{
+    "auth": {
+        "bearer": "{{ token }}"
+    },
+    "stages": [
+        {
+            "name": "s",
+            "request": {
+                "url": "https://api.example.com/me"
+            },
+            "response": [
+                {
+                    "verify": {
+                        "status": 200
+                    }
+                }
+            ],
+            "fixtures": [
+                "token"
+            ]
+        },
+        {
+            "name": "other",
+            "request": {
+                "url": "https://api.example.com/me"
+            },
+            "response": [
+                {
+                    "verify": {
+                        "status": 200
+                    }
+                }
+            ]
+        }
+    ]
+}

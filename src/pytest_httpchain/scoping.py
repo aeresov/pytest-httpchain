@@ -24,8 +24,9 @@ response (per iteration)  the above plus the ``response`` metadata namespace,
 ========================  ====================================================
 
 The scenario's own ``substitutions`` and ``ssl`` see the scenario's
-substitutions alone. Its ``client`` sees the scenario's fixtures too
-(`shared_reads`, and at runtime `shared_context`), never a stage's own names.
+substitutions alone. Its ``client`` and ``auth`` see the scenario's fixtures
+too (`shared_reads`, and at runtime `shared_context`), never a stage's own
+names; which stages send its ``auth`` is `sends_scenario_auth`'s.
 
 A connection stage's response steps see, in place of ``response``, the
 ``message`` it took (when it takes one: an ``expect`` that is not ``absent``,
@@ -426,6 +427,12 @@ def shared_reads(scenario: Scenario, field: SharedField) -> frozenset[str]:
             supplied |= extract_saved_variables(scenario)
         reads &= supplied
     return frozenset(reads - substitution_names(scenario.substitutions))
+
+
+def sends_scenario_auth(scenario: Scenario, stage: Stage) -> bool:
+    """Whether ``stage`` sends the scenario's ``auth``: there is one, and the
+    stage makes a request that sets none of its own (``"auth": false`` does)."""
+    return scenario.auth is not None and stage.request is not None and stage.request.auth is None
 
 
 def _referenced_variables(names: _TemplateNames, defined: DefinedNames) -> set[str]:

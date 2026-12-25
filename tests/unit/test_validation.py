@@ -355,6 +355,9 @@ DIAGNOSED = [
     ("client_template_undefined.json", [(C.SCENARIO_UNDEFINED_VAR, "client", r"'client' templates: \['api_root'\]")]),
     # A built-in auth's credentials are templates like any other: a scenario's
     # resolve against scenario substitutions, a request's in the request's scope.
+    # So does `auth`.
+    ("scenario_auth_fixture.json", []),
+    ("scenario_auth_stage_fixture.json", [(C.FIXTURE_IN_SCENARIO_TEMPLATE, "auth", r"'auth' templates: \['token'\].*list it in the scenario's fixtures")]),
     ("scenario_auth_template_undefined.json", [(C.SCENARIO_UNDEFINED_VAR, "auth", r"'auth' templates: \['token'\]")]),
     ("request_auth_forward_reference.json", [(C.FORWARD_REF, "stages[0].request", r"'token' is referenced before it is saved \(saved in stage 'login'\)")]),
     # Nothing to turn off at scenario level: the message says where it belongs.

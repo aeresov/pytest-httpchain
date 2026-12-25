@@ -15,6 +15,7 @@ rendered: the iteration matrix, the retry policy), ``request_builder``
 sessions, readers and waits).
 """
 
+import copy
 import functools
 import inspect
 import itertools
@@ -88,6 +89,7 @@ from pytest_httpchain.scoping import (
     saved_in_response,
     saved_in_stage,
     saves_unnamed,
+    sends_scenario_auth,
     shared_context,
     stage_start_context,
     with_saves,
@@ -486,6 +488,7 @@ def fresh_chain_state() -> dict[str, Any]:
     return {
         **fresh_stage_state(),
         "client": None,
+        "_shared_auth": None,
         "_waiting_cookies": None,
         "connections": Connections(),
         "_connections_lost": frozenset(),
@@ -526,7 +529,21 @@ class _ScenarioParts:
     ssl: SSLConfig
     auth: Any
     """The scenario's ``auth`` as built, so that its user function runs once
-    whatever ``client`` reads."""
+    whatever ``client`` reads. None for one that is built later, by the stages
+    that send it (`_SharedAuth`)."""
+
+
+@dataclass(frozen=True, slots=True)
+class _SharedAuth:
+    """The login a chain's client carries, when the scenario's ``auth`` reads
+    fixtures or saves (`Carrier._apply_scenario_auth`)."""
+
+    saves: Mapping[str, object]
+    """What it was built from: for each name it reads that is no fixture of
+    the scenario, the layer of ``global_context`` that held it, or None. A
+    stage that saves the name puts it in a new layer, whatever the value."""
+    failure: BaseException | None = None
+    """What it ended in, when it could not be built."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -917,6 +934,10 @@ class Carrier:
     # The scenario's fixtures its `client` reads (`scoping.shared_reads`): one
     # that reads any is resolved for each chain, whose param they may give.
     _client_reads: ClassVar[frozenset[str]] = frozenset()
+    # Its fixtures and the saved names its `auth` reads: one that reads any is
+    # built by the first stage of a chain that sends it (`_shared_auth`).
+    _auth_reads: ClassVar[frozenset[str]] = frozenset()
+    _shared_auth: ClassVar[_SharedAuth | None] = None
     _client_kwargs: ClassVar[dict[str, Any] | None] = None
     # The resolved `client` block, for what each request applies itself (params, the base_url check).
     _client_config: ClassVar[ClientConfig | None] = None
@@ -985,7 +1006,9 @@ class Carrier:
         builds the client from it again, with the cookies. It resolves a
         ``client`` that reads fixtures anew: they were set up again, and a
         server may have come back on another port. An initialization the
-        item's own attempt made is kept, unless the teardown dropped it.
+        item's own attempt made is kept, unless the teardown dropped it. So is
+        a login that reads fixtures or saves, but not that it failed: the next
+        attempt tries again.
         """
         cls.aborted, cls.stopped_by, cls._init_failed, cls._passed = start.aborted, start.stopped_by, start.init_failed, start.passed
         if start.initialized:
@@ -999,6 +1022,8 @@ class Carrier:
             cls.client.cookies = start.cookies or httpx.Cookies()
         else:
             cls._waiting_cookies = start.cookies
+        if cls._shared_auth is not None and cls._shared_auth.failure is not None:
+            cls._shared_auth = None
         cls.connections.undo_opens(start.connections_opened)
         cls._connections_lost = start.connections_open - cls.connections.open_now()
 
@@ -1059,7 +1084,8 @@ class Carrier:
         A ``client`` that reads the scenario's fixtures (`_client_reads`) is
         the exception. ``stage_fixtures``, the running stage's, hold them, and
         it is resolved from them once per chain, whose param they may give; a
-        failure to do so stops that chain alone (`_end_chain`).
+        failure to do so stops that chain alone (`_end_chain`). An ``auth``
+        that does is built by the stages that send it (`_apply_scenario_auth`).
         """
         with _INIT_LOCK:
             if cls._init_failed is not None:
@@ -1084,8 +1110,8 @@ class Carrier:
     @classmethod
     def _initialize_scenario(cls) -> None:
         """Resolve what the scenario's chains share: its substitutions, its
-        ``ssl`` and ``auth`` (`_ScenarioParts`) and, unless it reads fixtures,
-        its ``client``, with the first client built from it: arguments httpx
+        ``ssl`` and, unless they read fixtures, its ``auth``
+        (`_ScenarioParts`) and its ``client``, with the first client built from it: arguments httpx
         refuses are refused in every chain."""
         scenario = cls.scenario
         assert scenario is not None, "create_test_class() seeds cls.scenario"
@@ -1094,7 +1120,7 @@ class Carrier:
         ssl = render_declared(scenario.ssl, cls.global_context, "ssl")
         config = render_declared(scenario.client, cls.global_context, "client") if not cls._client_reads else None
         auth = None
-        if scenario.auth is not None:
+        if scenario.auth is not None and not cls._auth_reads:
             auth = build_auth(render_declared(scenario.auth, cls.global_context, "auth", validate=validate_rendered_scenario_auth), scenario.auth)
         cls._parts = _ScenarioParts(ssl, auth)
         if config is not None:
@@ -1117,6 +1143,50 @@ class Carrier:
         if cls._waiting_cookies is not None:
             client.cookies = cls._waiting_cookies
         cls.client, cls._waiting_cookies = client, None
+
+    @classmethod
+    def _apply_scenario_auth(cls, stage: Stage, stage_fixtures: Mapping[str, Any]) -> None:
+        """Have the chain's client carry the scenario's ``auth`` as ``stage``
+        is to send it, when that reads fixtures or saves (`_auth_reads`).
+
+        It is built by the first stage that sends it, and kept until a stage
+        saves one of the names it reads: its user function runs once per
+        login, and a digest auth goes on counting on the server's nonce. A
+        failure is kept too, whatever ended it but an interrupt, and every
+        stage that sends the auth fails with it: a refused login is not tried
+        again by each cleanup stage. A stage that sends none, or its own, runs.
+        """
+        if not cls._auth_reads:
+            return
+        scenario = cls.scenario
+        assert scenario is not None, "create_test_class() seeds cls.scenario"
+        if not sends_scenario_auth(scenario, stage):
+            return
+        assert scenario.auth is not None, "a stage sends the auth of a scenario that has one"
+        assert cls.client is not None, "_ensure_initialized() builds cls.client before any request"
+        layers = cls.global_context.maps[:-1]
+        saves = {name: next((layer for layer in layers if name in layer), None) for name in cls._auth_reads.difference(scenario.fixtures)}
+        shared = cls._shared_auth
+        if shared is None or any(shared.saves[name] is not layer for name, layer in saves.items()):
+            shared = _SharedAuth(saves)
+            try:
+                with cls._resolving_shared("auth", cls._auth_reads):
+                    context = shared_context(cls.global_context, stage_fixtures, cls._auth_reads)
+                    cls.client.auth = build_auth(render_declared(scenario.auth, context, "auth", validate=validate_rendered_scenario_auth), scenario.auth)
+            except _INTERRUPTS:
+                raise
+            except (Exception, pytest.skip.Exception, pytest.fail.Exception) as e:
+                shared = _SharedAuth(saves, e)
+            cls._shared_auth = shared
+        match shared.failure:
+            case None:
+                return
+            case pytest.skip.Exception() | pytest.fail.Exception() as reported:
+                # A user function's own report goes on as it is, but as a copy:
+                # what ends a stage has the stage's notes written into it.
+                raise copy.copy(reported).with_traceback(reported.__traceback__)
+            case failure:
+                raise StageExecutionError(f"Stage '{stage.name}': the scenario's auth could not be built: {failure}") from failure
 
     @classmethod
     @contextmanager
@@ -1203,7 +1273,7 @@ class Carrier:
 
         Gates on the abort/``always_run`` flow (`_check_may_run`), layers the stage context, skips
         the stage when its ``skip_if`` holds, resolves its settings
-        (`_stage_plan`), runs the iteration matrix, each iteration making the
+        (`_stage_plan`) and the login it sends (`_apply_scenario_auth`), runs the iteration matrix, each iteration making the
         attempts its ``retry`` allows, holds a parallel stage's stats to its
         ``thresholds``, and on success commits the iterations' saves
         (`_settle_iterations`, `_merged_saves`), and the stats under
@@ -1282,6 +1352,7 @@ class Carrier:
                 cls._connection_params_context = cls._params_context(stage_fixtures)
 
             plan = cls._stage_plan(stage, local_context)
+            cls._apply_scenario_auth(stage, stage_fixtures)
             if plan.parallel is not None:
                 run = _ParallelRun(stage.name, len(plan.iterations), tolerate=plan.limits.get("min_success_ratio", 1) < 1)
             results, first_error = cls._run_iterations(stage, local_context, plan, iteration_exit_errors, secondary_exchanges, run)
@@ -1944,6 +2015,12 @@ class Carrier:
         # model_validate is needed here.
         request_model = render_declared(stage.request, iter_context, "request", RequestError)
         request_kwargs = build_request_kwargs(request_model, cls.scenario_dir, cls._client_config, cls.redaction, declared_auth=stage.request.auth)
+        if cls._auth_reads and request_kwargs.get("auth") is httpx.USE_CLIENT_DEFAULT:
+            # Not built for this stage, which has an auth of its own: the
+            # client's may be none yet, or an old login.
+            raise RequestError(
+                "Failed to configure authentication: the auth function returned httpx.USE_CLIENT_DEFAULT, for the scenario's auth: to send that, leave `auth` out of the request"
+            )
 
         if limiter is not None and not cls._acquire_rate_slot(limiter, max_rate_limit_delay, cancel):
             if cancel is not None and cancel.is_set():

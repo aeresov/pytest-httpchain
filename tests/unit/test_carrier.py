@@ -17,8 +17,10 @@ import logging
 import math
 import re
 import ssl
+import sys
 import threading
 import time
+import types
 import warnings
 from collections import ChainMap
 from collections.abc import Callable, Generator
@@ -50,6 +52,7 @@ from pytest_httpchain.carrier import (
 )
 from pytest_httpchain.connections import Connections
 from pytest_httpchain.errors import RequestError, SaveError, StageExecutionError, VerificationError
+from pytest_httpchain.factory import create_test_class
 from pytest_httpchain.models import (
     ClientConfig,
     CombinationsParameter,
@@ -69,7 +72,7 @@ from pytest_httpchain.stage_settings import NO_RETRY, rate_settings
 from pytest_httpchain.templates import TemplatesError, walk
 from pytest_httpchain.utils import process_substitutions
 from pytest_httpchain.warnings import ScenarioValidationWarning
-from tests.unit.connections_test_helpers import readers
+from tests.unit.connections_test_helpers import peer, readers
 from tests.unit.models.helpers import make_stage
 
 
@@ -505,6 +508,157 @@ class TestScenarioAuthRenderedWhole:
             cls._ensure_initialized()
         assert str(excinfo.value).startswith(f"Failed to initialize scenario: {message}")
         assert "s3cret" not in str(excinfo.value)
+
+
+class TestScenarioAuthReadingFixtures:
+    """A scenario's ``auth`` that reads its fixtures is built by the first
+    stage that sends it, and kept for its chain's later ones: a user function
+    logs in once, and a refused login is not tried again by each cleanup."""
+
+    LOGIN = {"name": "login_functions:login", "kwargs": {"url": "{{ url }}"}}
+    NO_AUTH = {"url": "http://t/", "auth": False}
+
+    @staticmethod
+    def _digest_server(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("authorization", "").startswith("Digest"):
+            return httpx.Response(200)
+        return httpx.Response(401, headers={"WWW-Authenticate": 'Digest realm="r", nonce="n1", qop="auth", opaque="o"'})
+
+    @pytest.fixture
+    def scenario_class(self, monkeypatch):
+        """Build the class of a scenario whose stages (``name: fields``) GET
+        one URL, that ``respond`` answers, and the requests it sent.
+        ``function`` is `LOGIN`'s."""
+        classes = []
+
+        def build(auth, stages, *, fixtures=("url",), respond=lambda request: httpx.Response(200), function=None, **top) -> tuple[type[Carrier], list[httpx.Request]]:
+            sent: list[httpx.Request] = []
+            transport = httpx.MockTransport(lambda request: sent.append(request) or respond(request))
+            monkeypatch.setattr("pytest_httpchain.carrier.build_client_kwargs", lambda *args, **kwargs: {"transport": transport})
+            module = types.ModuleType("login_functions")
+            module.login = function
+            monkeypatch.setitem(sys.modules, "login_functions", module)
+            requests = {"request": {"url": "http://t/"}, "response": [{"verify": {"status": 200}}]}
+            declared = {name: fields if "connection" in fields else requests | fields for name, fields in stages.items()}
+            cls = create_test_class(Scenario.model_validate({"fixtures": list(fixtures), "auth": auth, "stages": declared, **top}), "Shared")
+            classes.append(cls)
+            return cls, sent
+
+        yield build
+        for cls in classes:
+            cls.teardown_class()
+
+    @staticmethod
+    def _run(cls: type[Carrier], **fixtures) -> dict[str, Any]:
+        """Run every stage, and how each failed or skipped, or None. As the
+        plugin does, a failure aborts the chain."""
+        outcomes: dict[str, Any] = {}
+        assert cls.scenario is not None
+        for index, stage in enumerate(cls.scenario.stages):
+            try:
+                cls.execute_stage(stage, fixtures)
+            except pytest.fail.Exception as e:
+                outcomes[stage.name] = e.msg
+                cls.abort(index)
+            except pytest.skip.Exception as e:
+                outcomes[stage.name] = f"skipped: {e.msg}"
+            else:
+                outcomes[stage.name] = None
+        return outcomes
+
+    def test_digest_from_a_fixture_answers_one_challenge(self, scenario_class):
+        """A parallel stage's iterations and the stages after it send one
+        login object, which counts the uses of the server's nonce."""
+        auth = {"digest": {"username": "u", "password": "{{ pw }}"}}
+        cls, sent = scenario_class(auth, {"all": {"parallel": {"repeat": 3}}, "one": {}, "two": {}}, fixtures=["pw"], respond=self._digest_server)
+        assert self._run(cls, pw="secret") == {"all": None, "one": None, "two": None}
+        answers = [request.headers["authorization"] for request in sent if "authorization" in request.headers]
+        assert sorted(int(re.search(r"nc=(\d+)", answer)[1]) for answer in answers) == [1, 2, 3, 4, 5]
+
+    @pytest.mark.parametrize("auth", [LOGIN, {"bearer": "{{ url() }}"}], ids=["user-function", "factory-fixture"])
+    def test_the_login_function_runs_once(self, scenario_class, auth):
+        """A factory fixture reaches each stage in a new wrapper, which is no
+        reason to call it again."""
+        calls = []
+
+        def login(url="http://t/"):
+            calls.append(url)
+            return "token" if auth is not self.LOGIN else ("u", "p")
+
+        cls, sent = scenario_class(auth, {"one": {}, "two": {}, "three": {}}, function=login)
+        assert set(self._run(cls, url=login if auth is not self.LOGIN else "http://t/").values()) == {None}
+        assert calls == ["http://t/"]
+        assert len({request.headers["authorization"] for request in sent}) == 1
+
+    @pytest.mark.parametrize(
+        ("auth", "refuse", "message"),
+        [
+            pytest.param(LOGIN, RuntimeError("wrong password"), "Stage '{stage}': the scenario's auth could not be built: ", id="user-function"),
+            pytest.param({"bearer": "{{ url() }}"}, RuntimeError("wrong password"), "Stage '{stage}': the scenario's auth could not be built: ", id="factory-fixture"),
+            # The function's own report goes on as it is.
+            pytest.param(LOGIN, pytest.fail.Exception("wrong password"), None, id="pytest-fail"),
+        ],
+    )
+    def test_a_refused_login_is_tried_once(self, scenario_class, auth, refuse, message):
+        """Whatever stages follow: each try may count towards a lockout. A
+        rerun plugin's next attempt at the stage does try again."""
+        calls = []
+
+        def login(url="http://t/"):
+            calls.append(url)
+            raise refuse
+
+        stages = {"me": {}, "logout": {"always_run": True}, "public": {"always_run": True, "request": self.NO_AUTH}, "cleanup": {"always_run": True}}
+        cls, sent = scenario_class(auth, stages, function=login)
+        # As the plugin does for a run that left stages out: the note goes on
+        # the message, and must not pile up from stage to stage.
+        cls.entry = StageEntry(without="'seed'")
+        fixtures = {"url": login if auth is not self.LOGIN else "http://t/"}
+        start = cls.start_item()
+        outcomes = self._run(cls, **fixtures)
+        assert outcomes["public"] is None
+        assert (len(calls), len(sent)) == (1, 1)
+        for stage in ("me", "logout", "cleanup"):
+            assert "wrong password" in outcomes[stage]
+            if message is not None:
+                assert outcomes[stage].startswith(message.format(stage=stage))
+            else:
+                assert outcomes[stage] == "wrong password\nThis stage ran without 'seed'"
+        cls.restart_item(start)
+        self._run(cls, **fixtures)
+        assert len(calls) == 2
+
+    def test_a_function_returning_the_token_is_refused_without_printing_it(self, scenario_class):
+        cls, sent = scenario_class(self.LOGIN, {"me": {}}, function=lambda url: "s3cret-token")
+        assert self._run(cls, url="http://t/") == {
+            "me": "Stage 'me': the scenario's auth could not be built: the auth function returned a str; it must return a (username, password) tuple, an httpx.Auth or a callable"
+        }
+        assert sent == []
+
+    def test_a_request_function_cannot_stand_in_for_it(self, scenario_class):
+        """httpx.USE_CLIENT_DEFAULT is the client's auth, which this stage, one
+        with an auth of its own, has not built."""
+        own = {"url": "http://t/", "auth": {"name": "login_functions:login", "kwargs": {"url": "x"}}}
+        cls, sent = scenario_class({"bearer": "{{ url }}"}, {"own": {"request": own}}, function=lambda url: httpx.USE_CLIENT_DEFAULT)
+        failure = self._run(cls, url="s3cret")["own"]
+        assert "the auth function returned httpx.USE_CLIENT_DEFAULT" in failure
+        assert "leave `auth` out of the request" in failure
+        assert sent == []
+
+    def test_stages_with_their_own_auth_do_not_build_it(self, scenario_class):
+        def login(url):
+            raise AssertionError("built for a stage that does not send it")
+
+        peer("beside-auth")
+        own = {"url": "http://t/", "auth": {"bearer": "own"}}
+        cls, sent = scenario_class(
+            self.LOGIN,
+            {"public": {"request": self.NO_AUTH}, "own": {"request": own}, "device": {"connection": {"name": "dev", "open": True}}},
+            function=login,
+            connections={"dev": {"adapter": "tests.unit.connections_test_helpers:FakeAdapter", "params": {"peer": "beside-auth"}}},
+        )
+        assert self._run(cls, url="http://t/") == {"public": None, "own": None, "device": None}
+        assert [request.headers.get("authorization") for request in sent] == [None, "Bearer own"]
 
 
 class TestVerifyObjectsFromVars:
