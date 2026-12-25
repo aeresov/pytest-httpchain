@@ -30,9 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps its spelling. In JSON its letters beyond ASCII were written as `\u` escapes, and a form's value
   was encoded anew.
 - An exception from a user function showed a password of fewer than 12 characters where it quotes a part
-  of a body whose message has the password in quotes, as `assert response.ok, response.text[:200]` does,
-  and one with a letter beyond ASCII, a quote or a backslash in the `repr()` of a body. Where it quotes a
-  body whole that hides something, it showed the request's password and token there.
+  of a body whose message has the password in quotes, as
+  `assert response.is_success, response.text[:200]` does, and one with a letter beyond ASCII, a quote or
+  a backslash in the `repr()` of a body. Where it quotes a body whole that hides something, it showed the
+  request's password and token there.
 - A failed check showed a secret of the body that the text expected quotes, where the value found hides
   none or another.
 
