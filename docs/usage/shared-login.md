@@ -25,7 +25,7 @@ two forms: the login is a [pytest fixture](#login-in-python), once per run, or a
 | The server's address | From a fixture, which may start the server | From the environment, or from a fixture too |
 | A token that expires during the run | Every file after that fails | Each file gets a new one |
 | A new login ends the user's last session | Works in one process | Works in one process |
-| A failed login | Each stage is an error at its setup, with pytest's report of the fixture | The `login` stage fails and the rest of its file is skipped; its report has the request and the response, the password hidden |
+| A failed login | Each stage is an error at its setup, with the fixture's message | The `login` stage fails and the rest of its file is skipped; its report has the request and the response, the password hidden |
 
 Choose Python when logging in is slow or limited, or takes more than a request. Choose JSON when a
 token does not last, or to see a failed login's request and response. It needs no Python where the
@@ -60,8 +60,13 @@ def server_url():
 @pytest.fixture(scope="session")
 def token(server_url):
     # Read here, not passed in: pytest prints a failing function's arguments.
-    response = httpx.post(f"{server_url}/login", json={"username": "demo", "password": os.environ["API_PASSWORD"]})
-    response.raise_for_status()
+    credentials = {"username": "demo", "password": os.environ["API_PASSWORD"]}
+    try:
+        response = httpx.post(f"{server_url}/login", json=credentials)
+        response.raise_for_status()
+    except httpx.HTTPError as e:
+        # The message alone: with --tb=long or -l, pytest would print the password too.
+        pytest.fail(f"login failed: {e}", pytrace=False)
     return response.json()["token"]
 ```
 
@@ -70,7 +75,9 @@ def token(server_url):
 -   **They need `class` scope or wider.** A fixture of function scope is torn down after each stage,
     and the client and the login outlive it. Reading one fails the run with a message that says so.
 -   **A fixture with `params`** gives each param its own address and login: the scenario
-    [runs once per param](scenarios.md#parametrized-fixtures).
+    [runs once per param](scenarios.md#parametrized-fixtures). Where one stage has a fixture set up
+    anew, by a mark like `parametrize('tenant', ['other'], indirect=True)`, that stage gets the
+    address and the login of its own param, and the next one those of the scenario's again.
 -   **Any scheme works**, not only `bearer`. A user function can take a fixture:
     `"auth": {"name": "sso:log_in", "kwargs": {"url": "{{ server_url }}"}}`. It runs once for the
     scenario, or once per param. If it fails, each stage that sends the login fails with the same
@@ -168,8 +175,10 @@ If several files need it, give them a shared file too.
 
 -   Neither reads a stage's own `substitutions`, `fixtures` or parameters: a stage variable named
     `token` does not change the login.
+-   `get()` and `exists()` need the name written out, as in `get('token')`. They look up a name put
+    together at run time among the scenario's variables only.
 -   Where `auth` finds a name twice, a fixture comes first, then the scenario's variable, then the
     saved value. A stage's templates read the saved value before the variable.
 -   A login that reads a fixture or a saved value is built by the first stage that sends it, and
-    kept until a stage saves one of the values it reads. So a function runs once per token, and a
-    digest login keeps the server's nonce.
+    kept until a stage saves one of the values it reads, or pytest sets one of the fixtures up again.
+    So a function runs once per token, and a digest login keeps the server's nonce.

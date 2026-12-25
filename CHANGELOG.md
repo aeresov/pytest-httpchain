@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `get()` and `exists()` in a scenario's `client` and `auth` find the scenario's fixtures, and in `auth`
-  saved values too. They never did before: `"bearer": "{{ get('token', 'anon') }}"` sent `anon` in every
+  saved values too, where the name is written out in the call. They never did before: `"bearer": "{{ get('token', 'anon') }}"` sent `anon` in every
   stage, also after the login. Two things follow for a scenario that uses them there. If the name is a
   fixture of function scope, the run now fails and says to widen it. And its login may be built more than
   once: for each param of a parametrized fixture, and after each save of the name.
@@ -33,6 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A user function for `auth` that returned the bare token failed with a message that printed the token.
   The message now names the type it returned and says what to return instead.
+- A user function that ended a stage with `pytest.fail()` or `sys.exit()` had the stage's fixtures printed
+  in the report, a token among them included: pytest shows what called the function, with its arguments.
+  The report now starts at your function. `--full-trace` still shows everything.
+- A login function for a scenario's `auth` that refused with `pytest.fail()` was called again by every
+  `always_run` stage after it, which could lock the account. It is called once, as when it raises any other
+  exception, and those stages skip and say why. The same goes for a function in the scenario's
+  `substitutions`.
 
 ## [0.24.3] - 2026-12-25
 

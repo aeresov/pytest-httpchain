@@ -66,7 +66,7 @@ A scenario's [`client`](usage/scenarios.md#client-configuration) block sets up t
 
 ### Authentication
 
-Basic, digest and bearer authentication are built in, for the whole scenario or one request: `"auth": {"bearer": "{{ token }}"}` sends the token a login stage saved. `"auth": false` exempts a public endpoint, and a Python function covers any other scheme.
+Basic, digest and bearer authentication are built in, for the whole scenario or one request: `"auth": {"bearer": "{{ token }}"}` sends the token a login stage saved, or a fixture returned. `"auth": false` exempts a public endpoint, and a Python function covers any other scheme. Put the login and the base URL in one file, and each scenario takes them over with one line: see [Shared Login and Base URL](usage/shared-login.md).
 
 ### Parametrization
 

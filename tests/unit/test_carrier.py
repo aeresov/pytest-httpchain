@@ -628,6 +628,50 @@ class TestScenarioAuthReadingFixtures:
         self._run(cls, **fixtures)
         assert len(calls) == 2
 
+    @pytest.mark.parametrize("field", ["auth", "client"])
+    def test_a_refusal_as_the_scenario_starts_is_reported_once(self, scenario_class, field):
+        """By pytest.fail(), which no ``except Exception`` sees: the scenario
+        failed to start, and its other stages say so without trying again."""
+        calls = []
+
+        def login():
+            calls.append(1)
+            raise pytest.fail.Exception("wrong password")
+
+        stages = {"me": {}, "logout": {"always_run": True}, "public": {"always_run": True, "request": self.NO_AUTH}}
+        read = {"auth": "login_functions:login"} if field == "auth" else {"auth": None, "client": {"base_url": "{{ url() }}"}}
+        cls, sent = scenario_class(read.pop("auth"), stages, function=login, **read)
+        start = cls.start_item()
+        stopped = "skipped: Scenario initialization failed: wrong password"
+        assert self._run(cls, url=login) == {"me": "wrong password", "logout": stopped, "public": stopped}
+        assert (len(calls), sent) == (1, [])
+        cls.restart_item(start)
+        self._run(cls, url=login)
+        assert len(calls) == 2
+
+    @pytest.mark.parametrize(("outcome", "reported"), [(pytest.skip.Exception, "skipped: no password here"), (pytest.xfail.Exception, "no password here")])
+    def test_a_login_that_is_not_there_ends_every_stage_alike(self, scenario_class, outcome, reported):
+        """By pytest.skip() or pytest.xfail() in the function: the scenario has
+        not failed to start, and no stage says so."""
+
+        def login():
+            raise outcome("no password here")
+
+        cls, sent = scenario_class("login_functions:login", {"me": {}, "logout": {"always_run": True}}, function=login)
+        assert self._run(cls, url="http://t/") == {"me": reported, "logout": reported}
+        assert sent == []
+
+    def test_a_replaced_client_is_closed(self, scenario_class):
+        """The fixture it reads was set up again, for the second stage."""
+        cls, sent = scenario_class(None, {"one": {}, "two": {}}, client={"base_url": "{{ url }}"})
+        clients = []
+        for stage in cls.scenario.stages:
+            cls.fixture_setups = {"url": object()}
+            cls.execute_stage(stage, {"url": "http://t/"})
+            clients.append(cls.client)
+        assert [client.is_closed for client in clients] == [True, False]
+        assert len(sent) == 2
+
     def test_a_function_returning_the_token_is_refused_without_printing_it(self, scenario_class):
         cls, sent = scenario_class(self.LOGIN, {"me": {}}, function=lambda url: "s3cret-token")
         assert self._run(cls, url="http://t/") == {

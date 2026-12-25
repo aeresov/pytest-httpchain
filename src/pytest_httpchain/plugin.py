@@ -375,6 +375,7 @@ def pytest_runtest_setup(item: pytest.Item) -> Iterator[None]:
         if (interrupt := _take_connection_cleanup_interrupt(item.config)) is not None:
             raise interrupt
     if cls is not None:
+        cls.fixture_setups = _fixture_setups(item)
         _register_connection_finalizers(item, cls)
 
 
@@ -436,9 +437,7 @@ def _register_connection_finalizers(item: pytest.Item, cls: type[Carrier]) -> No
         class_node.addfinalizer(close_connections)
         class_node.stash[_REGISTERED_CONNECTIONS] = registry
 
-    definitions = getattr(getattr(item, "_request", None), "_fixture_defs", {})
-    if not isinstance(definitions, Mapping):
-        return
+    definitions = _active_fixtures(item)
     registered = class_node.stash.setdefault(_CONNECTION_PARENT_FINALIZERS, {})
     for name in cls.scenario.fixtures if cls.scenario is not None else ():
         if cls.fixture_scopes.get(name) not in {"class", "module", "package", "session"}:
@@ -460,6 +459,21 @@ def _register_connection_finalizers(item: pytest.Item, cls: type[Carrier]) -> No
 
             definition.addfinalizer(before_parent_finish)
             registered[definition] = (registry, cached_result)
+
+
+def _active_fixtures(item: pytest.Item) -> Mapping[str, Any]:
+    """The definition behind each fixture ``item`` was set up with, by name.
+    pytest keeps them on the item's request, which is not public API: without
+    them there are none."""
+    definitions = getattr(getattr(item, "_request", None), "_fixture_defs", None)
+    return definitions if isinstance(definitions, Mapping) else {}
+
+
+def _fixture_setups(item: pytest.Item) -> dict[str, object]:
+    """Which set-up of each fixture ``item`` has, by name: the result pytest
+    keeps for it until its teardown, and replaces when it sets the fixture up
+    again. Only its identity counts, as the value may be the same object."""
+    return {name: result for name, definition in _active_fixtures(item).items() if (result := getattr(definition, "cached_result", None)) is not None}
 
 
 def _fixture_scopes(item: pytest.Item) -> dict[str, str]:
@@ -801,13 +815,23 @@ def _format_section[T](what: str, formatter: Callable[[T], str], exchange: T) ->
         return f"<Error formatting {what}: {e}>"
 
 
+def _leave_out_plugin_frames(excinfo: pytest.ExceptionInfo[BaseException]) -> None:
+    """Have pytest report the user function that ended a stage without the
+    plugin's functions that called it: it prints their arguments, which are the
+    stage's fixtures, a token included. Any other exception that gets here is
+    the plugin's own mistake, and those functions are what to report."""
+    if isinstance(excinfo.value, (pytest.fail.Exception, SystemExit)):
+        excinfo.traceback = excinfo.traceback.filter(lambda entry: entry.frame.f_globals.get("__name__", "").partition(".")[0] != __package__)
+
+
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[Any]) -> Any:
     # tryfirst makes this the outermost wrapper: its post-yield half sees the
     # final outcome after pytest has applied skip/xfail/strict semantics.
-    report: pytest.TestReport = yield
-
     cls = carrier_class(item)
+    if call.when == "call" and cls is not None and call.excinfo is not None and not item.config.getoption("fulltrace", False):
+        _leave_out_plugin_frames(call.excinfo)
+    report: pytest.TestReport = yield
 
     if call.when == "call" and cls is not None:
         # An initialization failure breaks the whole scenario and must stay

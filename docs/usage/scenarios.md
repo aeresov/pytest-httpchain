@@ -625,7 +625,7 @@ This runs `create[acme]`, `read[acme]`, `create[globex]`, `read[globex]`. Each c
 
 The scenario's `substitutions` and `ssl` are not resolved again for each chain, nor are a `client` and an `auth` that read no fixture: they resolve once, when the first chain starts, and every chain uses the result. A user function there runs once, however many params there are. If resolving them fails, no later stage runs, in any chain.
 
-A `client` or an `auth` that reads a fixture is resolved anew for each chain, so each param gets its own address and login: with `"base_url": "https://{{ tenant }}.example.com"`, each tenant's chain talks to that tenant. If that fails, it fails its own chain only.
+A `client` or an `auth` that reads a fixture is resolved anew for each chain, so each param gets its own address and login: with `"base_url": "https://{{ tenant }}.example.com"`, each tenant's chain talks to that tenant. If that fails, it fails its own chain only. Both are resolved again within a chain where pytest sets the fixture up again for one stage, as an indirect `parametrize` mark on it does: that stage gets the address and login of its own param, the next one those of the chain's again, and the cookies stay.
 
 If you [pick some of the stages](#running-part-of-a-scenario), the stages before them are added for the params you picked only: `-k "read and acme"` runs `create[acme]` and `read[acme]`. When an option keeps an earlier stage out, the warning names the chain that runs without it, as in `the chain for tenant='acme'`.
 
