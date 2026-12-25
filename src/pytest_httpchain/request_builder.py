@@ -282,7 +282,8 @@ def build_auth(auth: Auth, declared: RequestAuth | None = None) -> Any:
     A new flow per call: a request's digest auth answers its own challenge, and
     only the scenario's, built once for the shared client, carries the server's
     nonce from one request to the next. A failing user function raises
-    `UserFunctionError`. ``declared`` is the auth as written, which ``auth``
+    `UserFunctionError`, and so does one whose result httpx does not take
+    (`_checked_auth`). ``declared`` is the auth as written, which ``auth``
     rendered; a user function's name a template in it rendered is not quoted
     (`_call_named_by_template`).
     """
@@ -294,11 +295,23 @@ def build_auth(auth: Auth, declared: RequestAuth | None = None) -> Any:
         case BearerAuth(bearer=token):
             return _BearerAuth(token)
         case UserFunctionName() | UserFunctionKwargs() if _names_by_template(declared):
-            return _call_named_by_template(auth)
+            return _checked_auth(_call_named_by_template(auth))
         case UserFunctionName() | UserFunctionKwargs():
-            return call_user_function(auth)
+            return _checked_auth(call_user_function(auth))
         case _:
             raise RuntimeError(f"Unhandled auth: {type(auth).__name__}")
+
+
+def _checked_auth(built: Any) -> Any:
+    """What an ``auth`` function returned, if httpx takes it: None sends no
+    auth, and httpx.USE_CLIENT_DEFAULT the client's.
+
+    Anything else httpx refuses by its value, and what a function returns by
+    mistake is the credential itself, the token most often: only its type is
+    named."""
+    if built is None or built is httpx.USE_CLIENT_DEFAULT or isinstance(built, httpx.Auth) or callable(built) or (isinstance(built, tuple) and len(built) >= 2):
+        return built
+    raise UserFunctionError(f"the auth function returned a {type(built).__name__}; it must return a (username, password) tuple, an httpx.Auth or a callable")
 
 
 def build_client_kwargs(client: ClientConfig, ssl_config: SSLConfig, auth: Any, scenario_dir: Path | None) -> dict[str, Any]:

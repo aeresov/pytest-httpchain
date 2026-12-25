@@ -1,0 +1,23 @@
+{
+    "fixtures": [
+        "token"
+    ],
+    "auth": {
+        "bearer": "{{ token }}"
+    },
+    "stages": [
+        {
+            "name": "s",
+            "request": {
+                "url": "https://api.example.com/me"
+            },
+            "response": [
+                {
+                    "verify": {
+                        "status": 200
+                    }
+                }
+            ]
+        }
+    ]
+}

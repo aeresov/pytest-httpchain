@@ -90,6 +90,7 @@ def create_test_class(
             "_context_resolved_at_collection": needs_collection_context,
             "max_parallel_iterations": max_parallel_iterations,
             "_client_reads": shared_reads(scenario, "client"),
+            "_auth_reads": shared_reads(scenario, "auth"),
             # Mutable per-run state (client, abort flag, exchange bookkeeping):
             # owned per scenario, defined once in carrier.
             **fresh_scenario_state(),

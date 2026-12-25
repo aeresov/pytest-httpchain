@@ -261,8 +261,8 @@ def _stand_in_diagnostic(where: str, names: AbstractSet[str], location: str, *, 
 
 def _scenario_template_diagnostics(scenario: Scenario, test_data: dict[str, Any], fixtures: set[str], scenario_sub_names: set[str], defined: DefinedNames) -> Iterator[Diagnostic]:
     """HTTPCHAIN016/017/036: scenario-level templates resolve against only the
-    scenario substitutions, and ``client`` against the scenario's own fixtures
-    too, so a fixture out of its reach (016) or an undefined name (017) there
+    scenario substitutions, and ``client`` and ``auth`` against the scenario's
+    own fixtures too, so a fixture out of its reach (016) or an undefined name (017) there
     is a crash at scenario initialization (at collection, for the
     ``substitutions`` of a scenario that resolves them there,
     `_scenario_level_fails`), or for a read of a built-in's name the built-in
@@ -277,8 +277,9 @@ def _scenario_template_diagnostics(scenario: Scenario, test_data: dict[str, Any]
     A built-in's name the scenario defines too, called or passed as a function
     (036), is the exception: out of that definition's scope the built-in runs
     in its place, which is no crash, so it is a warning. So it does in
-    ``client`` for a fixture of that name, in its reach or not: only the names
-    it reads are taken from the fixtures (`scoping.shared_reads`).
+    ``client`` and ``auth`` for a fixture of that name, in their reach or not:
+    only the names they read are taken from the fixtures
+    (`scoping.shared_reads`).
     """
     saved = extract_saved_variables(scenario)
     for key in SCENARIO_TEMPLATE_FIELDS:
@@ -287,7 +288,7 @@ def _scenario_template_diagnostics(scenario: Scenario, test_data: dict[str, Any]
         else:
             templates_and_scopes = [(test_data.get(key), frozenset(scenario_sub_names))]
         fails = _scenario_level_fails(scenario, key)
-        reads_fixtures = key == "client"
+        reads_fixtures = key in ("client", "auth")
         shared = set(scenario.fixtures) if reads_fixtures else set()
 
         fixture_refs: set[str] = set()
@@ -326,8 +327,8 @@ def _scenario_template_diagnostics(scenario: Scenario, test_data: dict[str, Any]
             )
         if reads_fixtures:
             reasons = [
-                (undefined_refs & saved, "the client is built before any stage saves a value"),
-                (undefined_refs - saved, f"'{key}' reads the scenario's substitutions and the fixtures its \"fixtures\" list names"),
+                (undefined_refs & saved if key == "client" else set(), "the client is built before any stage saves a value"),
+                (undefined_refs - saved if key == "client" else undefined_refs, f"'{key}' reads the scenario's substitutions and the fixtures its \"fixtures\" list names"),
             ]
         else:
             reasons = [(undefined_refs, "resolved against only scenario substitutions, before any stage runs")]

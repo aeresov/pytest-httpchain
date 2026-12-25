@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from http import HTTPStatus
 from urllib.parse import unquote_to_bytes
 
+import httpx
 import msgpack
 import pytest
 from flask import Flask, Response, request
@@ -602,11 +603,20 @@ def api_root():
     ``"base_url": "{{ env('HTTPCHAIN_EXAMPLE_API_ROOT') }}"``. A scenario asks
     for this with ``usefixtures('api_root')`` in its marks, which sets the
     variable up before its first stage builds the client; class scope serves
-    all its stages from the one server.
+    all its stages from the one server, which knows no token of an earlier one's.
     """
     reset_server_state()
+    _tokens.clear()
     with _run_app() as url, _exported(API_ROOT_ENV, url):
         yield url
+
+
+@pytest.fixture(scope="class")
+def login_token(api_root):
+    """A token of the served app's ``/login``, as a suite's own login fixture
+    gets one: a new server knows none of the last one's."""
+    response = httpx.post(f"{api_root}/login", json={"username": "user", "password": "pass"})
+    return response.raise_for_status().json()["token"]
 
 
 # Scenario-level ``ssl`` is resolved once, before any fixture value can reach a

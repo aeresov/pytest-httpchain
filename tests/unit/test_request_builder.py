@@ -9,8 +9,10 @@ import inspect
 import json
 import re
 import ssl
+import sys
 import threading
 import time
+import types
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -640,6 +642,33 @@ class TestAuth:
             assert http.get("http://t/").request.headers["authorization"] == "Basic dTpw"
         with pytest.raises(UserFunctionError, match=re.escape(f"{self.RENDERED_NAME}, and calling it failed: ")):
             build_auth(UserFunctionName("httpx:BasicAuth"), UserFunctionName("{{ fn }}"))
+
+    @pytest.mark.parametrize("returned", ["s3cret-token", ("s3cret-token",), 7], ids=["token", "short-tuple", "number"])
+    @pytest.mark.parametrize("declared", ["login_functions:login", "{{ fn }}"], ids=["named-in-the-file", "named-by-a-template"])
+    def test_an_auth_function_returning_the_token(self, monkeypatch, returned, declared):
+        """httpx refused it in words that print it."""
+        module = types.ModuleType("login_functions")
+        module.login = lambda: returned
+        monkeypatch.setitem(sys.modules, "login_functions", module)
+        with pytest.raises(UserFunctionError) as excinfo:
+            build_auth(UserFunctionName("login_functions:login"), UserFunctionName(declared))
+        assert str(excinfo.value) == f"the auth function returned a {type(returned).__name__}; it must return a (username, password) tuple, an httpx.Auth or a callable"
+
+    @pytest.mark.parametrize(
+        ("returned", "authorization"),
+        [
+            pytest.param(None, None, id="none"),
+            pytest.param(httpx.USE_CLIENT_DEFAULT, "Basic dTpw", id="the-clients"),
+            pytest.param(("a", "b"), "Basic YTpi", id="tuple"),
+            pytest.param(lambda request: request, None, id="callable"),
+        ],
+    )
+    def test_what_a_requests_auth_function_may_return(self, monkeypatch, returned, authorization):
+        module = types.ModuleType("login_functions")
+        module.login = lambda: returned
+        monkeypatch.setitem(sys.modules, "login_functions", module)
+        [request], _ = self._wire([Request(url="http://t/", auth=UserFunctionName("login_functions:login"))], scenario_auth=self.BASIC)
+        assert request.headers.get("authorization") == authorization
 
     @pytest.mark.parametrize("declared", ["pytest:exit", "{{ fn }}"], ids=["named-in-the-file", "named-by-a-template"])
     def test_auth_function_calling_pytest_exit_stops_the_run(self, declared):
