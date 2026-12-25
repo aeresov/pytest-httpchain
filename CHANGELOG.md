@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.3] - 2026-12-25
+
 ### Fixed
 
 - Reports, failure messages and redacted HAR files showed a password that a server's validation error
@@ -16,10 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   class-validator and NestJS, yup, mongoose, FluentValidation, ASP.NET Core's `ModelState`,
   express-validator 6 and huma, and Symfony and Rust's validator crate, which put the value in
   `parameters` or `params`; also the value another is compared with, where a password's confirmation
-  differs from it (FluentValidation's `ComparisonValue`, Symfony's `{{ compared_value }}`). Connection messages follow, and `import har` and `import curl` write a
-  placeholder for such a value (`{"field": "password", "newValue": "..."}`). A count or a setting beside
-  such a name is hidden with it (`{"field": "password", "rule": "min", "value": 8}`): `!password` shows
-  it, with the passwords.
+  differs from it (FluentValidation's `ComparisonValue`, Symfony's `{{ compared_value }}`). Connection
+  messages follow, and `import har` and `import curl` write a placeholder for such a value
+  (`{"field": "password", "newValue": "..."}`). A count or a setting beside such a name is hidden with it
+  (`{"field": "password", "rule": "min", "value": 8}`): `!password` shows it, with the passwords.
 - The same body's messages that quote such a value hide it as well: ``Path `password` (`[REDACTED]`,
   length 9) is shorter than the minimum allowed length (12).`` in a mongoose error, and in those of joi,
   Valibot, yup and others. It is looked for in quotes and brackets, from 4 characters on. An error that
@@ -2421,7 +2423,8 @@ This release carries a test-suite and CI pass.
 - Configurable test file suffix (default: `http`)
 - Configurable `$ref` path traversal depth
 
-[Unreleased]: https://github.com/aeresov/pytest-httpchain/compare/v0.24.2...HEAD
+[Unreleased]: https://github.com/aeresov/pytest-httpchain/compare/v0.24.3...HEAD
+[0.24.3]: https://github.com/aeresov/pytest-httpchain/compare/v0.24.2...v0.24.3
 [0.24.2]: https://github.com/aeresov/pytest-httpchain/compare/v0.24.1...v0.24.2
 [0.24.1]: https://github.com/aeresov/pytest-httpchain/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/aeresov/pytest-httpchain/compare/v0.23.0...v0.24.0
