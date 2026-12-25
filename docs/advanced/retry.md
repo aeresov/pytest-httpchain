@@ -284,7 +284,10 @@ messages it had queued, or closed, if the stage closes it, and then the rerun fa
 stage says `open: true`. Where the plugin ends the scenario's class between attempts, every
 connection is closed, and the rerun opens its own; the scenario's first stage then initializes it
 again, too. `pytest-retry` always does, `flaky` after the scenario's last stage, and
-pytest-rerunfailures when that one failed on a fixture's teardown.
+pytest-rerunfailures when that one failed on a fixture's teardown. A
+[`client` or `auth` that reads a fixture](../usage/shared-login.md) then takes the fixture's new
+value: a server that came back on another port is found there, with the cookies the stages before
+were given.
 
 When you [pick a stage](../usage/scenarios.md#running-part-of-a-scenario) and one before it fails
 every rerun, the picked stage is reported as failed too, and is run again for nothing: each of its

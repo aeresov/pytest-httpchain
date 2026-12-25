@@ -507,11 +507,10 @@ Three schemes are built in:
 }
 ```
 
-The values may be templates. A scenario's `auth` resolves once, when its first stage runs, against
-the scenario substitutions only, like [`ssl` and `client`](scenarios.md#fixtures): the validator
-reports a fixture (`HTTPCHAIN016`) or an undefined name (`HTTPCHAIN017`) in it. A request's
-resolves with the rest of the request, for each stage and each iteration of a
-[parallel](../advanced/parallel.md) stage, so it can use a token an earlier stage saved:
+The values may be templates. A scenario's `auth` reads the scenario's `substitutions`, the fixtures
+its `fixtures` list names and the values stages save, so one login serves every stage: see
+[Shared Login and Base URL](shared-login.md). A request's `auth` resolves with the rest of the
+request, for each stage and each iteration of a [parallel](../advanced/parallel.md) stage:
 
 ```json
 {
@@ -538,8 +537,8 @@ resolves with the rest of the request, for each stage and each iteration of a
     [`client.headers`](scenarios.md#client-configuration) carry. Digest replaces it when it
     answers the server's challenge: a request with no challenge to answer yet goes out with the
     header the stage carries, and if the server accepts that, digest is not used.
--   A credential whose template renders to `null` fails the stage (for the scenario's `auth`, its
-    initialization), naming the field: `'request.auth.bearer' was declared as '{{ token }}' but
+-   A credential whose template renders to `null` fails the stage (for a scenario's `auth` that reads
+    only `substitutions`, the scenario's initialization), naming the field: `'request.auth.bearer' was declared as '{{ token }}' but
     rendered to None`. The request is not sent unauthenticated, nor with the scenario's
     credentials. A bearer token must not be empty either, and every value must be a string.
 -   A credential that fails validation is not quoted in the failure, and the report shows the
@@ -553,8 +552,7 @@ resolves with the rest of the request, for each stage and each iteration of a
     time. A failing stage's report labels its request `(after 1 auth exchange)`, and the HAR
     export has both requests.
 -   The whole `auth` may be one template, such as `"{{ creds }}"` over a `vars` object written as
-    `{"basic": {...}}`: it is the scheme it renders to. At scenario level, it resolves once, as
-    above. A string it renders is a user function's name, so a token goes in
+    `{"basic": {...}}`: it is the scheme it renders to. A string it renders is a user function's name, so a token goes in
     `{"bearer": "{{ token }}"}`: `"auth": "{{ token }}"` fails. So do credentials rendered as one
     `"user:password"` string, which has the shape of a name and fails to import as one. Neither
     failure quotes the string: a user function name that a template in `auth` rendered is never
@@ -622,6 +620,10 @@ def special_auth(role: str) -> httpx.Auth:
     # Custom auth logic based on role
     return httpx.BasicAuth(role, "secret")
 ```
+
+What the function returns is an `httpx.Auth`, a `(username, password)` tuple, or a callable that
+takes the request and returns it. Anything else, such as the bare token, fails the stage; give a
+token as `{"bearer": "..."}`. `None` sends no login.
 
 The `kwargs` values may be templates, resolved as the built-ins' are, and so may the name, which a
 failure to import then does not show (it may be a credential, see above). An object is a user

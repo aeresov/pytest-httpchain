@@ -1583,7 +1583,8 @@ class Scenario(Marked, Fixtured, Descripted):
     fixtures: list[str] = Field(default_factory=list, description="pytest fixtures available to all stages")
     auth: ScenarioAuth | None = Field(
         default=None,
-        description="Authentication for every request: basic, digest or bearer, or a user function for a custom scheme.",
+        description="Authentication for every request that sets none of its own: basic, digest or bearer, or a user function for a custom scheme. "
+        "Its templates read the scenario's substitutions and fixtures, and the values stages save.",
     )
     ssl: SSLConfig = Field(
         default_factory=SSLConfig,
@@ -1591,7 +1592,8 @@ class Scenario(Marked, Fixtured, Descripted):
     )
     client: ClientConfig = Field(
         default_factory=ClientConfig,
-        description="The shared HTTP client: base URL, default headers and query parameters, timeout, redirects, proxy, HTTP/2 and connection pool.",
+        description="The shared HTTP client: base URL, default headers and query parameters, timeout, redirects, proxy, HTTP/2 and connection pool. "
+        "Its templates read the scenario's substitutions and fixtures.",
     )
     connections: dict[VariableName, ConnectionConfig] = Field(
         default_factory=dict,

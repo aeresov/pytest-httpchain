@@ -711,7 +711,8 @@ In a request, that fails the stage before the request is sent; in a verify or
 save step, once the response is in, and
 [`retry`](../advanced/retry.md#which-failures-are-retried) makes no further
 attempt. At scenario level (`substitutions`, `client`, `ssl`, `auth`) it fails
-the scenario's initialization, whether or not a stage reads the variable; where
+the scenario's initialization, whether or not a stage reads the variable (an
+`auth` that reads a fixture or a saved value fails the stages that send it); where
 a stage's templated `parametrize` has the substitutions render at collection, it
 fails the file's collection (see
 [Resolution Phases](../advanced/context-layering.md#resolution-phases)).

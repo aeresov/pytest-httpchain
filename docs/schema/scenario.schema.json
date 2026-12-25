@@ -4351,7 +4351,7 @@
         }
       ],
       "title": "Auth",
-      "description": "Authentication for every request: basic, digest or bearer, or a user function for a custom scheme."
+      "description": "Authentication for every request that sets none of its own: basic, digest or bearer, or a user function for a custom scheme. Its templates read the scenario's substitutions and fixtures, and the values stages save."
     },
     "ssl": {
       "anyOf": [
@@ -4375,7 +4375,7 @@
         }
       ],
       "title": "client",
-      "description": "The shared HTTP client: base URL, default headers and query parameters, timeout, redirects, proxy, HTTP/2 and connection pool."
+      "description": "The shared HTTP client: base URL, default headers and query parameters, timeout, redirects, proxy, HTTP/2 and connection pool. Its templates read the scenario's substitutions and fixtures."
     },
     "connections": {
       "anyOf": [

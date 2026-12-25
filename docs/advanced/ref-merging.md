@@ -399,7 +399,8 @@ A fragment file may carry its own top-level `$schema` key for editor support —
 ```
 
 The [`client` block](../usage/scenarios.md#client-configuration) gives every stage the base URL,
-headers and timeout, so the stages spell out only their own path. A value a stage takes from a
+headers and timeout, so the stages spell out only their own path. The address and the login can also
+come from a fixture or a login stage: see [Shared Login and Base URL](../usage/shared-login.md). A value a stage takes from a
 reference counts as the stage's own: a request fragment `$include`d with `"timeout": 30` keeps 30
 seconds whatever `client.timeout` says.
 

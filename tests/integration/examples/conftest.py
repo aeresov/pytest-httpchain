@@ -597,13 +597,12 @@ def api_root():
     """The app served for a whole scenario, its URL exported as
     ``HTTPCHAIN_EXAMPLE_API_ROOT``.
 
-    A scenario's ``client`` block resolves once, against scenario substitutions
-    only, never a fixture (HTTPCHAIN016), so a base URL comes from the scenario
-    or from the environment, as a real suite's would:
-    ``"base_url": "{{ env('HTTPCHAIN_EXAMPLE_API_ROOT') }}"``. A scenario asks
-    for this with ``usefixtures('api_root')`` in its marks, which sets the
-    variable up before its first stage builds the client; class scope serves
-    all its stages from the one server, which knows no token of an earlier one's.
+    A scenario takes its base URL from the environment, as one against a server
+    already running does: ``"base_url": "{{ env('HTTPCHAIN_EXAMPLE_API_ROOT') }}"``,
+    with ``usefixtures('api_root')`` in its marks, which sets the variable up
+    before the first stage builds the client. One that lists the fixture in its
+    ``fixtures`` reads ``{{ api_root }}`` instead. Class scope serves all its
+    stages from the one server, which knows no token of an earlier one's.
     """
     reset_server_state()
     _tokens.clear()
@@ -619,8 +618,7 @@ def login_token(api_root):
     return response.raise_for_status().json()["token"]
 
 
-# Scenario-level ``ssl`` is resolved once, before any fixture value can reach a
-# template (a scenario-level template referencing a fixture is HTTPCHAIN017), so
+# Scenario-level ``ssl`` is resolved once and reads no fixture (HTTPCHAIN016), so
 # a scenario cannot interpolate a fixture-provided certificate path. The TLS
 # fixtures below instead drop their throwaway PEMs under these fixed names in
 # the CWD — which under pytester is the scenario file's own directory — and
