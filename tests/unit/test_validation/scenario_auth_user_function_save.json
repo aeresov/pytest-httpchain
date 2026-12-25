@@ -1,0 +1,41 @@
+{
+    "auth": {
+        "bearer": "{{ token }}"
+    },
+    "stages": [
+        {
+            "name": "login",
+            "request": {
+                "url": "https://api.example.com/login",
+                "auth": false
+            },
+            "response": [
+                {
+                    "verify": {
+                        "status": 200
+                    }
+                },
+                {
+                    "save": {
+                        "user_functions": [
+                            "auth_helpers:save_token"
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "name": "me",
+            "request": {
+                "url": "https://api.example.com/me"
+            },
+            "response": [
+                {
+                    "verify": {
+                        "status": 200
+                    }
+                }
+            ]
+        }
+    ]
+}

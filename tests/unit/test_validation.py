@@ -358,7 +358,24 @@ DIAGNOSED = [
     # So does `auth`.
     ("scenario_auth_fixture.json", []),
     ("scenario_auth_stage_fixture.json", [(C.FIXTURE_IN_SCENARIO_TEMPLATE, "auth", r"'auth' templates: \['token'\].*list it in the scenario's fixtures")]),
-    ("scenario_auth_template_undefined.json", [(C.SCENARIO_UNDEFINED_VAR, "auth", r"'auth' templates: \['token'\]")]),
+    # And what stages save, judged for each stage that sends it.
+    ("scenario_auth_saved_value.json", []),
+    ("scenario_auth_variable_and_save.json", []),
+    ("scenario_auth_login_inherits.json", [(C.FORWARD_REF, "auth", r"stage 'login' sends it before 'token' is saved \(saved in stage 'login'\).*\"auth\": false")]),
+    ("scenario_auth_sent_early.json", [(C.FORWARD_REF, "auth", r"stages 'a', 'b' send it before 'token' is saved \(saved in stage 'login'\)")]),
+    ("scenario_auth_skippable_login.json", [(C.UNDEFINED_VAR, "auth", r"which only stage 'login' saves, and it has skip_if: when it skips")]),
+    ("scenario_auth_user_function_save.json", [(C.UNDEFINED_VAR, "auth", r"'token'.*a user function's save may define it")]),
+    ("scenario_auth_stage_fixture_and_function_save.json", [(C.FIXTURE_IN_SCENARIO_TEMPLATE, "auth", r"'token'.*list it in the scenario's fixtures")]),
+    (
+        "scenario_auth_template_undefined.json",
+        [
+            (
+                C.SCENARIO_UNDEFINED_VAR,
+                "auth",
+                r"'auth' templates: \['token'\] \('auth' reads the scenario's substitutions, the fixtures its \"fixtures\" list names and the values stages save\)",
+            )
+        ],
+    ),
     ("request_auth_forward_reference.json", [(C.FORWARD_REF, "stages[0].request", r"'token' is referenced before it is saved \(saved in stage 'login'\)")]),
     # Nothing to turn off at scenario level: the message says where it belongs.
     ("scenario_auth_false.json", [(C.SCHEMA, "auth", "false turns the scenario's auth off for one stage, so it belongs in a stage's request")]),

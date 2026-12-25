@@ -156,3 +156,11 @@ def test_a_whole_chain_is_not_analysed(monkeypatch):
     """A run that picks whole scenarios pays nothing for it."""
     monkeypatch.setattr(completion, "analyze_dataflow", None)
     assert complete(ORDERS, {0, 1, 2, 3}) == Completion()
+
+
+def test_a_stage_that_sends_the_scenarios_auth_reads_what_it_does():
+    """Without the login, it would fail and stop the chain before the pick."""
+    login = _stage("login", saves="token")
+    login["request"] = {**login["request"], "auth": False}
+    raw = {"auth": {"bearer": "{{ token }}"}, "stages": [login, _stage("seed"), _stage("read")]}
+    assert complete(raw, {2}, out=(0,)).left_out == {0: "left out by X", 1: "left out: it reads token, which only left-out stages save"}

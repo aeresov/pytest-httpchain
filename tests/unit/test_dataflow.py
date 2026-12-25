@@ -340,3 +340,29 @@ def test_connection_edges_run_from_each_possible_opener():
         {"opener": 0, "user": 2, "connection": "dev"},
         {"opener": 1, "user": 2, "connection": "dev"},
     ]
+
+
+@pytest.mark.parametrize(
+    ("top", "consumed"),
+    [
+        pytest.param({"auth": {"bearer": "{{ token }}"}}, ["token"], id="saved"),
+        pytest.param({"auth": {"bearer": "{{ token }}"}, "substitutions": [{"vars": {"token": "fixed"}}]}, [], id="variable-of-the-name"),
+        # As in every other template: it reads the save if there is one.
+        pytest.param({"auth": {"bearer": "{{ get('token', 'anon') }}"}}, [], id="read-by-get"),
+        # The built-in, whatever is saved under its name.
+        pytest.param({"auth": {"bearer": "{{ sorted(['b', 'a'], key=len)[0] }}"}}, [], id="built-in"),
+    ],
+)
+def test_the_scenarios_auth_is_consumed_by_the_stages_that_send_it(top, consumed):
+    """Not by one that sends none, or its own, or no request at all."""
+    url = "https://x.test/"
+    stages = [
+        _producer("login", token="t", len="n") | {"request": {"url": url, "auth": False}},
+        _stage("me"),
+        _stage("public", request={"url": url, "auth": False}),
+        _stage("own", request={"url": url, "auth": {"bearer": "x"}}),
+        _connection("device", open=True),
+    ]
+    flow = analyze_dataflow(*_scenario(stages, connections={"dev": {"adapter": "m:A"}}, **top))
+    assert [stage.consumes for stage in flow.stages] == [[], consumed, [], [], []]
+    assert _edges(flow) == ([{"producer": 0, "consumer": 1, "vars": consumed}] if consumed else [])

@@ -1,5 +1,6 @@
-"""A scenario's ``client`` and ``auth`` reading the scenario's fixtures: one
-address and one login for all its stages, given once.
+"""A scenario's ``client`` and ``auth`` reading the scenario's fixtures, and its
+``auth`` what a login stage saved: one address and one login for all its
+stages, given once.
 
 What a name in them means is pinned in tests/unit/test_scoping.py; here
 the values meet real fixtures: their scopes, params and teardown.
@@ -10,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from tests.integration.helpers import HAR_ARGS, har_entries, stage
+from tests.integration.helpers import HAR_ARGS, har_entries, outcomes, stage
 
 
 def at(name: str, path: str = "/ok", *, response: list[Any] | None = None, **fields: Any) -> dict[str, Any]:
@@ -261,3 +262,158 @@ def test_a_rerun_logs_in_again(run_scenario):
         args=("--reruns", "1"),
     )
     assert result.parseoutcomes() == {"passed": 3, "rerun": 1}
+
+
+def test_a_login_stage_in_a_shared_file(run_scenario):
+    """Each file that shares it logs in once."""
+    result = run_scenario("shared_login/test_profile.http.json", "shared_login/login.json", "shared_login/test_public.http.json", args="-v")
+    result.assert_outcomes(passed=7)
+    assert result.stdout.str().count("- login PASSED") == 2
+
+
+def sharing_a_login(*stages: dict[str, Any], **fields: Any) -> dict[str, Any]:
+    """A scenario of ``stages`` whose ``auth`` is the ``token`` one saves."""
+    return {"fixtures": ["api_root"], "client": {"base_url": "{{ api_root }}"}, "auth": {"bearer": "{{ token }}"}, "stages": list(stages), **fields}
+
+
+def saving(name: str, token: str, **fields: Any) -> dict[str, Any]:
+    """A stage that logs in without a round trip: it saves ``token``."""
+    return at(name, response=[{"verify": {"status": 200}}, {"save": {"substitutions": [{"vars": {"token": token}}]}}]) | {"request": {"url": "/ok", "auth": False}} | fields
+
+
+def sends(name: str, authorization: str, **fields: Any) -> dict[str, Any]:
+    """A stage that checks the login it sent."""
+    return at(name, "/headers", response=received(Authorization=authorization), **fields)
+
+
+def test_the_auth_follows_the_newest_save(run_scenario):
+    again = saving("again", "{{ t }}", parametrize=[{"individual": {"t": ["two", "three"]}}])
+    result = run_scenario(sharing_a_login(saving("login", "one"), sends("first", "Bearer one"), again, sends("then", "Bearer three")))
+    result.assert_outcomes(passed=5)
+
+
+def test_the_auth_follows_an_object_saved_again(pytester, run_scenario):
+    """The same object, with new contents: no comparison of values tells."""
+    pytester.makepyfile(
+        sessions="""
+        session = {"token": ""}
+
+        def log_in(response):
+            session["token"] += "x"
+            return {"session": session}
+        """
+    )
+
+    def login(name: str) -> dict[str, Any]:
+        return saving(name, "") | {"response": [{"verify": {"status": 200}}, {"save": {"user_functions": ["sessions:log_in"]}}]}
+
+    stages = [login("login"), sends("first", "Bearer x"), login("again"), sends("then", "Bearer xx")]
+    result = run_scenario(sharing_a_login(*stages, auth={"bearer": "{{ session['token'] }}"}))
+    result.assert_outcomes(passed=4)
+
+
+def test_the_auth_follows_a_rerun_of_the_login(pytester, run_scenario):
+    """Its first attempt had saved a token, and failed after that."""
+    pytester.makepyfile(
+        tokens="""
+        issued = []
+
+        def issue():
+            issued.append(1)
+            return f"t{len(issued)}"
+        """
+    )
+    login = saving("login", "{{ issue() }}", substitutions=[{"functions": {"issue": "tokens:issue"}}], fixtures=["fixture_teardown_error_once"])
+    result = run_scenario(sharing_a_login(login, sends("me", "Bearer t2")), args=("--reruns", "1"))
+    assert result.parseoutcomes() == {"passed": 3, "rerun": 1}
+
+
+def test_a_variable_keeps_its_value(run_scenario):
+    """A stage saving the name has never changed the scenario's auth."""
+    scenario = sharing_a_login(sends("before", "Bearer fixed"), saving("login", "saved"), sends("after", "Bearer fixed"), substitutions=[{"vars": {"token": "fixed"}}])
+    run_scenario(scenario).assert_outcomes(passed=3)
+
+
+def test_a_stages_own_names_do_not_change_the_login(run_scenario, own_fixtures):
+    """They are the stage's. Nor do they count as fixtures the auth reads,
+    which must outlive the stage: a parameter's scope is a function's."""
+    args = own_fixtures("""
+        @pytest.fixture
+        def token():
+            return "own"
+    """)
+    result = run_scenario(
+        sharing_a_login(
+            saving("login", "saved"),
+            sends("substitution", "Bearer saved", substitutions=[{"vars": {"token": "own"}}]),
+            sends("parameter", "Bearer saved", parametrize=[{"individual": {"token": ["own"]}}]),
+            sends("fixture", "Bearer saved", fixtures=["token"]),
+            at("again", "/headers", response=received(Authorization="Bearer own"), substitutions=[{"vars": {"token": "own"}}])
+            | {"request": {"url": "/headers", "auth": {"bearer": "{{ token }}"}}},
+        ),
+        args=args,
+    )
+    result.assert_outcomes(passed=5)
+
+
+@pytest.mark.parametrize("own", ["parametrize", "fixtures"])
+def test_the_first_stage_to_send_the_login_has_a_name_of_its_own(run_scenario, own_fixtures, own):
+    """It builds the login, which the stages after it send too."""
+    args = own_fixtures("""
+        @pytest.fixture
+        def token():
+            return "own"
+    """)
+    name = {"parametrize": [{"individual": {"token": ["own"]}}]} if own == "parametrize" else {"fixtures": ["token"]}
+    result = run_scenario(sharing_a_login(saving("login", "saved"), sends("first", "Bearer saved", **name), sends("then", "Bearer saved")), args=args)
+    result.assert_outcomes(passed=3)
+
+
+def test_a_default_until_the_login(run_scenario):
+    stages = [sends("before", "Bearer anon"), saving("login", "saved"), sends("after", "Bearer saved")]
+    run_scenario(sharing_a_login(*stages, auth={"bearer": "{{ get('token', 'anon') }}"})).assert_outcomes(passed=3)
+
+
+NOT_SAVED = (
+    "Stage '{}': the scenario's auth reads 'token', which no stage has saved yet, so nothing was sent. A stage that needs no login, such as the one that logs in, "
+    'sets "auth": false in its request'
+)
+
+
+def test_a_login_that_sends_the_auth_itself(run_scenario, har_dir):
+    login = at("login", response=[{"verify": {"status": 200}}, {"save": {"jmespath": {"token": "token"}}}], request={"url": "/login", "method": "POST"})
+    result = run_scenario(sharing_a_login(login, at("me", "/me")), args=HAR_ARGS)
+    result.assert_outcomes(failed=1, skipped=1)
+    assert NOT_SAVED.format("login") in result.stdout.str()
+    assert not list(har_dir.glob("*.har"))
+
+
+def test_a_failed_login(run_scenario):
+    """Its failure is the one to read: what comes after sends no request
+    without the login."""
+    login = {"url": "/login", "method": "POST", "auth": False, "body": {"json": {"username": "user", "password": "wrong"}}}
+    result = run_scenario(
+        sharing_a_login(
+            at("login", response=[{"verify": {"status": 200}}, {"save": {"jmespath": {"token": "token"}}}], request=login),
+            at("me", "/me"),
+            at("public_cleanup", request={"url": "/ok", "auth": False}, always_run=True),
+            at("cleanup", always_run=True),
+        ),
+        args="-v",
+    )
+    assert outcomes(result) == ["login FAILED", "me SKIPPED", "public_cleanup PASSED", "cleanup FAILED"]
+    assert NOT_SAVED.format("cleanup") in result.stdout.str()
+
+
+def test_picking_a_stage_runs_its_login(run_scenario):
+    result = run_scenario(sharing_a_login(saving("login", "one"), sends("me", "Bearer one"), at("other")), args=("-v", "-k", "me"))
+    assert outcomes(result) == ["login PASSED", "me PASSED"]
+
+
+def test_a_cleanup_brought_back_without_its_login_skips(run_scenario):
+    """An added stage that lacks a value skips, as for one its own templates
+    read: the login failed, and is what the run reports."""
+    login = saving("login", "x", response=[{"verify": {"status": 500}}, {"save": {"substitutions": [{"vars": {"token": "x"}}]}}])
+    result = run_scenario(sharing_a_login(login, at("me"), at("cleanup", always_run=True)), args=("-v", "-rs", "-k", "me"))
+    assert outcomes(result) == ["login FAILED", "me FAILED", "cleanup SKIPPED"]
+    result.stdout.fnmatch_lines(["*Cleanup skipped: token was never saved*"])

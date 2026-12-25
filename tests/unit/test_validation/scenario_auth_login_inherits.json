@@ -1,0 +1,40 @@
+{
+    "auth": {
+        "bearer": "{{ token }}"
+    },
+    "stages": [
+        {
+            "name": "login",
+            "request": {
+                "url": "https://api.example.com/login"
+            },
+            "response": [
+                {
+                    "verify": {
+                        "status": 200
+                    }
+                },
+                {
+                    "save": {
+                        "jmespath": {
+                            "token": "token"
+                        }
+                    }
+                }
+            ]
+        },
+        {
+            "name": "me",
+            "request": {
+                "url": "https://api.example.com/me"
+            },
+            "response": [
+                {
+                    "verify": {
+                        "status": 200
+                    }
+                }
+            ]
+        }
+    ]
+}
