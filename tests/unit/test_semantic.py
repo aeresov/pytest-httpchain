@@ -99,6 +99,15 @@ def test_scenario_level_call_of_a_builtin_named_definition_is_a_warning(stages, 
     assert diags[0].message.startswith(f"Scenario-level 'substitutions' {message}"), diags[0].message
 
 
+def test_client_calls_the_builtin_a_scenario_fixture_is_named_as():
+    """The client reads the scenario's fixtures, but a call under a built-in's
+    name stays the built-in's, so that no fixture changes what a scenario
+    calling ``uuid4()`` there has always sent."""
+    diags = _check([_STAGE], fixtures=["uuid4"], client={"headers": {"X-Id": "{{ uuid4() }}"}})
+    assert [(d.code, d.location) for d in diags] == [(C.BUILTIN_STANDS_IN, "client")]
+    assert "there a function under a built-in's name is the built-in, unless the scenario's substitutions define it" in diags[0].message
+
+
 @pytest.mark.parametrize(
     ("substitutions", "code", "message"),
     [

@@ -261,8 +261,9 @@ def _stand_in_diagnostic(where: str, names: AbstractSet[str], location: str, *, 
 
 def _scenario_template_diagnostics(scenario: Scenario, test_data: dict[str, Any], fixtures: set[str], scenario_sub_names: set[str], defined: DefinedNames) -> Iterator[Diagnostic]:
     """HTTPCHAIN016/017/036: scenario-level templates resolve against only the
-    scenario substitutions, so a fixture (016) or undefined (017) reference
-    there is a crash at scenario initialization (at collection, for the
+    scenario substitutions, and ``client`` against the scenario's own fixtures
+    too, so a fixture out of its reach (016) or an undefined name (017) there
+    is a crash at scenario initialization (at collection, for the
     ``substitutions`` of a scenario that resolves them there,
     `_scenario_level_fails`), or for a read of a built-in's name the built-in
     function in the value.
@@ -275,14 +276,19 @@ def _scenario_template_diagnostics(scenario: Scenario, test_data: dict[str, Any]
 
     A built-in's name the scenario defines too, called or passed as a function
     (036), is the exception: out of that definition's scope the built-in runs
-    in its place, which is no crash, so it is a warning.
+    in its place, which is no crash, so it is a warning. So it does in
+    ``client`` for a fixture of that name, in its reach or not: only the names
+    it reads are taken from the fixtures (`scoping.shared_reads`).
     """
+    saved = extract_saved_variables(scenario)
     for key in SCENARIO_TEMPLATE_FIELDS:
         if key == "substitutions":
             templates_and_scopes = list(substitution_step_templates(test_data.get(key)))
         else:
             templates_and_scopes = [(test_data.get(key), frozenset(scenario_sub_names))]
         fails = _scenario_level_fails(scenario, key)
+        reads_fixtures = key == "client"
+        shared = set(scenario.fixtures) if reads_fixtures else set()
 
         fixture_refs: set[str] = set()
         forward_refs: set[str] = set()
@@ -290,17 +296,20 @@ def _scenario_template_diagnostics(scenario: Scenario, test_data: dict[str, Any]
         stand_ins: set[str] = set()
         for templates, in_scope in templates_and_scopes:
             entry_refs, entry_stand_ins = _template_refs(templates, defined)
-            fixture_refs |= entry_refs & fixtures
+            fixture_refs |= entry_refs & (fixtures - shared)
             unavailable = entry_refs - fixtures - in_scope
             forward_refs |= unavailable & scenario_sub_names
             undefined_refs |= unavailable - scenario_sub_names
             stand_ins |= entry_stand_ins - in_scope
 
         if fixture_refs:
+            why = "the scenario-level context never includes fixture values"
+            if reads_fixtures:
+                them = "it" if len(fixture_refs) == 1 else "them"
+                why = f"only some stages request {them}, and '{key}' is every stage's: list {them} in the scenario's fixtures"
             yield diag(
                 DiagnosticCode.FIXTURE_IN_SCENARIO_TEMPLATE,
-                f"Fixtures referenced in scenario-level '{key}' templates: {sorted(fixture_refs)} (the scenario-level context never includes fixture values"
-                f"{_builtin_fallback(fixture_refs, fails=fails)})",
+                f"Fixtures referenced in scenario-level '{key}' templates: {sorted(fixture_refs)} ({why}{_builtin_fallback(fixture_refs, fails=fails)})",
                 location=key,
             )
         if forward_refs:
@@ -315,16 +324,25 @@ def _scenario_template_diagnostics(scenario: Scenario, test_data: dict[str, Any]
                 f"(steps resolve strictly in order{crash}{_builtin_fallback(forward_refs, fails=fails)})",
                 location=key,
             )
-        if undefined_refs:
-            yield diag(
-                DiagnosticCode.SCENARIO_UNDEFINED_VAR,
-                f"Undefined variable(s) in scenario-level '{key}' templates: {sorted(undefined_refs)} (resolved against only scenario substitutions, before any stage runs"
-                f"{_builtin_fallback(undefined_refs, fails=fails)})",
-                location=key,
-            )
+        if reads_fixtures:
+            reasons = [
+                (undefined_refs & saved, "the client is built before any stage saves a value"),
+                (undefined_refs - saved, f"'{key}' reads the scenario's substitutions and the fixtures its \"fixtures\" list names"),
+            ]
+        else:
+            reasons = [(undefined_refs, "resolved against only scenario substitutions, before any stage runs")]
+        for names, why in reasons:
+            if names:
+                yield diag(
+                    DiagnosticCode.SCENARIO_UNDEFINED_VAR,
+                    f"Undefined variable(s) in scenario-level '{key}' templates: {sorted(names)} ({why}{_builtin_fallback(names, fails=fails)})",
+                    location=key,
+                )
         if stand_ins:
             seen = "a scenario-level substitution step sees only the steps before it" if key == "substitutions" else "scenario-level templates see only scenario substitutions"
             note = f" ({seen}: no fixture, and nothing a stage defines)"
+            if reads_fixtures:
+                note = " (there a function under a built-in's name is the built-in, unless the scenario's substitutions define it)"
             yield _stand_in_diagnostic(f"Scenario-level '{key}'", stand_ins, key, scope_note=note)
 
 

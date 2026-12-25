@@ -15,7 +15,7 @@ from urllib.parse import parse_qsl
 import httpx
 
 from pytest_httpchain.importers import scenario_text
-from pytest_httpchain.request_builder import build_client_kwargs, build_request_kwargs
+from pytest_httpchain.request_builder import build_auth, build_client_kwargs, build_request_kwargs
 from pytest_httpchain.templates import walk
 from pytest_httpchain.utils import process_substitutions
 from pytest_httpchain.validation import load_scenario
@@ -38,12 +38,13 @@ def sent_requests(scenario: dict[str, Any], scenario_dir: Path | None = None) ->
     """The requests ``scenario``'s stages send, in order, built as the
     carrier builds them from the file an import writes (loaded as
     collection loads it, its substitutions, client, auth and each stage's
-    request rendered, then `build_client_kwargs` and `build_request_kwargs`)
+    request rendered, then `build_auth`, `build_client_kwargs` and
+    `build_request_kwargs`)
     and caught by a transport that answers each with a 200."""
     model = load_written(scenario, scenario_dir)
     context = process_substitutions(model.substitutions)
     client_config = walk(model.client, context)
-    auth = walk(model.auth, context) if model.auth is not None else None
+    auth = build_auth(walk(model.auth, context)) if model.auth is not None else None
     sent: list[httpx.Request] = []
 
     def record(request: httpx.Request) -> httpx.Response:

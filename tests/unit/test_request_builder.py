@@ -416,7 +416,8 @@ class TestAuth:
         built with the scenario's ``scenario_auth``, and their responses."""
         sent = []
         transport = _Transport(lambda request: sent.append(request) or respond(request))
-        with httpx.Client(**build_client_kwargs(ClientConfig(), SSLConfig(), scenario_auth, None), transport=transport) as http:
+        auth = build_auth(scenario_auth) if scenario_auth is not None else None
+        with httpx.Client(**build_client_kwargs(ClientConfig(), SSLConfig(), auth, None), transport=transport) as http:
             responses = [http.request(**build_request_kwargs(request)) for request in requests]
         return sent, responses
 
@@ -487,7 +488,9 @@ class TestAuth:
         monkeypatch.setattr(httpx.DigestAuth, "_get_client_nonce", slow_client_nonce)
         sent = []
         transport = _Transport(lambda request: sent.append(request) or _digest_server(request))
-        with httpx.Client(**build_client_kwargs(ClientConfig(), SSLConfig(), DigestAuth(digest=AuthCredentials(username="u", password="p")), None), transport=transport) as http:
+        with httpx.Client(
+            **build_client_kwargs(ClientConfig(), SSLConfig(), build_auth(DigestAuth(digest=AuthCredentials(username="u", password="p"))), None), transport=transport
+        ) as http:
             http.get("http://t/")  # Challenged: from here on, answered up front.
             with ThreadPoolExecutor(max_workers=8) as pool:
                 statuses = list(pool.map(lambda _: http.get("http://t/").status_code, range(8)))
@@ -524,7 +527,9 @@ class TestAuth:
             return _digest_server(request)
 
         transport = _Transport(lambda request: sent.append(request) or respond(request))
-        with httpx.Client(**build_client_kwargs(ClientConfig(), SSLConfig(), DigestAuth(digest=AuthCredentials(username="u", password="p")), None), transport=transport) as http:
+        with httpx.Client(
+            **build_client_kwargs(ClientConfig(), SSLConfig(), build_auth(DigestAuth(digest=AuthCredentials(username="u", password="p"))), None), transport=transport
+        ) as http:
             with ThreadPoolExecutor(max_workers=8) as pool:
                 statuses = list(pool.map(lambda _: http.get("http://t/").status_code, range(8)))
         assert statuses == [200] * 8
@@ -618,7 +623,7 @@ class TestAuth:
         auth = Request.model_validate({"url": "http://t/", "auth": rendered}).auth
         if level == "scenario":
             with pytest.raises(UserFunctionError) as excinfo:
-                build_client_kwargs(ClientConfig(), SSLConfig(), auth, None, declared_auth=declared)
+                build_auth(auth, declared)
         else:
             with pytest.raises(RequestError) as excinfo:
                 build_request_kwargs(Request(url="http://t/", auth=auth), declared_auth=declared)
@@ -630,7 +635,7 @@ class TestAuth:
         called as any other; a failure calling it does not name it either."""
         declared = UserFunctionKwargs.model_validate({"name": "{{ fn }}", "kwargs": {"username": "u", "password": "p"}})
         auth = UserFunctionKwargs.model_validate({"name": "httpx:BasicAuth", "kwargs": {"username": "u", "password": "p"}})
-        client_kwargs = build_client_kwargs(ClientConfig(), SSLConfig(), auth, None, declared_auth=declared)
+        client_kwargs = build_client_kwargs(ClientConfig(), SSLConfig(), build_auth(auth, declared), None)
         with httpx.Client(**client_kwargs, transport=_Transport(lambda request: httpx.Response(200))) as http:
             assert http.get("http://t/").request.headers["authorization"] == "Basic dTpw"
         with pytest.raises(UserFunctionError, match=re.escape(f"{self.RENDERED_NAME}, and calling it failed: ")):
