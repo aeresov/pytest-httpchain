@@ -101,6 +101,91 @@ def test_off_command_shows_every_value(run_scenario, pytester, name, path, body,
     assert ("s3cret" in (pytester.path / "report.xml").read_text()) is (name in _QUOTED_BY_THE_CHECK)
 
 
+_GIVES_UP = """
+import sys
+import pytest
+
+@pytest.fixture(scope="session")
+def token():
+    return "s3cret-token"
+
+@pytest.fixture
+def refuse(token):
+    return lambda: pytest.fail("refused")
+
+def check(response):
+    pytest.fail("refused")
+
+def log_in():
+    pytest.fail("refused")
+
+def leave():
+    sys.exit("refused")
+"""
+
+
+@pytest.mark.parametrize("args", [(), ("--tb=long", "-l")], ids=["default", "long-with-locals"])
+@pytest.mark.parametrize(
+    ("name", "scenario", "fields"),
+    named(
+        ("verify", {}, {"response": [{"verify": {"user_functions": ["gives_up:check"]}}]}),
+        ("save", {}, {"response": [{"save": {"user_functions": ["gives_up:check"]}}]}),
+        ("parallel", {}, {"response": [{"verify": {"user_functions": ["gives_up:check"]}}], "parallel": {"repeat": 2}}),
+        ("request_auth", {}, {"request": {"auth": "gives_up:log_in"}}),
+        ("scenario_auth", {"auth": "gives_up:log_in"}, {}),
+        ("scenario_auth_of_a_fixture", {"fixtures": ["token", "refuse"], "auth": {"bearer": "{{ token + refuse() }}"}}, {}),
+        ("factory_fixture", {}, {"request": {"headers": {"X-Token": "{{ refuse() }}"}}}),
+        ("template_function", {"substitutions": [{"functions": {"log_in": "gives_up:log_in"}}]}, {"request": {"headers": {"X-Token": "{{ log_in() }}"}}}),
+        ("exit", {}, {"request": {"auth": "gives_up:leave"}}),
+    ),
+)
+def test_a_function_that_gives_up_shows_no_fixture(run_scenario, pytester, name, scenario, fields, args):
+    """pytest prints the function that called pytest.fail(), and what called
+    it with the arguments it had: the plugin's own functions, which hold every
+    fixture of the stage. They are left out, the user's stay."""
+    if "auth" in scenario and "refuse()" in str(scenario["auth"]):
+        # A fixture the auth reads is the scenario's, of its scope.
+        pytester.makepyfile(gives_up=_GIVES_UP.replace("@pytest.fixture\n", '@pytest.fixture(scope="session")\n'))
+    else:
+        pytester.makepyfile(gives_up=_GIVES_UP)
+    pytester.syspathinsert()
+    declared = stage(name, "/ok", request=fields.get("request"), **{key: value for key, value in fields.items() if key != "request"})
+    declared["fixtures"] = [*declared["fixtures"], "token", "refuse"]
+    result = run_scenario({"stages": [declared], **scenario}, args=("-p", "gives_up", "--junitxml=report.xml", *args))
+
+    result.assert_outcomes(failed=1)
+    output = result.stdout.str()
+    assert "refused" in output
+    assert "gives_up.py:" in output
+    assert [line for line in (output + (pytester.path / "report.xml").read_text()).splitlines() if "s3cret" in line] == []
+
+
+@pytest.mark.parametrize(
+    ("name", "error", "args"),
+    named(
+        ("mistake_in_the_plugin", "RuntimeError('broken')", ()),
+        ("full_trace", "pytest.fail.Exception('broken')", ("--full-trace",)),
+    ),
+)
+def test_the_plugins_functions_are_shown_where_they_matter(run_scenario, pytester, name, error, args):
+    pytester.makepyfile(
+        breaks=f"""
+        import pytest
+        from pytest_httpchain.carrier import Carrier
+
+        @pytest.fixture(autouse=True)
+        def broken(monkeypatch):
+            def settle(*args):
+                raise {error}
+            monkeypatch.setattr(Carrier, "_settle_iterations", settle)
+        """
+    )
+    pytester.syspathinsert()
+    result = run_scenario({"stages": [stage(name)]}, args=("-p", "breaks", *args))
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(["*carrier.py:*", "*breaks.py:*"])
+
+
 @pytest.mark.slow
 def test_rejected_header_value_is_redacted_in_the_failure_message(run_scenario):
     """h11 refuses a header value ending in a newline (a token read from a

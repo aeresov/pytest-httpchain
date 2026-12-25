@@ -6,6 +6,7 @@ What a name in them means is pinned in tests/unit/test_scoping.py; here
 the values meet real fixtures: their scopes, params and teardown.
 """
 
+import re
 import textwrap
 from typing import Any
 
@@ -264,6 +265,72 @@ def test_a_rerun_logs_in_again(run_scenario):
     assert result.parseoutcomes() == {"passed": 3, "rerun": 1}
 
 
+SET_UP_AGAIN = """
+    current = {}
+
+    @pytest.fixture(scope="class")
+    def org(request):
+        current["name"] = getattr(request, "param", "alpha")
+        return current
+
+    def log_in(org):
+        print(f"login as {org['name']}")
+        return ("user", org["name"])
+"""
+
+
+def of_an_org(*stages: dict[str, Any]) -> dict[str, Any]:
+    """A scenario whose address stays, while its client and its login are of
+    the organization the ``org`` fixture gives, always as the same object."""
+    return {
+        "fixtures": ["api_root", "org"],
+        "client": {"base_url": "{{ api_root }}", "headers": {"X-Org": "{{ org['name'] }}"}},
+        "auth": {"name": "own_fixtures:log_in", "kwargs": {"org": "{{ org }}"}},
+        "stages": list(stages),
+    }
+
+
+def test_a_fixture_set_up_again_for_one_stage(run_scenario, own_fixtures):
+    """An indirect ``parametrize`` mark has pytest set the fixture up again for
+    that stage, and once more for those after it. Client and login follow, the
+    cookies stay, and nobody logs in twice for one set-up."""
+
+    def sent_as(name: str, authorization: str, **fields: Any) -> dict[str, Any]:
+        sent = received(X_Org=name, Authorization=authorization)
+        return at(fields.pop("stage"), "/headers", response=[*sent, {"verify": {"body": {"contains": ["session=root"]}}}], **fields)
+
+    alpha, gamma = "Basic dXNlcjphbHBoYQ==", "Basic dXNlcjpnYW1tYQ=="
+    result = run_scenario(
+        of_an_org(
+            at("cookies", "/scoped-cookies"),
+            sent_as("alpha", alpha, stage="before"),
+            sent_as("gamma", gamma, stage="other", marks=["parametrize('org', ['gamma'], indirect=True)"]),
+            sent_as("alpha", alpha, stage="after"),
+            sent_as("alpha", alpha, stage="last"),
+        ),
+        args=own_fixtures(SET_UP_AGAIN),
+    )
+    result.assert_outcomes(passed=5)
+    assert re.findall(r"login as (\w+)", result.stdout.str()) == ["alpha", "gamma", "alpha"]
+
+
+@pytest.mark.parametrize(
+    ("mark", "reason"),
+    [
+        pytest.param("parametrize('org', [['gamma']], indirect=True)", "headers.X-Org\n  Input should be a valid string", id="unusable"),
+        # The parameter stands for the fixture, for this stage alone.
+        pytest.param("parametrize('org', [{'name': 'own'}])", "'client' reads fixture 'org', which is function-scoped", id="parameter-of-the-same-name"),
+    ],
+)
+def test_a_client_that_fails_for_one_stage(run_scenario, own_fixtures, mark, reason):
+    """The stages after it have the fixture they had before: a cleanup runs."""
+    scenario = of_an_org(at("one"), at("other", marks=[mark]), at("cleanup", "/headers", response=received(X_Org="alpha"), always_run=True))
+    result = run_scenario(scenario, args=own_fixtures(SET_UP_AGAIN))
+    result.assert_outcomes(passed=2, failed=1)
+    result.stdout.fnmatch_lines(["FAILED *- other*"])
+    assert reason in result.stdout.str()
+
+
 def test_a_login_stage_in_a_shared_file(run_scenario):
     """Each file that shares it logs in once."""
     result = run_scenario("shared_login/test_profile.http.json", "shared_login/login.json", "shared_login/test_public.http.json", args="-v")
@@ -326,6 +393,15 @@ def test_the_auth_follows_a_rerun_of_the_login(pytester, run_scenario):
     login = saving("login", "{{ issue() }}", substitutions=[{"functions": {"issue": "tokens:issue"}}], fixtures=["fixture_teardown_error_once"])
     result = run_scenario(sharing_a_login(login, sends("me", "Bearer t2")), args=("--reruns", "1"))
     assert result.parseoutcomes() == {"passed": 3, "rerun": 1}
+
+
+def test_a_saved_login_outlives_the_client(run_scenario, own_fixtures):
+    """Only the client reads the fixture that one stage has set up again."""
+    client = {"base_url": "{{ api_root }}", "headers": {"X-Org": "{{ org['name'] }}"}}
+    marks = ["parametrize('org', ['gamma'], indirect=True)"]
+    stages = [saving("login", "one"), sends("before", "Bearer one"), sends("other", "Bearer one", marks=marks), sends("after", "Bearer one")]
+    result = run_scenario(sharing_a_login(*stages, fixtures=["api_root", "org"], client=client), args=own_fixtures(SET_UP_AGAIN))
+    result.assert_outcomes(passed=4)
 
 
 def test_a_variable_keeps_its_value(run_scenario):

@@ -127,6 +127,12 @@ _STAGE_FAILURE_EXCEPTIONS = (StageExecutionError, TemplatesError, ValidationErro
 _STAGE_OUTCOMES = (*_STAGE_FAILURE_EXCEPTIONS, pytest.skip.Exception, pytest.fail.Exception)
 
 
+def _same_sources(one: Mapping[str, object], other: Mapping[str, object]) -> bool:
+    """Whether both have the same objects under the same names. They are not
+    compared by value, which says nothing about them, or refuses to compare."""
+    return one.keys() == other.keys() and all(one[name] is other[name] for name in one)
+
+
 def _undefined_name(outcome: BaseException) -> str | None:
     """The name a stage's failure says is not defined, if that is why it
     failed, and all that did: a context manager may have failed on exit too."""
@@ -488,6 +494,7 @@ def fresh_chain_state() -> dict[str, Any]:
     return {
         **fresh_stage_state(),
         "client": None,
+        "_client_setups": {},
         "_shared_auth": None,
         "_waiting_cookies": None,
         "connections": Connections(),
@@ -538,10 +545,14 @@ class _SharedAuth:
     """The login a chain's client carries, when the scenario's ``auth`` reads
     fixtures or saves (`Carrier._apply_scenario_auth`)."""
 
-    saves: Mapping[str, object]
-    """What it was built from: for each name it reads that is no fixture of
-    the scenario, the layer of ``global_context`` that held it, or None. A
-    stage that saves the name puts it in a new layer, whatever the value."""
+    sources: Mapping[str, object]
+    """What it was built from: for each name it reads, the fixture's set-up
+    (`Carrier.fixture_setups`) or else the layer of ``global_context`` that
+    held it, or None. A fixture set up again, or a stage that saves the name,
+    makes a new one, whatever the value."""
+    auth: Any = None
+    """The login itself, for the client to carry, and the next one if the
+    chain's is replaced."""
     failure: BaseException | None = None
     """What it ended in, when it could not be built."""
 
@@ -918,6 +929,10 @@ class Carrier:
     # scope, set by the plugin as the item is set up: a fixture a
     # connection's params read must outlive the stage that opens it.
     fixture_scopes: ClassVar[Mapping[str, str]] = {}
+    # And which set-up of it the item has, an object of its own for each: an
+    # indirect parametrize on one stage has a fixture set up again within the
+    # chain, and what the scenario's `client` and `auth` read of it is old.
+    fixture_setups: ClassVar[Mapping[str, object]] = {}
     record_all_exchanges: ClassVar[bool] = False
     # The report's rules (httpchain_redact_*), for failure messages that echo a
     # header's value: they are printed next to the report sections.
@@ -934,6 +949,8 @@ class Carrier:
     # The scenario's fixtures its `client` reads (`scoping.shared_reads`): one
     # that reads any is resolved for each chain, whose param they may give.
     _client_reads: ClassVar[frozenset[str]] = frozenset()
+    # The set-ups of them the chain's client was resolved from (`fixture_setups`).
+    _client_setups: ClassVar[Mapping[str, object]] = {}
     # Its fixtures and the saved names its `auth` reads: one that reads any is
     # built by the first stage of a chain that sends it (`_shared_auth`).
     _auth_reads: ClassVar[frozenset[str]] = frozenset()
@@ -1084,27 +1101,42 @@ class Carrier:
         A ``client`` that reads the scenario's fixtures (`_client_reads`) is
         the exception. ``stage_fixtures``, the running stage's, hold them, and
         it is resolved from them once per chain, whose param they may give; a
-        failure to do so stops that chain alone (`_end_chain`). An ``auth``
-        that does is built by the stages that send it (`_apply_scenario_auth`).
+        failure to do so stops that chain alone (`_end_chain`). It is resolved
+        again where pytest set one of them up again within the chain, and a
+        failure of that is the stage's only: the next one may have the fixture
+        as it was. An ``auth`` that reads fixtures is built by the stages that
+        send it (`_apply_scenario_auth`).
+
+        A user function's pytest.fail() is a failure like any other, and is
+        reported as it is by the stage that ran it. Its pytest.skip() and
+        pytest.xfail() are none: every stage calls it, and ends as it says.
         """
         with _INIT_LOCK:
             if cls._init_failed is not None:
                 raise StageExecutionError(f"Failed to initialize scenario: {cls._init_failed}")
+            replaced = cls.client
             try:
                 if not cls._initialized:
                     cls._initialize_scenario()
-                if cls.client is None and cls._client_reads:
+                setups = {name: cls.fixture_setups[name] for name in cls._client_reads if name in cls.fixture_setups}
+                if cls._client_reads and (cls.client is None or not _same_sources(setups, cls._client_setups)):
                     assert cls.scenario is not None, "create_test_class() seeds cls.scenario"
                     with cls._resolving_shared("client", cls._client_reads):
                         config = render_declared(cls.scenario.client, shared_context(cls.global_context, stage_fixtures or {}, cls._client_reads), "client")
-                    cls._configure_client(config)
+                    cls._open_client(cls._configure_client(config))
+                    cls._client_setups = setups
                 if cls.client is None and cls._client_kwargs is not None:
                     cls._open_client(cls._client_kwargs)
             except _INTERRUPTS:
                 # A user function's pytest.exit() stops the run: no failure.
                 raise
+            except pytest.fail.Exception as e:
+                if replaced is None and not isinstance(e, pytest.xfail.Exception):
+                    cls._init_failed = str(e.msg)
+                raise
             except Exception as e:
-                cls._init_failed = str(e)
+                if replaced is None:
+                    cls._init_failed = str(e)
                 raise StageExecutionError(f"Failed to initialize scenario: {e}") from e
 
     @classmethod
@@ -1138,11 +1170,14 @@ class Carrier:
 
     @classmethod
     def _open_client(cls, kwargs: dict[str, Any]) -> None:
-        """Build the chain's client, with the cookies waiting for one."""
-        client = httpx.Client(**kwargs)
-        if cls._waiting_cookies is not None:
-            client.cookies = cls._waiting_cookies
+        """Build the chain's client, with the cookies waiting for one, or those
+        of the client it takes the place of."""
+        client, replaced = httpx.Client(**kwargs), cls.client
+        if (cookies := replaced.cookies if replaced is not None else cls._waiting_cookies) is not None:
+            client.cookies = cookies
         cls.client, cls._waiting_cookies = client, None
+        if replaced is not None:
+            replaced.close()
 
     @classmethod
     def _apply_scenario_auth(cls, stage: Stage, stage_fixtures: Mapping[str, Any]) -> None:
@@ -1150,7 +1185,8 @@ class Carrier:
         is to send it, when that reads fixtures or saves (`_auth_reads`).
 
         It is built by the first stage that sends it, and kept until a stage
-        saves one of the names it reads: its user function runs once per
+        saves one of the names it reads, or pytest sets one of the fixtures up
+        again: its user function runs once per
         login, and a digest auth goes on counting on the server's nonce. A
         failure is kept too, whatever ended it but an interrupt, and every
         stage that sends the auth fails with it: a refused login is not tried
@@ -1170,22 +1206,22 @@ class Carrier:
         assert cls.client is not None, "_ensure_initialized() builds cls.client before any request"
         layers = cls.global_context.maps[:-1]
         saves = {name: next((layer for layer in layers if name in layer), None) for name in cls._auth_reads.difference(scenario.fixtures)}
+        fixtures = {name: stage_fixtures[name] for name in cls._auth_reads.intersection(scenario.fixtures) if name in stage_fixtures}
+        sources = saves | {name: cls.fixture_setups.get(name) for name in fixtures}
         shared = cls._shared_auth
-        if shared is None or any(shared.saves[name] is not layer for name, layer in saves.items()):
-            shared = _SharedAuth(saves)
-            fixtures = {name: stage_fixtures[name] for name in cls._auth_reads.intersection(scenario.fixtures) if name in stage_fixtures}
+        if shared is None or not _same_sources(shared.sources, sources):
             try:
                 with cls._resolving_shared("auth", frozenset(fixtures)):
                     context = shared_context(cls.global_context, fixtures, cls._auth_reads)
-                    cls.client.auth = build_auth(render_declared(scenario.auth, context, "auth", validate=validate_rendered_scenario_auth), scenario.auth)
+                    shared = _SharedAuth(sources, build_auth(render_declared(scenario.auth, context, "auth", validate=validate_rendered_scenario_auth), scenario.auth))
             except _INTERRUPTS:
                 raise
             except (Exception, pytest.skip.Exception, pytest.fail.Exception) as e:
-                shared = _SharedAuth(saves, e)
+                shared = _SharedAuth(sources, failure=e)
             cls._shared_auth = shared
         match shared.failure:
             case None:
-                return
+                cls.client.auth = shared.auth
             case pytest.skip.Exception() | pytest.fail.Exception() as reported:
                 # A user function's own report goes on as it is, but as a copy:
                 # what ends a stage has the stage's notes written into it.
