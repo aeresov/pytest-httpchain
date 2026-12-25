@@ -162,6 +162,16 @@ The stage you picked sent nothing: the stage named failed before it, and stopped
 
 A stage skipped with this reason, `Not run: ...` or `Cleanup skipped: ...`, reads a value that no stage of this run saved: an earlier stage that may save it failed, was skipped, or was left out. Only a stage you did not pick yourself is skipped for this. If the earlier stages all passed, it fails: look for a misspelt name.
 
+### "the scenario's auth reads ..., which no stage has saved yet"
+
+The stage named sends the scenario's `auth`, and the token is not there yet, so it sent nothing.
+
+-   If the stage needs no login, such as the one that logs in, set `"auth": false` in its request
+-   Otherwise move it after the stage that saves the token
+-   If it is a cleanup stage after a failed login, fix the login first: its own failure comes before this one
+
+See [Shared Login and Base URL](usage/shared-login.md).
+
 ### Verification Failures
 
 A failing verify step lists every check that failed, numbered in the order the

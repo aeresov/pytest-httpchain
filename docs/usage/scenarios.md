@@ -467,11 +467,13 @@ after them: default query parameters belong in `params`.
     even when its value equals the default (`"timeout": 30.0` against a client
     `timeout` of 10), and so does one it takes from an `$include` or `$merge`.
 
-**Templates** in `client` resolve once per scenario, when its first stage runs,
-against the scenario substitutions only, like [`ssl` and `auth`](#fixtures):
-fixtures are not available there (`HTTPCHAIN016`), nor are saved values
-(`HTTPCHAIN017`). A value from the environment comes through `env()`, as in the
-example. A template on `base_url`, `proxy`, `max_connections` or
+**Templates** in `client` resolve once, when the scenario's first stage runs.
+They read the scenario's `substitutions` and the fixtures its `fixtures` list
+names, so a fixture that starts the server can give the
+[base URL](shared-login.md). Such a fixture needs `class` scope or wider, and
+one that only some stages request is refused (`HTTPCHAIN016`). Saved values are
+not available there (`HTTPCHAIN017`). A value from the environment comes through
+`env()`, as in the example. A template on `base_url`, `proxy`, `max_connections` or
 `max_keepalive_connections` that renders to `null` fails the scenario's
 initialization instead of dropping the setting (see
 [Templates that render to `null`](substitutions.md#templates-that-render-to-null));
@@ -585,7 +587,8 @@ Scenario-level fixtures are requested by every stage. A few consequences to keep
 
 -   Fixture values take precedence over previously saved variables of the same name, so don't save under a scenario fixture's name (the validator warns with `HTTPCHAIN009`).
 -   pytest scoping still applies: a function-scoped fixture is set up again for each stage. Use `class`- or `session`-scoped fixtures for state that must survive across stages.
--   Fixtures can be referenced in *stage* templates only. Scenario-level `substitutions`, `auth`, `ssl` and `client` resolve once per scenario (even one that runs once per param of a [parametrized fixture](#parametrized-fixtures)) — when its first stage runs (or already at collection when stage `parametrize` values contain templates, since pytest needs concrete parameter values to collect) — against a context that deliberately excludes fixture values; the validator rejects fixture references there (`HTTPCHAIN016`).
+-   The scenario's `client` and `auth` can read these fixtures too, which gives all its stages one [address and login](shared-login.md). They need `class` scope or wider for that.
+-   Scenario-level `substitutions` and `ssl` cannot read fixtures: the validator rejects it (`HTTPCHAIN016`). They resolve once per scenario, even one that runs once per param of a [parametrized fixture](#parametrized-fixtures), when its first stage runs. `substitutions` resolve already at collection when stage `parametrize` values contain templates, since pytest needs concrete parameter values to collect.
 -   A fixture whose value is itself **callable** is treated as a factory: it is wrapped so `{{ my_fixture(...) }}` invokes it. The wrapper is a different object than the original callable, so attribute access on it (`{{ my_fixture.some_attr }}`) is not available — call it instead.
 -   When such a call returns a **context manager**, it is entered and the template gets the value it yields. It is exited when the stage ends, whether the stage passed, failed or was skipped, and before pytest tears down the stage's fixtures, so on exit the context manager can still use the fixtures it is built on (a transaction on a `class`-scoped connection fixture, say). One entered by the request or a response step is exited as soon as the response steps are done (with a [`retry`](../advanced/retry.md#factory-fixtures), the last attempt's: each attempt enters its own), in the thread that ran them, and one entered by the stage's `always_run`, `substitutions`, `skip_if`, `parallel` or `retry` after that. In a `parallel` stage, each iteration exits its own when it ends, in its worker thread: a context manager tied to its thread (a `sqlite3` connection) works, and one iteration's transaction does not stay open while the others run. Several are exited in reverse order of entry, and, as with a yield fixture's teardown, an exit is not told whether the stage failed. The yielded value is only good within that stage: don't save it for a later one.
 -   An exception raised when exiting such a context manager fails the stage, even a skipped one or one a user function xfailed, with a message naming the fixture (`Exiting the context manager from fixture 'transaction' failed: ...`). If the stage had already failed, its own failure message comes first. In a `parallel` stage it fails the iteration, which cancels the others, as any failing iteration does; a failing iteration cancels them before its own exits, so no queued iteration sends its request while a slow exit (a rollback, say) runs. An iteration still running when another one fails or skips the stage exits its own when it ends all the same. In a `parallel` stage, what an iteration's exits raise is labelled with the iteration (`Iteration 1: Exiting the context manager from fixture 'transaction' failed: ...`), bar the first line of the stage's failure, which names the iteration already (`Parallel execution failed at iteration 1: ...`); the lines left unlabelled come from the context managers the stage entered outside its iterations (in `substitutions`, say). Like any failure, it discards the stage's saves and aborts the chain.
@@ -620,7 +623,9 @@ def tenant(request):
 
 This runs `create[acme]`, `read[acme]`, `create[globex]`, `read[globex]`. Each chain starts the way the scenario's first run does. Nothing the previous chain saved is visible, and a stage failure there does not skip this one. The chain gets its own [HTTP client](#the-shared-http-client), so no cookies carry over.
 
-The scenario's `substitutions`, `auth`, `ssl` and `client` are not resolved again for each chain. They cannot refer to fixtures (see above), so no param can change them. They resolve once, when the first chain starts, and every chain uses the result. A user function there runs once, however many params there are. If resolving them fails, no later stage runs, in any chain.
+The scenario's `substitutions` and `ssl` are not resolved again for each chain, nor are a `client` and an `auth` that read no fixture: they resolve once, when the first chain starts, and every chain uses the result. A user function there runs once, however many params there are. If resolving them fails, no later stage runs, in any chain.
+
+A `client` or an `auth` that reads a fixture is resolved anew for each chain, so each param gets its own address and login: with `"base_url": "https://{{ tenant }}.example.com"`, each tenant's chain talks to that tenant. If that fails, it fails its own chain only.
 
 If you [pick some of the stages](#running-part-of-a-scenario), the stages before them are added for the params you picked only: `-k "read and acme"` runs `create[acme]` and `read[acme]`. When an option keeps an earlier stage out, the warning names the chain that runs without it, as in `the chain for tenant='acme'`.
 

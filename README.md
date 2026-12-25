@@ -72,7 +72,7 @@ A scenario's `client` block sets up the HTTP client all its stages share, once: 
 
 ### Authentication
 
-Basic, digest and bearer authentication are built in, for the whole scenario or one request: `"auth": {"bearer": "{{ token }}"}` sends the token a login stage saved. `"auth": false` exempts a public endpoint, and a Python function covers any other scheme.
+Basic, digest and bearer authentication are built in, for the whole scenario or one request: `"auth": {"bearer": "{{ token }}"}` sends the token a login stage saved, or a fixture returned. `"auth": false` exempts a public endpoint, and a Python function covers any other scheme. Put the login and the base URL in one file, and each scenario takes them over with one line: see [Shared Login and Base URL](https://aeresov.github.io/pytest-httpchain/usage/shared-login/).
 
 ### Import recorded traffic
 

@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A shared login and base URL.** A scenario's `client` and `auth` can read the fixtures the scenario
+  lists in `fixtures`, and `auth` the values stages save. So one shared file says where the server is and
+  how to log in, and each scenario takes both over with one line, `"$ref": "shared.json"`. The login is a
+  fixture, once per run, or a stage, once per file:
+  [Shared Login and Base URL](https://aeresov.github.io/pytest-httpchain/usage/shared-login/) has both,
+  ready to copy. A stage never goes out without the login it should have: before the token is saved it
+  fails without sending anything, and `validate` reports it (`HTTPCHAIN004`, or `HTTPCHAIN003` where the
+  login may skip). `"auth": false` marks a stage that needs none. `show`, `graph` and picking a single
+  stage know that a stage needs its login. The fixtures need `class` scope or wider.
+
+### Changed
+
+- `get()` and `exists()` in a scenario's `client` and `auth` find the scenario's fixtures, and in `auth`
+  saved values too. They never did before: `"bearer": "{{ get('token', 'anon') }}"` sent `anon` in every
+  stage, also after the login. Two things follow for a scenario that uses them there. If the name is a
+  fixture of function scope, the run now fails and says to widen it. And its login may be built more than
+  once: for each param of a parametrized fixture, and after each save of the name.
+- `HTTPCHAIN016` for a fixture in `client` or `auth` now means that only some stages request it, and says
+  to list it in the scenario's `fixtures`.
+
+### Fixed
+
+- A user function for `auth` that returned the bare token failed with a message that printed the token.
+  The message now names the type it returned and says what to return instead.
+
 ## [0.24.3] - 2026-12-25
 
 ### Fixed
