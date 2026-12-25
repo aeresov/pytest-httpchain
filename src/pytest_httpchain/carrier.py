@@ -1155,6 +1155,10 @@ class Carrier:
         failure is kept too, whatever ended it but an interrupt, and every
         stage that sends the auth fails with it: a refused login is not tried
         again by each cleanup stage. A stage that sends none, or its own, runs.
+
+        Only the scenario's fixtures count among ``stage_fixtures``: the
+        stage's own fixtures and parameters, of the same name as a save the
+        auth reads or not, are not the later stages'.
         """
         if not cls._auth_reads:
             return
@@ -1169,9 +1173,10 @@ class Carrier:
         shared = cls._shared_auth
         if shared is None or any(shared.saves[name] is not layer for name, layer in saves.items()):
             shared = _SharedAuth(saves)
+            fixtures = {name: stage_fixtures[name] for name in cls._auth_reads.intersection(scenario.fixtures) if name in stage_fixtures}
             try:
-                with cls._resolving_shared("auth", cls._auth_reads):
-                    context = shared_context(cls.global_context, stage_fixtures, cls._auth_reads)
+                with cls._resolving_shared("auth", frozenset(fixtures)):
+                    context = shared_context(cls.global_context, fixtures, cls._auth_reads)
                     cls.client.auth = build_auth(render_declared(scenario.auth, context, "auth", validate=validate_rendered_scenario_auth), scenario.auth)
             except _INTERRUPTS:
                 raise
@@ -1185,6 +1190,11 @@ class Carrier:
                 # A user function's own report goes on as it is, but as a copy:
                 # what ends a stage has the stage's notes written into it.
                 raise copy.copy(reported).with_traceback(reported.__traceback__)
+            case failure if (name := _undefined_name(failure)) in saves:
+                raise StageExecutionError(
+                    f"Stage '{stage.name}': the scenario's auth reads '{name}', which no stage has saved yet, so nothing was sent. "
+                    f'A stage that needs no login, such as the one that logs in, sets "auth": false in its request'
+                ) from failure
             case failure:
                 raise StageExecutionError(f"Stage '{stage.name}': the scenario's auth could not be built: {failure}") from failure
 

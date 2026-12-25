@@ -41,6 +41,7 @@ from pytest_httpchain.scoping import (
     ConnectionLifecycle,
     DefinedNames,
     NameUnion,
+    SharedField,
     SkipCause,
     StageScopes,
     connection_lifecycles,
@@ -56,6 +57,8 @@ from pytest_httpchain.scoping import (
     rendered_response_steps,
     saved_in_response,
     saved_in_step,
+    saves_unnamed,
+    sends_scenario_auth,
     stage_scopes,
     stage_templates,
     stages_with_raw,
@@ -88,7 +91,7 @@ def check_scenario(scenario: Scenario, test_data: dict[str, Any]) -> list[Diagno
         *_stage_name_diagnostics(scenario),
         *_fixture_diagnostics(scenario, scopes, vars_saved),
         *_invalid_expression_diagnostics(scenario, test_data),
-        *_scenario_template_diagnostics(scenario, test_data, fixtures, scenario_sub_names, defined),
+        *_scenario_template_diagnostics(scenario, test_data, fixtures, scenario_sub_names, defined, scopes),
         *_reserved_name_diagnostics(scenario, defined.names),
         *_reserved_message_name_diagnostics(scenario, scopes),
         *_stats_as_diagnostics(scenario),
@@ -259,11 +262,13 @@ def _stand_in_diagnostic(where: str, names: AbstractSet[str], location: str, *, 
     return diag(DiagnosticCode.BUILTIN_STANDS_IN, f"{where} uses {uses}, but {own}", location=location)
 
 
-def _scenario_template_diagnostics(scenario: Scenario, test_data: dict[str, Any], fixtures: set[str], scenario_sub_names: set[str], defined: DefinedNames) -> Iterator[Diagnostic]:
+def _scenario_template_diagnostics(
+    scenario: Scenario, test_data: dict[str, Any], fixtures: set[str], scenario_sub_names: set[str], defined: DefinedNames, scopes: list[StageScopes]
+) -> Iterator[Diagnostic]:
     """HTTPCHAIN016/017/036: scenario-level templates resolve against only the
-    scenario substitutions, and ``client`` and ``auth`` against the scenario's
-    own fixtures too, so a fixture out of its reach (016) or an undefined name (017) there
-    is a crash at scenario initialization (at collection, for the
+    scenario substitutions (``client`` and ``auth`` excepted, which
+    `_shared_template_diagnostics` checks), so a fixture (016) or undefined (017) reference
+    there is a crash at scenario initialization (at collection, for the
     ``substitutions`` of a scenario that resolves them there,
     `_scenario_level_fails`), or for a read of a built-in's name the built-in
     function in the value.
@@ -271,25 +276,22 @@ def _scenario_template_diagnostics(scenario: Scenario, test_data: dict[str, Any]
     The ``substitutions`` list itself resolves strictly in order (the runtime
     computes each step's context before that step's names land), so its entries
     are checked against only PRIOR steps' names — a forward or same-step
-    reference crashes exactly like an undefined one. ``auth``, ``ssl`` and
-    ``client`` resolve after the whole list and see every name.
+    reference crashes exactly like an undefined one. The other fields resolve
+    after the whole list and see every name.
 
     A built-in's name the scenario defines too, called or passed as a function
     (036), is the exception: out of that definition's scope the built-in runs
-    in its place, which is no crash, so it is a warning. So it does in
-    ``client`` and ``auth`` for a fixture of that name, in their reach or not:
-    only the names they read are taken from the fixtures
-    (`scoping.shared_reads`).
+    in its place, which is no crash, so it is a warning.
     """
-    saved = extract_saved_variables(scenario)
     for key in SCENARIO_TEMPLATE_FIELDS:
+        if key in ("client", "auth"):
+            yield from _shared_template_diagnostics(scenario, key, test_data.get(key), fixtures, scenario_sub_names, defined, scopes)
+            continue
         if key == "substitutions":
             templates_and_scopes = list(substitution_step_templates(test_data.get(key)))
         else:
             templates_and_scopes = [(test_data.get(key), frozenset(scenario_sub_names))]
         fails = _scenario_level_fails(scenario, key)
-        reads_fixtures = key in ("client", "auth")
-        shared = set(scenario.fixtures) if reads_fixtures else set()
 
         fixture_refs: set[str] = set()
         forward_refs: set[str] = set()
@@ -297,20 +299,17 @@ def _scenario_template_diagnostics(scenario: Scenario, test_data: dict[str, Any]
         stand_ins: set[str] = set()
         for templates, in_scope in templates_and_scopes:
             entry_refs, entry_stand_ins = _template_refs(templates, defined)
-            fixture_refs |= entry_refs & (fixtures - shared)
+            fixture_refs |= entry_refs & fixtures
             unavailable = entry_refs - fixtures - in_scope
             forward_refs |= unavailable & scenario_sub_names
             undefined_refs |= unavailable - scenario_sub_names
             stand_ins |= entry_stand_ins - in_scope
 
         if fixture_refs:
-            why = "the scenario-level context never includes fixture values"
-            if reads_fixtures:
-                them = "it" if len(fixture_refs) == 1 else "them"
-                why = f"only some stages request {them}, and '{key}' is every stage's: list {them} in the scenario's fixtures"
             yield diag(
                 DiagnosticCode.FIXTURE_IN_SCENARIO_TEMPLATE,
-                f"Fixtures referenced in scenario-level '{key}' templates: {sorted(fixture_refs)} ({why}{_builtin_fallback(fixture_refs, fails=fails)})",
+                f"Fixtures referenced in scenario-level '{key}' templates: {sorted(fixture_refs)} (the scenario-level context never includes fixture values"
+                f"{_builtin_fallback(fixture_refs, fails=fails)})",
                 location=key,
             )
         if forward_refs:
@@ -325,26 +324,108 @@ def _scenario_template_diagnostics(scenario: Scenario, test_data: dict[str, Any]
                 f"(steps resolve strictly in order{crash}{_builtin_fallback(forward_refs, fails=fails)})",
                 location=key,
             )
-        if reads_fixtures:
-            reasons = [
-                (undefined_refs & saved if key == "client" else set(), "the client is built before any stage saves a value"),
-                (undefined_refs - saved if key == "client" else undefined_refs, f"'{key}' reads the scenario's substitutions and the fixtures its \"fixtures\" list names"),
-            ]
-        else:
-            reasons = [(undefined_refs, "resolved against only scenario substitutions, before any stage runs")]
-        for names, why in reasons:
-            if names:
-                yield diag(
-                    DiagnosticCode.SCENARIO_UNDEFINED_VAR,
-                    f"Undefined variable(s) in scenario-level '{key}' templates: {sorted(names)} ({why}{_builtin_fallback(names, fails=fails)})",
-                    location=key,
-                )
+        if undefined_refs:
+            yield diag(
+                DiagnosticCode.SCENARIO_UNDEFINED_VAR,
+                f"Undefined variable(s) in scenario-level '{key}' templates: {sorted(undefined_refs)} (resolved against only scenario substitutions, before any stage runs"
+                f"{_builtin_fallback(undefined_refs, fails=fails)})",
+                location=key,
+            )
         if stand_ins:
             seen = "a scenario-level substitution step sees only the steps before it" if key == "substitutions" else "scenario-level templates see only scenario substitutions"
             note = f" ({seen}: no fixture, and nothing a stage defines)"
-            if reads_fixtures:
-                note = " (there a function under a built-in's name is the built-in, unless the scenario's substitutions define it)"
             yield _stand_in_diagnostic(f"Scenario-level '{key}'", stand_ins, key, scope_note=note)
+
+
+def _shared_template_diagnostics(
+    scenario: Scenario, field: SharedField, templates: Any, fixtures: set[str], scenario_sub_names: set[str], defined: DefinedNames, scopes: list[StageScopes]
+) -> Iterator[Diagnostic]:
+    """HTTPCHAIN003/004/016/017/036 for the scenario's ``client`` or ``auth``:
+    the names it reads, looked up as it resolves (`scoping.shared_reads`).
+
+    Both see the scenario's substitutions and its own fixtures: a fixture only
+    some stages request is out of their reach (016), and so is any other name
+    (017). ``auth`` sees what stages save besides, as each stage that sends it
+    starts (`_auth_save_diagnostics`), and what a user function saves is not
+    known here (003). In ``client`` a saved name is undefined.
+
+    A function used under a built-in's name is the built-in (036), whatever
+    fixture or save has the name too: only the names the field reads are taken
+    from those.
+    """
+    fails = _scenario_level_fails(scenario, field)
+    refs, stand_ins = _template_refs(templates, defined)
+    refs = refs.difference(scenario_sub_names, scenario.fixtures)
+    saved = extract_saved_variables(scenario)
+    known = f"'{field}' reads the scenario's substitutions and the fixtures its \"fixtures\" list names"
+    if field == "auth":
+        for name in sorted(refs & saved):
+            yield from _auth_save_diagnostics(scenario, scopes, name)
+        refs -= saved
+        known = "'auth' reads the scenario's substitutions, the fixtures its \"fixtures\" list names and the values stages save"
+
+    if stage_fixtures := refs & fixtures:
+        them = "it" if len(stage_fixtures) == 1 else "them"
+        yield diag(
+            DiagnosticCode.FIXTURE_IN_SCENARIO_TEMPLATE,
+            f"Fixtures referenced in scenario-level '{field}' templates: {sorted(stage_fixtures)} (only some stages request {them}, and '{field}' is every "
+            f"stage's: list {them} in the scenario's fixtures{_builtin_fallback(stage_fixtures, fails=fails)})",
+            location=field,
+        )
+    refs -= fixtures
+
+    if field == "auth" and any(saves_unnamed(step) for stage in scenario.stages for step in stage.response):
+        for name in sorted(refs):
+            yield diag(
+                DiagnosticCode.UNDEFINED_VAR,
+                f"Scenario-level 'auth' references '{name}', which nothing in the scenario defines by that name: a user function's save may define it, "
+                f"and a stage that sends the auth before one has fails{_builtin_fallback({name}, fails=fails)}",
+                location=field,
+            )
+        refs = set()
+    for names, why in ((refs & saved, "the client is built before any stage saves a value"), (refs - saved, known)):
+        if names:
+            yield diag(
+                DiagnosticCode.SCENARIO_UNDEFINED_VAR,
+                f"Undefined variable(s) in scenario-level '{field}' templates: {sorted(names)} ({why}{_builtin_fallback(names, fails=fails)})",
+                location=field,
+            )
+    if stand_ins := stand_ins - scenario_sub_names:
+        note = " (there a function under a built-in's name is the built-in, unless the scenario's substitutions define it)"
+        yield _stand_in_diagnostic(f"Scenario-level '{field}'", stand_ins, field, scope_note=note)
+
+
+def _auth_save_diagnostics(scenario: Scenario, scopes: list[StageScopes], name: str) -> Iterator[Diagnostic]:
+    """HTTPCHAIN003/004 for ``name``, which the scenario's ``auth`` reads and
+    stages save: a stage that sends the auth (`scoping.sends_scenario_auth`)
+    before one has (004), most often the login itself, or after only stages
+    that may skip (003). One finding each, however many stages send it. A stage
+    that a mark or its ``skip_if`` always keeps from running sends nothing."""
+    senders = [i for i, stage in enumerate(scenario.stages) if sends_scenario_auth(scenario, stage) and not scopes[i].never_called and stage.skip_if is not True]
+    early = [i for i in senders if name not in scopes[i].scenario_auth]
+    unsure = [i for i in senders if name in scopes[i].skippable_saves]
+    fallback = _builtin_fallback({name}, fails=_FAILS_SCENARIO_INIT)
+
+    def listed(stages: list[int]) -> str:
+        return f"stage{'s' if len(stages) > 1 else ''} {', '.join(repr(scenario.stages[i].name) for i in stages)}"
+
+    if early:
+        saver = next(stage.name for stage, scope in zip(scenario.stages, scopes, strict=True) if name in scope.saves)
+        send, fail = ("sends", "fails") if len(early) == 1 else ("send", "fail")
+        yield diag(
+            DiagnosticCode.FORWARD_REF,
+            f"Scenario-level 'auth' references '{name}', but {listed(early)} {send} it before '{name}' is saved (saved in stage '{saver}'), and so {fail}: "
+            f'a stage that needs no login, such as the one that logs in, sets "auth": false in its request{fallback}',
+            location="auth",
+        )
+    if unsure:
+        send, fail = ("sends", "fails") if len(unsure) == 1 else ("send", "fail")
+        yield diag(
+            DiagnosticCode.UNDEFINED_VAR,
+            f"Scenario-level 'auth' references '{name}', {_skippable_savers(scenario, scopes, unsure[-1], name)}, '{name}' is undefined, "
+            f"and {listed(unsure)}, which {send} the auth, {fail}{fallback}",
+            location="auth",
+        )
 
 
 def _reserved_name_diagnostics(scenario: Scenario, user_names: frozenset[str]) -> Iterator[Diagnostic]:

@@ -25,8 +25,10 @@ response (per iteration)  the above plus the ``response`` metadata namespace,
 
 The scenario's own ``substitutions`` and ``ssl`` see the scenario's
 substitutions alone. Its ``client`` and ``auth`` see the scenario's fixtures
-too (`shared_reads`, and at runtime `shared_context`), never a stage's own
-names; which stages send its ``auth`` is `sends_scenario_auth`'s.
+too, and ``auth``, resolved as a stage sends it (`sends_scenario_auth`), what
+the stages before that one saved (`StageScopes.scenario_auth`); neither sees a
+stage's own names. `shared_reads` says which names one of them reads, and
+`shared_context` is what it resolves against at runtime.
 
 A connection stage's response steps see, in place of ``response``, the
 ``message`` it took (when it takes one: an ``expect`` that is not ``absent``,
@@ -1010,6 +1012,14 @@ class StageScopes:
         earlier saves, never the stage's own fixtures, parameters or
         substitutions, which the connection outlives. Twin:
         `carrier.Carrier._params_context`."""
+        return self._global_context() | self.scenario_fixtures
+
+    @property
+    def scenario_auth(self) -> NameUnion:
+        """The scenario's ``auth`` as this stage sends it
+        (`sends_scenario_auth`): the scenario's substitutions and fixtures and
+        the earlier saves, never the stage's own names, since the stages after
+        it send it too. Twin: `shared_context`."""
         return self._global_context() | self.scenario_fixtures
 
     def shadows(self) -> Phases:

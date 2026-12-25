@@ -16,10 +16,12 @@ from pytest_httpchain.scoping import (
     defined_names,
     extract_template_variables,
     raw_connections,
+    sends_scenario_auth,
     stage_scopes,
     stage_templates,
     stages_with_raw,
     substitution_names,
+    template_references,
 )
 
 
@@ -123,7 +125,9 @@ def analyze_dataflow(scenario: Scenario, test_data: dict[str, Any]) -> DataFlow:
     (`scoping.connection_step_templates`), and each stage that may open a
     connection what the connection's ``params`` read, against its scope for
     them (`scoping.StageScopes.connection_params`, beneath only the
-    scenario's fixtures). ``connection_edges`` run from each stage that may
+    scenario's fixtures). So does each stage that sends the scenario's
+    ``auth`` what that reads (`scoping.StageScopes.scenario_auth`), where a
+    substitution of the scenario hides a save too. ``connection_edges`` run from each stage that may
     have opened the session a later stage uses to that stage.
     """
     scopes = stage_scopes(scenario)
@@ -136,6 +140,9 @@ def analyze_dataflow(scenario: Scenario, test_data: dict[str, Any]) -> DataFlow:
         rendered = [value for _, value in connection_rendered_fields(configs.get(name))]
         for opener in lifecycle.openers:
             opened_params.setdefault(opener, []).extend(rendered)
+
+    auth_variables, auth_stand_ins = template_references(test_data.get("auth"), defined=defined)
+    auth_refs = auth_variables - auth_stand_ins
 
     stages: list[StageFlow] = []
     edges: list[DataFlowEdge] = []
@@ -159,6 +166,8 @@ def analyze_dataflow(scenario: Scenario, test_data: dict[str, Any]) -> DataFlow:
             if phase is not None:
                 consumes |= _consumed(extract_template_variables(templates, defined=defined), scope.earlier_saves, shadows[phase] | extra)
         consumes |= _consumed(extract_template_variables(opened_params.get(i), defined=defined), scope.earlier_saves, scope.scenario_fixtures)
+        if sends_scenario_auth(scenario, stage):
+            consumes |= _consumed(auth_refs, scope.earlier_saves, scope.scenario_fixtures | scope.scenario_substitutions)
 
         by_producer: dict[int, list[str]] = {}
         for name in consumes:

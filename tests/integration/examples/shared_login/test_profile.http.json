@@ -1,0 +1,32 @@
+{
+    "$ref": "login.json",
+    "stages": {
+        "profile": {
+            "request": {
+                "url": "/me"
+            },
+            "response": [
+                {
+                    "verify": {
+                        "status": 200,
+                        "jmespath": {
+                            "user": "user"
+                        }
+                    }
+                }
+            ]
+        },
+        "profile again": {
+            "request": {
+                "url": "/me"
+            },
+            "response": [
+                {
+                    "verify": {
+                        "status": 200
+                    }
+                }
+            ]
+        }
+    }
+}

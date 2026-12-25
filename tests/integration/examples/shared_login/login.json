@@ -1,0 +1,40 @@
+{
+    "marks": [
+        "usefixtures('api_root')"
+    ],
+    "client": {
+        "base_url": "{{ env('HTTPCHAIN_EXAMPLE_API_ROOT') }}"
+    },
+    "auth": {
+        "bearer": "{{ token }}"
+    },
+    "stages": {
+        "login": {
+            "request": {
+                "url": "/login",
+                "method": "POST",
+                "auth": false,
+                "body": {
+                    "json": {
+                        "username": "user",
+                        "password": "pass"
+                    }
+                }
+            },
+            "response": [
+                {
+                    "verify": {
+                        "status": 200
+                    }
+                },
+                {
+                    "save": {
+                        "jmespath": {
+                            "token": "token"
+                        }
+                    }
+                }
+            ]
+        }
+    }
+}

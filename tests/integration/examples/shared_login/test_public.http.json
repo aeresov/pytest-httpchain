@@ -1,0 +1,51 @@
+{
+    "$ref": "login.json",
+    "stages": {
+        "public": {
+            "request": {
+                "url": "/headers",
+                "auth": false
+            },
+            "response": [
+                {
+                    "verify": {
+                        "status": 200,
+                        "jmespath": {
+                            "received_headers.Authorization": null
+                        }
+                    }
+                }
+            ]
+        },
+        "own": {
+            "request": {
+                "url": "/answer",
+                "auth": {
+                    "basic": {
+                        "username": "user",
+                        "password": "pass"
+                    }
+                }
+            },
+            "response": [
+                {
+                    "verify": {
+                        "status": 200
+                    }
+                }
+            ]
+        },
+        "me": {
+            "request": {
+                "url": "/me"
+            },
+            "response": [
+                {
+                    "verify": {
+                        "status": 200
+                    }
+                }
+            ]
+        }
+    }
+}
