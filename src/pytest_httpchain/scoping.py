@@ -23,6 +23,10 @@ response (per iteration)  the above plus the ``response`` metadata namespace,
                           plus PRIOR steps' saves (steps resolve in order)
 ========================  ====================================================
 
+The scenario's own ``substitutions`` and ``ssl`` see the scenario's
+substitutions alone. Its ``client`` sees the scenario's fixtures too
+(`shared_reads`, and at runtime `shared_context`), never a stage's own names.
+
 A connection stage's response steps see, in place of ``response``, the
 ``message`` it took (when it takes one: an ``expect`` that is not ``absent``,
 or an ``open``) and what its ``send()`` returned, ``sent`` (when it sends):
@@ -97,8 +101,10 @@ SENT_NAME = "sent"
 # stage's response steps (HTTPCHAIN045): the validator's and the carrier's words.
 CONNECTION_BINDINGS: Mapping[str, str] = {MESSAGE_META_NAME: "the message the stage took", SENT_NAME: "what the stage's send() returned"}
 
-# Fields resolved once per scenario, against only the scenario substitutions.
+# The fields resolved for the whole scenario, not for a stage.
 SCENARIO_TEMPLATE_FIELDS = ("substitutions", "auth", "ssl", "client")
+# Those of them that may read more than the scenario's substitutions (`shared_reads`).
+type SharedField = Literal["client", "auth"]
 
 # --------------------------------------------------------------------------- #
 # Name extraction: which names a scenario fragment defines or references.
@@ -376,6 +382,50 @@ def template_references(obj: Any, *, defined: DefinedNames) -> tuple[set[str], s
     for a check that needs both."""
     names = _template_names(obj)
     return _referenced_variables(names, defined), _builtin_stand_ins(names, defined)
+
+
+def _looked_up_names(obj: Any) -> set[str]:
+    """The names the templates in ``obj`` look up by ``get('name')`` or
+    ``exists('name')`` (`CONTEXT_HELPERS`), which read a name without needing
+    it defined. A name an expression computes is not known here."""
+    names: set[str] = set()
+    for expr in _template_expressions(obj):
+        try:
+            tree = parse_expression(expr)
+        except TemplatesError:
+            continue
+        for node in ast.walk(tree):
+            match node:
+                case ast.Call(func=ast.Name(id=helper), args=[ast.Constant(value=str() as name), *_]) if helper in CONTEXT_HELPERS:
+                    names.add(name)
+    return names
+
+
+def shared_reads(scenario: Scenario, field: SharedField) -> frozenset[str]:
+    """The names the scenario's ``client`` or ``auth`` reads that it can get
+    from one of the scenario's fixtures or, for ``auth``, from a stage's save.
+
+    A field that has none resolves once per scenario, before any stage runs. A
+    name a scenario substitution defines is not among them: there it wins over
+    a save. Nor is a function called under a built-in's name, which is the
+    built-in whatever has the name (`extract_builtin_stand_ins`). What
+    ``get()`` and ``exists()`` look up is, though nothing need define it.
+
+    Where a save does not give its names (`saves_unnamed`), any name may be
+    one of them, so for ``auth`` each counts.
+    """
+    declared = getattr(scenario, field)
+    if declared is None:
+        return frozenset()
+    templates = declared.model_dump(exclude_unset=True)
+    variables, stand_ins = template_references(templates, defined=defined_names(scenario))
+    reads = (variables - stand_ins) | _looked_up_names(templates)
+    if field == "client" or not any(saves_unnamed(step) for stage in scenario.stages for step in stage.response):
+        supplied = set(scenario.fixtures)
+        if field == "auth":
+            supplied |= extract_saved_variables(scenario)
+        reads &= supplied
+    return frozenset(reads - substitution_names(scenario.substitutions))
 
 
 def _referenced_variables(names: _TemplateNames, defined: DefinedNames) -> set[str]:
@@ -1247,6 +1297,15 @@ def connection_rendered_fields(raw_connection_config: Any) -> list[tuple[str, An
 def base_global_context(scenario_substitutions: Mapping[str, Any]) -> ChainMap[str, Any]:
     """The pristine global context; saves accumulate on top via `with_saves`."""
     return ChainMap(dict(scenario_substitutions))
+
+
+def shared_context(global_context: ChainMap[str, Any], fixtures: Mapping[str, Any], reads: frozenset[str]) -> ChainMap[str, Any]:
+    """What the scenario's ``client`` or ``auth`` resolves against: each name
+    it reads (`shared_reads`) that is defined by now, a fixture before the
+    latest save, over the scenario's substitutions. Nothing else is there: a
+    name it only calls as a built-in's stays the built-in."""
+    values = ChainMap(dict(fixtures), global_context)
+    return ChainMap({name: values[name] for name in reads if name in values}, global_context.maps[-1])
 
 
 def stage_start_context(global_context: ChainMap[str, Any], stage_fixtures: Mapping[str, Any]) -> ChainMap[str, Any]:

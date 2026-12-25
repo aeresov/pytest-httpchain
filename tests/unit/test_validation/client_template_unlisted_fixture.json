@@ -1,0 +1,20 @@
+{
+    "client": {
+        "base_url": "{{ server_url }}"
+    },
+    "stages": [
+        {
+            "name": "s",
+            "request": {
+                "url": "/me"
+            },
+            "response": [
+                {
+                    "verify": {
+                        "status": 200
+                    }
+                }
+            ]
+        }
+    ]
+}

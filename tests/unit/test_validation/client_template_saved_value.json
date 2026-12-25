@@ -1,0 +1,27 @@
+{
+    "client": {
+        "base_url": "{{ api_root }}"
+    },
+    "stages": [
+        {
+            "name": "s",
+            "request": {
+                "url": "https://x.test/config"
+            },
+            "response": [
+                {
+                    "verify": {
+                        "status": 200
+                    }
+                },
+                {
+                    "save": {
+                        "jmespath": {
+                            "api_root": "url"
+                        }
+                    }
+                }
+            ]
+        }
+    ]
+}

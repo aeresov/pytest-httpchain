@@ -34,6 +34,8 @@ from pytest_httpchain.scoping import (
     response_step_templates,
     saved_in_response,
     saved_in_stage,
+    shared_context,
+    shared_reads,
     stage_scopes,
     stage_start_context,
     stage_templates,
@@ -938,3 +940,45 @@ def test_connection_params_see_scenario_names_and_earlier_saves_only():
         }
     )
     assert set(stage_scopes(scenario)[1].connection_params) == {"sfx", "svar", "token"}
+
+
+_LOGIN = {"name": "login", "request": {"url": "https://x.test/login"}}
+LOGIN = {**_LOGIN, "response": [{"save": {"jmespath": {"token": "token"}}}]}
+LOGIN_BY_FUNCTION = {**_LOGIN, "response": [{"save": {"user_functions": ["m:save_token"]}}]}
+
+
+@pytest.mark.parametrize(
+    ("top", "expected"),
+    [
+        ({"client": {"base_url": "https://api.test"}}, set()),
+        ({"client": {"base_url": "{{ server_url }}"}, "fixtures": ["server_url"]}, {"server_url"}),
+        ({"client": {"base_url": "{{ root }}/v1"}, "substitutions": [{"vars": {"root": "https://api.test"}}]}, set()),
+        ({"client": {"base_url": "{{ env('API_URL') }}"}}, set()),
+        ({"client": {"headers": {"X-T": "{{ get('t', 'x') if exists(\"u\") else '' }}"}}, "fixtures": ["t", "u"]}, {"t", "u"}),
+        # Nothing can supply it: resolved once per scenario, as ever.
+        ({"client": {"headers": {"X-T": "{{ get('t', 'x') }}"}}}, set()),
+        # A call under a built-in's name is the built-in's, whatever has the name.
+        ({"client": {"base_url": "{{ env('API_URL') }}"}, "fixtures": ["env"]}, set()),
+        # A saved value is not for the client, which is built before any stage runs.
+        ({"client": {"base_url": "{{ token }}"}, "stages": [LOGIN]}, set()),
+        ({"auth": {"bearer": "{{ token }}"}, "stages": [LOGIN]}, {"token"}),
+        ({"auth": {"bearer": "{{ get('token', 'anon') }}"}, "stages": [LOGIN]}, {"token"}),
+        ({"auth": {"bearer": "{{ token }}"}, "stages": [LOGIN], "substitutions": [{"vars": {"token": "fixed"}}]}, set()),
+        # The function may save a token: the scenario does not say what it saves.
+        ({"auth": {"bearer": "{{ token }}"}, "stages": [LOGIN_BY_FUNCTION]}, {"token"}),
+        ({"auth": {"name": "m:login", "kwargs": {"user": "{{ get('user', 'demo') }}"}}, "stages": [LOGIN]}, set()),
+        ({"stages": [LOGIN]}, set()),
+    ],
+)
+def test_shared_reads(top, expected):
+    scenario = Scenario.model_validate({"stages": [], **top})
+    field = next(iter(top))
+    assert shared_reads(scenario, "auth" if field == "stages" else field) == expected
+
+
+def test_shared_context_holds_the_names_read_and_the_scenario_substitutions():
+    """A fixture wins over a save, the latest save over an earlier one, and a
+    name the field does not read is not there: called, it is the built-in."""
+    saves = with_saves(with_saves(base_global_context({"base": 1}), {"token": "old", "both": "saved", "unread": 1}), {"token": "new"})
+    context = shared_context(saves, {"both": "fixture", "env": "staging"}, frozenset({"token", "both", "missing"}))
+    assert dict(context) == {"base": 1, "token": "new", "both": "fixture"}

@@ -301,11 +301,10 @@ def build_auth(auth: Auth, declared: RequestAuth | None = None) -> Any:
             raise RuntimeError(f"Unhandled auth: {type(auth).__name__}")
 
 
-def build_client_kwargs(client: ClientConfig, ssl_config: SSLConfig, auth: Auth | None, scenario_dir: Path | None, *, declared_auth: Auth | None = None) -> dict[str, Any]:
+def build_client_kwargs(client: ClientConfig, ssl_config: SSLConfig, auth: Any, scenario_dir: Path | None) -> dict[str, Any]:
     """Arguments for the scenario's shared client, from its resolved
-    ``client``, ``ssl`` and ``auth``. ``auth`` is built here (`build_auth`)
-    because httpx wants the resulting flow, not its description;
-    ``declared_auth`` is the scenario's as written.
+    ``client`` and ``ssl``, and its ``auth`` as built (`build_auth`): a
+    scenario's client may be built more than once, its auth is not.
 
     ``client.params`` is not among them: httpx would merge it into every URL's
     query by decoding and re-encoding the whole query, which is what
@@ -332,7 +331,7 @@ def build_client_kwargs(client: ClientConfig, ssl_config: SSLConfig, auth: Auth 
     if (proxy := _client_url(client, "proxy")) is not None:
         kwargs["proxy"] = _proxy(proxy, ssl_config, scenario_dir)
     if auth is not None:
-        kwargs["auth"] = build_auth(auth, declared_auth)
+        kwargs["auth"] = auth
     return kwargs
 
 

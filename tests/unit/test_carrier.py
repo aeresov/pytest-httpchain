@@ -3411,6 +3411,20 @@ class TestScenarioRerunReset:
             assert dict(cls.client.cookies) == {"sid": "abc"}
             cls.client.cookies.clear()
 
+    def test_an_item_after_one_that_built_no_client_has_the_cookies_too(self, executed):
+        """A rerun after a class teardown whose fixtures fail again sends
+        nothing, and leaves the cookies for the next item: a cleanup stage."""
+        cls, _ = executed
+        cls.client.cookies.set("sid", "abc")
+        start = cls.start_item()
+        cls.teardown_class()
+        cls.restart_item(start)
+        cleanup = cls.start_item()
+        cls.teardown_class()
+        cls.restart_item(cleanup)
+        cls._ensure_initialized()
+        assert dict(cls.client.cookies) == {"sid": "abc"}
+
     def test_the_first_item_set_up_again_has_no_cookies(self, executed):
         cls, stage = executed
         cls.teardown_class()

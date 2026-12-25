@@ -25,9 +25,9 @@ import threading
 import time
 import warnings
 from collections import ChainMap
-from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Hashable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -51,6 +51,7 @@ from pytest_httpchain.models import (
     ParallelConfig,
     SaveStep,
     Scenario,
+    SSLConfig,
     Stage,
     SubstitutionsSave,
     VarsNamespace,
@@ -61,7 +62,7 @@ from pytest_httpchain.models.types import convert_namespace_to_dict
 from pytest_httpchain.parallel_stats import IterationEnd, ParallelStats, failed_iterations, parallel_stats, threshold_failure
 from pytest_httpchain.redaction import DEFAULT_REDACTION, Redaction
 from pytest_httpchain.rendering import listed_expectations, render_declared, render_save, rendered_match, verify_renderer
-from pytest_httpchain.request_builder import build_client_kwargs, build_request_kwargs
+from pytest_httpchain.request_builder import build_auth, build_client_kwargs, build_request_kwargs
 from pytest_httpchain.response_steps import (
     NO_MESSAGE,
     Match,
@@ -77,6 +78,7 @@ from pytest_httpchain.scoping import (
     RESPONSE_META_NAME,
     SENT_NAME,
     DefinedNames,
+    SharedField,
     base_global_context,
     connection_bindings,
     connection_step_context,
@@ -86,6 +88,7 @@ from pytest_httpchain.scoping import (
     saved_in_response,
     saved_in_stage,
     saves_unnamed,
+    shared_context,
     stage_start_context,
     with_saves,
     with_stage_substitutions,
@@ -483,6 +486,7 @@ def fresh_chain_state() -> dict[str, Any]:
     return {
         **fresh_stage_state(),
         "client": None,
+        "_waiting_cookies": None,
         "connections": Connections(),
         "_connections_lost": frozenset(),
         "aborted": False,
@@ -498,18 +502,31 @@ def fresh_scenario_state() -> dict[str, Any]:
     Single source of truth for the state a scenario must own rather than share:
     ``factory.create_test_class`` seeds every subclass with it and
     `Carrier.teardown_class` re-applies it. It is the chain state plus the
-    scenario's initialization, which its chains share. New per-scenario state
-    goes here, in `fresh_chain_state` when each chain must start without it,
+    scenario's initialization, which its chains share (what a ``client`` that
+    reads fixtures resolved to excepted, which `Carrier._end_chain` drops). New
+    per-scenario state goes here, in `fresh_chain_state` when each chain must start without it,
     or in `fresh_stage_state` when each stage must.
     """
     return {
         **fresh_chain_state(),
         "_initialized": False,
         "_init_failed": None,
+        "_parts": None,
         "_client_kwargs": None,
         "_client_config": None,
         "_chain_key": None,
     }
+
+
+@dataclass(frozen=True, slots=True)
+class _ScenarioParts:
+    """What a scenario's initialization resolves for all its chains, and each
+    chain's client is built with (`Carrier._ensure_initialized`)."""
+
+    ssl: SSLConfig
+    auth: Any
+    """The scenario's ``auth`` as built, so that its user function runs once
+    whatever ``client`` reads."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -539,13 +556,15 @@ class ItemStart:
     """What an item of a scenario starts from: the state its class has as it is
     first set up (`Carrier.start_item`), which every further attempt a rerun
     plugin makes at it starts from too (`Carrier.restart_item`). ``cookies``
-    are the client's, None before there is one; ``connections_opened`` names
+    are the client's, or those waiting for one, None for neither;
+    ``connections_opened`` names
     the connections opened by then, ``connections_open`` those still open."""
 
     aborted: bool
     stopped_by: tuple[int, bool] | None
     init_failed: str | None
     initialized: bool
+    parts: _ScenarioParts | None
     client_kwargs: dict[str, Any] | None
     client_config: ClientConfig | None
     global_context: ChainMap[str, Any]
@@ -894,10 +913,17 @@ class Carrier:
     max_parallel_iterations: ClassVar[int] = DEFAULT_MAX_PARALLEL_ITERATIONS
     _initialized: ClassVar[bool] = False
     _init_failed: ClassVar[str | None] = None
+    _parts: ClassVar[_ScenarioParts | None] = None
+    # The scenario's fixtures its `client` reads (`scoping.shared_reads`): one
+    # that reads any is resolved for each chain, whose param they may give.
+    _client_reads: ClassVar[frozenset[str]] = frozenset()
     _client_kwargs: ClassVar[dict[str, Any] | None] = None
     # The resolved `client` block, for what each request applies itself (params, the base_url check).
     _client_config: ClassVar[ClientConfig | None] = None
     _chain_key: ClassVar[Hashable | None] = None
+    # The cookies the chain's next client starts with, for a rerun of an item
+    # whose own the class teardown closed (`restart_item`).
+    _waiting_cookies: ClassVar[httpx.Cookies | None] = None
     # The connections open as the running item was first set up, and no longer
     # as a rerun plugin runs it again (`restart_item`).
     _connections_lost: ClassVar[frozenset[str]] = frozenset()
@@ -911,9 +937,10 @@ class Carrier:
         parametrized above function scope: one complete pass per param (the
         plugin keys and orders them). Each must start as the first did — no
         saves, no abort, a fresh client — but class teardown provides that only
-        once per class, so a change of chain ends the previous one too. The
-        scenario's initialization is not repeated: it cannot see the param, and
-        its user functions must not run again (`_ensure_initialized`).
+        once per class, so a change of chain ends the previous one too. Of the
+        scenario's initialization only a ``client`` that reads fixtures is
+        resolved again: the rest cannot see the param, and its user functions
+        must not run again (`_ensure_initialized`).
         """
         if cls._chain_key is not None and cls._chain_key != chain_key:
             cls._end_chain()
@@ -929,11 +956,12 @@ class Carrier:
             stopped_by=cls.stopped_by,
             init_failed=cls._init_failed,
             initialized=cls._initialized,
+            parts=cls._parts,
             client_kwargs=cls._client_kwargs,
             client_config=cls._client_config,
             global_context=cls.global_context,
             passed=cls._passed,
-            cookies=httpx.Cookies(cls.client.cookies) if cls.client is not None else None,
+            cookies=httpx.Cookies(cls.client.cookies) if cls.client is not None else cls._waiting_cookies,
             connections_opened=cls.connections.opened(),
             connections_open=cls.connections.open_now(),
         )
@@ -953,20 +981,24 @@ class Carrier:
         The class may have been torn down in between: always by pytest-retry,
         by flaky after the scenario's last item, and by pytest-rerunfailures
         when that one failed on teardown. The initialization the item started
-        with is put back too, then, as the saves are, and the client is built
-        from it again. One the item's own attempt made is kept, unless the
-        teardown dropped it.
+        with is put back too, then, as the saves are, and the next attempt
+        builds the client from it again, with the cookies. It resolves a
+        ``client`` that reads fixtures anew: they were set up again, and a
+        server may have come back on another port. An initialization the
+        item's own attempt made is kept, unless the teardown dropped it.
         """
         cls.aborted, cls.stopped_by, cls._init_failed, cls._passed = start.aborted, start.stopped_by, start.init_failed, start.passed
         if start.initialized:
-            cls._initialized, cls._client_kwargs, cls._client_config = True, start.client_kwargs, start.client_config
+            cls._initialized, cls._parts = True, start.parts
+            if not cls._client_reads:
+                cls._client_kwargs, cls._client_config = start.client_kwargs, start.client_config
             cls.global_context = start.global_context
         else:
             cls.global_context = base_global_context(cls.global_context.maps[-1])
-        if cls.client is None and start.cookies is not None and start.client_kwargs is not None:
-            cls.client = httpx.Client(**start.client_kwargs)
         if cls.client is not None:
             cls.client.cookies = start.cookies or httpx.Cookies()
+        else:
+            cls._waiting_cookies = start.cookies
         cls.connections.undo_opens(start.connections_opened)
         cls._connections_lost = start.connections_open - cls.connections.open_now()
 
@@ -1011,7 +1043,7 @@ class Carrier:
             cls._stop_stage(f", and connection '{name}' is not open")
 
     @classmethod
-    def _ensure_initialized(cls) -> None:
+    def _ensure_initialized(cls, stage_fixtures: Mapping[str, Any] | None = None) -> None:
         """Resolve scenario substitutions, ``ssl``, ``client`` and ``auth``, and
         build the shared client on first use.
 
@@ -1023,33 +1055,100 @@ class Carrier:
         it again, once it failed or the class was torn down (`restart_item`). A
         later chain only gets a client of its own, built from the arguments the
         first one resolved.
+
+        A ``client`` that reads the scenario's fixtures (`_client_reads`) is
+        the exception. ``stage_fixtures``, the running stage's, hold them, and
+        it is resolved from them once per chain, whose param they may give; a
+        failure to do so stops that chain alone (`_end_chain`).
         """
         with _INIT_LOCK:
             if cls._init_failed is not None:
                 raise StageExecutionError(f"Failed to initialize scenario: {cls._init_failed}")
-            if cls._initialized:
-                if cls.client is None and cls._client_kwargs is not None:
-                    cls.client = httpx.Client(**cls._client_kwargs)
-                return
-            scenario = cls.scenario
-            assert scenario is not None, "create_test_class() seeds cls.scenario"
             try:
-                if not cls._context_resolved_at_collection:
-                    cls.global_context = base_global_context(process_substitutions(scenario.substitutions))
-
-                resolved_ssl = render_declared(scenario.ssl, cls.global_context, "ssl")
-                resolved_client = render_declared(scenario.client, cls.global_context, "client")
-                resolved_auth = render_declared(scenario.auth, cls.global_context, "auth", validate=validate_rendered_scenario_auth) if scenario.auth is not None else None
-                cls._client_kwargs = build_client_kwargs(resolved_client, resolved_ssl, resolved_auth, cls.scenario_dir, declared_auth=scenario.auth)
-                cls._client_config = resolved_client
-                cls.client = httpx.Client(**cls._client_kwargs)
+                if not cls._initialized:
+                    cls._initialize_scenario()
+                if cls.client is None and cls._client_reads:
+                    assert cls.scenario is not None, "create_test_class() seeds cls.scenario"
+                    with cls._resolving_shared("client", cls._client_reads):
+                        config = render_declared(cls.scenario.client, shared_context(cls.global_context, stage_fixtures or {}, cls._client_reads), "client")
+                    cls._configure_client(config)
+                if cls.client is None and cls._client_kwargs is not None:
+                    cls._open_client(cls._client_kwargs)
             except _INTERRUPTS:
                 # A user function's pytest.exit() stops the run: no failure.
                 raise
             except Exception as e:
                 cls._init_failed = str(e)
                 raise StageExecutionError(f"Failed to initialize scenario: {e}") from e
-            cls._initialized = True
+
+    @classmethod
+    def _initialize_scenario(cls) -> None:
+        """Resolve what the scenario's chains share: its substitutions, its
+        ``ssl`` and ``auth`` (`_ScenarioParts`) and, unless it reads fixtures,
+        its ``client``, with the first client built from it: arguments httpx
+        refuses are refused in every chain."""
+        scenario = cls.scenario
+        assert scenario is not None, "create_test_class() seeds cls.scenario"
+        if not cls._context_resolved_at_collection:
+            cls.global_context = base_global_context(process_substitutions(scenario.substitutions))
+        ssl = render_declared(scenario.ssl, cls.global_context, "ssl")
+        config = render_declared(scenario.client, cls.global_context, "client") if not cls._client_reads else None
+        auth = None
+        if scenario.auth is not None:
+            auth = build_auth(render_declared(scenario.auth, cls.global_context, "auth", validate=validate_rendered_scenario_auth), scenario.auth)
+        cls._parts = _ScenarioParts(ssl, auth)
+        if config is not None:
+            cls._open_client(cls._configure_client(config))
+        cls._initialized = True
+
+    @classmethod
+    def _configure_client(cls, config: ClientConfig) -> dict[str, Any]:
+        """Take ``config`` as the resolved ``client``, and return the client
+        arguments made of it and the scenario's parts."""
+        assert cls._parts is not None, "_initialize_scenario() sets cls._parts"
+        cls._client_kwargs = build_client_kwargs(config, cls._parts.ssl, cls._parts.auth, cls.scenario_dir)
+        cls._client_config = config
+        return cls._client_kwargs
+
+    @classmethod
+    def _open_client(cls, kwargs: dict[str, Any]) -> None:
+        """Build the chain's client, with the cookies waiting for one."""
+        client = httpx.Client(**kwargs)
+        if cls._waiting_cookies is not None:
+            client.cookies = cls._waiting_cookies
+        cls.client, cls._waiting_cookies = client, None
+
+    @classmethod
+    @contextmanager
+    def _resolving_shared(cls, field: SharedField, reads: frozenset[str]) -> Generator[None]:
+        """Around resolving the scenario's ``client`` or ``auth`` from the
+        running stage's fixtures, for the stages after it too.
+
+        One of ``reads`` that is function-scoped is refused, as in a
+        connection's params (`_open_connection`): the next stage would use its
+        value after its teardown. So is what a factory fixture called in the
+        block returns, when that is a context manager: it is exited with the
+        stage, while the value it gave would stay in use.
+        """
+        if narrow := sorted(name for name in reads if cls.fixture_scopes.get(name) == "function"):
+            raise StageExecutionError(
+                f"'{field}' reads fixture '{narrow[0]}', which is function-scoped: it is resolved once for all the scenario's stages, "
+                f'so the fixture must last as long. Give it class scope or wider, as in @pytest.fixture(scope="session")'
+            )
+        resources = _IterationContextManagers()
+        token = _ITERATION_CONTEXT_MANAGERS.set(resources)
+        try:
+            yield
+        finally:
+            _ITERATION_CONTEXT_MANAGERS.reset(token)
+            entered = resources.close()
+            factories = [name for name, _ in entered]
+            _log_exit_errors(_exit_context_managers(entered))
+        if factories:
+            raise StageExecutionError(
+                f"'{field}' calls fixture '{factories[0]}', which returned a context manager: that ends with the stage, and '{field}' is kept "
+                f"for the later ones. Yield the value from the fixture itself, with class scope or wider"
+            )
 
     @classmethod
     def _resolve_always_run(cls, stage: Stage, stage_fixtures: dict[str, Any]) -> bool:
@@ -1067,7 +1166,7 @@ class Carrier:
         if isinstance(stage.always_run, bool):
             return stage.always_run
         if not cls._context_resolved_at_collection:
-            cls._ensure_initialized()
+            cls._ensure_initialized(stage_fixtures)
         try:
             return bool(walk(stage.always_run, stage_start_context(cls.global_context, stage_fixtures)))
         except TemplatesError as e:
@@ -1156,7 +1255,7 @@ class Carrier:
             if stage.skip_if is True:
                 pytest.skip(reason="skip_if: true")
 
-            cls._ensure_initialized()
+            cls._ensure_initialized(stage_fixtures)
 
             stage_context = stage_start_context(cls.global_context, stage_fixtures)
             stage_substitutions = process_substitutions(stage.substitutions, stage_context)
@@ -2241,7 +2340,8 @@ class Carrier:
     @classmethod
     def _end_chain(cls) -> None:
         """Clean up after a chain and return the class to `fresh_chain_state`,
-        keeping the scenario's initialization for the next chain.
+        keeping the scenario's initialization for the next chain, but for a
+        ``client`` resolved from this one's fixtures, or that failed to be.
 
         Each stage exits the context managers it entered, so the stage's list
         is empty by now, unless a thread a stage started entered one after the
@@ -2270,6 +2370,10 @@ class Carrier:
             guarded("Closing the HTTP client", client.close)
 
         cls._apply_state(fresh_chain_state())
+        if cls._client_reads:
+            cls._client_kwargs = cls._client_config = None
+            if cls._initialized:
+                cls._init_failed = None
         # maps[-1] is the pristine scenario context: saves only ever prepend layers.
         cls.global_context = base_global_context(cls.global_context.maps[-1])
         if interrupts:

@@ -21,7 +21,7 @@ from pytest_httpchain.models import (
     validate_rendered,
 )
 from pytest_httpchain.redaction import DEFAULT_REDACTION, Redaction
-from pytest_httpchain.scoping import base_global_context
+from pytest_httpchain.scoping import base_global_context, shared_reads
 from pytest_httpchain.templates import walk
 from pytest_httpchain.utils import make_marker, process_substitutions
 
@@ -89,6 +89,7 @@ def create_test_class(
             "global_context": base_global_context(scenario_context),
             "_context_resolved_at_collection": needs_collection_context,
             "max_parallel_iterations": max_parallel_iterations,
+            "_client_reads": shared_reads(scenario, "client"),
             # Mutable per-run state (client, abort flag, exchange bookkeeping):
             # owned per scenario, defined once in carrier.
             **fresh_scenario_state(),

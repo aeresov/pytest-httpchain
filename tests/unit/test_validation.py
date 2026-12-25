@@ -343,9 +343,15 @@ DIAGNOSED = [
         "scenario_builtin_named_function_in_scope.json",
         [(C.PARAMETRIZE_COLLECTION_RESOLUTION, "stages[0].parametrize", "resolve at collection time")],
     ),
-    # `client` resolves once per scenario, like ssl and auth: no fixtures, and
-    # only scenario substitutions.
-    ("client_template_fixture_ref.json", [(C.FIXTURE_IN_SCENARIO_TEMPLATE, "client", r"'client' templates: \['token'\]")]),
+    # `client` reads the scenario's own fixtures too, which every stage has:
+    # not one only some stages request, nor what a stage saves.
+    ("client_template_fixture_ref.json", []),
+    ("client_template_stage_fixture.json", [(C.FIXTURE_IN_SCENARIO_TEMPLATE, "client", r"'client' templates: \['token'\].*list it in the scenario's fixtures")]),
+    ("client_template_saved_value.json", [(C.SCENARIO_UNDEFINED_VAR, "client", r"\['api_root'\].*the client is built before any stage saves a value")]),
+    (
+        "client_template_unlisted_fixture.json",
+        [(C.SCENARIO_UNDEFINED_VAR, "client", r"\['server_url'\].*'client' reads the scenario's substitutions and the fixtures its \"fixtures\" list names")],
+    ),
     ("client_template_undefined.json", [(C.SCENARIO_UNDEFINED_VAR, "client", r"'client' templates: \['api_root'\]")]),
     # A built-in auth's credentials are templates like any other: a scenario's
     # resolve against scenario substitutions, a request's in the request's scope.
