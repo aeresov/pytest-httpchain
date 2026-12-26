@@ -932,6 +932,25 @@ class TestMultipart:
         form without inputs sends one, not none (httpx would send nothing)."""
         assert self._kwargs(tmp_path, {"multipart": {"fields": {"tags": []}}})["content"] == b"--XyZ--\r\n"
 
+    @pytest.mark.parametrize(
+        ("filename", "content_type"),
+        [
+            ("report.pdf", "application/pdf"),
+            ("REPORT.PDF", "application/pdf"),
+            ("backup.tar.gz", "application/x-tar"),
+            # A name is no URL, however much it looks like one.
+            ("data:text/html,x.txt", "text/plain"),
+            ("draft:2.png", "image/png"),
+            ("what? #1.png", "image/png"),
+            ("a/b.txt", "text/plain"),
+            (".png", "application/octet-stream"),
+            ("no-extension", "application/octet-stream"),
+        ],
+    )
+    def test_content_type_guessed_from_the_filename(self, tmp_path, filename, content_type):
+        kwargs = self._kwargs(tmp_path, {"multipart": {"files": {"f": {"content": "x", "filename": filename}}}}, headers={})
+        assert f"\r\nContent-Type: {content_type}\r\n".encode() in kwargs["content"]
+
     def test_boundary_is_fresh_and_named_in_the_content_type(self, tmp_path):
         kwargs = self._kwargs(tmp_path, {"multipart": {"fields": {"a": "1"}}}, headers={"X-Other": "1"})
         content_type = kwargs["headers"]["Content-Type"]

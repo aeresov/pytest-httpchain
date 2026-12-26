@@ -27,7 +27,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple, NoReturn, cast, override
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import unquote, unquote_to_bytes, urljoin, urlsplit
 
 import attrs
 import jsonschema
@@ -1240,7 +1240,7 @@ class _LocalFiles:
         if parts.netloc not in ("", "localhost") or unquote(parts.path).replace("\\", "/").startswith("//"):
             raise _Refused(f"names {shown}, a file on another host: nothing is read over the network, so keep it in a local file")
         try:
-            path = Path.from_uri(uri)
+            path = _path_of_file_uri(uri)
             # A name no file can have, a lone surrogate: Python 3.13 refuses
             # it converting the URI, 3.14 only once the path is used, where
             # exists() would read it as a file that is not there.
@@ -1261,6 +1261,25 @@ class _LocalFiles:
             raise _Refused(f"names {named}, which cannot be read as JSON: {e}") from e
         self.names[id(document)] = str(path)
         return document
+
+
+def _path_of_file_uri(uri: str) -> Path:
+    """The path a ``file:`` URI names, or a ValueError, as `Path.from_uri` has
+    it, which Python 3.12 lacks."""
+    path = uri.removeprefix("file:")
+    if path.startswith("///"):
+        path = path[2:]
+    elif path.startswith("//localhost/"):
+        path = path[11:]
+    # The slash before a drive ("/C:/") or a UNC path ("///host/").
+    if path.startswith("///") or (path[:1] == "/" and path[2:3] in (":", "|")):
+        path = path[1:]
+    if path[1:2] == "|":
+        path = f"{path[:1]}:{path[2:]}"
+    local = Path(os.fsdecode(unquote_to_bytes(path)))
+    if not local.is_absolute():
+        raise ValueError(f"URI is not absolute: {uri!r}")
+    return local
 
 
 def _specification_of(document: Any, default: referencing.Specification[Any]) -> referencing.Specification[Any]:

@@ -130,6 +130,7 @@ class _Barrier:
     def __init__(self) -> None:
         self.arrived = 0
         self.met = asyncio.Event()
+        self.transports: list[asyncio.Transport] = []
 
     async def answer(self, target: str) -> tuple[int, bytes]:
         url = urlsplit(target)
@@ -155,6 +156,7 @@ class _BarrierConnection(asyncio.Protocol):
 
     def connection_made(self, transport) -> None:
         self.transport = transport
+        self.barrier.transports.append(transport)
         self.h2: h2.connection.H2Connection | None = None
         if transport.get_extra_info("ssl_object").selected_alpn_protocol() == "h2":
             self.h2 = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False, header_encoding="utf-8"))
@@ -226,7 +228,9 @@ def _serve_barrier(context: ssl.SSLContext) -> Generator[str]:
         async with server:
             started.set_result((server.sockets[0].getsockname()[1], loop, stop))
             await stop
-            server.close_clients()
+            # Server.close_clients(), which Python 3.12 lacks.
+            for transport in barrier.transports:
+                transport.close()
 
     thread = threading.Thread(target=asyncio.run, args=(serve(),), name="barrier-tls-server")
     thread.start()
