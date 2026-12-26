@@ -3770,18 +3770,24 @@ class TestUnpickedStage:
 
     def test_fails_when_another_iteration_sent_a_request(self):
         """Iteration 1 finds the value missing while iteration 0's request,
-        which fails, is on its way."""
-        sent = threading.Event()
+        which fails, is on its way: it is answered once iteration 1 has failed
+        and begun its exits."""
+        sent, failed = threading.Event(), threading.Event()
 
         def respond(request: httpx.Request) -> httpx.Response:
             sent.set()
-            time.sleep(0.1)
+            failed.wait(5)
             return httpx.Response(500)
+
+        @contextmanager
+        def once_sent():
+            yield sent.wait(5)
+            failed.set()
 
         ended = self._run(
             respond,
-            {"wait": lambda: sent.wait(5)},
-            request={"url": "http://t.test/{{ i == 0 or (wait() and gone) }}"},
+            {"once_sent": once_sent},
+            request={"url": "http://t.test/{{ i == 0 or (once_sent() and gone) }}"},
             parallel={"foreach": [{"individual": {"i": [0, 1]}}]},
             response=[{"verify": {"status": 200}}],
         )
