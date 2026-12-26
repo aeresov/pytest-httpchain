@@ -89,3 +89,13 @@ def test_warnings_of_the_imported_are_not_shown(recwarn):
     assert not recwarn
     with pytest.raises(DeprecationWarning):
         warnings.warn("old", DeprecationWarning, stacklevel=1)
+
+
+def test_a_finder_without_find_spec_is_passed_over(monkeypatch, imported):
+    """As Python's own import does."""
+    module = ModuleType("somewhere_else")
+    imported(somewhere_else=module)
+    monkeypatch.setattr(sys, "meta_path", [object(), *sys.meta_path])
+    with as_at_startup():
+        assert "somewhere_else" not in sys.modules
+    assert sys.modules["somewhere_else"] is module
