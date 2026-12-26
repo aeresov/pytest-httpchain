@@ -1,5 +1,6 @@
 """Reference path and JSON pointer helpers for reference resolution."""
 
+import os
 import re
 import warnings
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -45,7 +46,7 @@ def validate_ref_path(ref_path: str, base_path: Path, root_path: Path, max_paren
     outside_root: list[Path] = []
     for base in paths_to_try:
         try:
-            resolved = (base / ref_path).resolve()
+            resolved = _resolve(base / ref_path)
         except ValueError as e:
             # A lone surrogate the filesystem encoding cannot hold, one JSON \u
             # escape away (a NUL is refused above). The OS call's ValueError is
@@ -65,7 +66,7 @@ def validate_ref_path(ref_path: str, base_path: Path, root_path: Path, max_paren
                 f"Reference path '{ref_path}' resolves outside the reference root {root_path_resolved}:\n  - {paths_msg}\n"
                 f"References must stay within the root; move the file inside it, or set the root explicitly (--root-path)."
             )
-        tried_paths = [str((base / ref_path).resolve()) for base in paths_to_try]
+        tried_paths = [str(_resolve(base / ref_path)) for base in paths_to_try]
         paths_msg = "\n  - ".join(tried_paths)
         raise ReferenceResolverError(f"Reference path '{ref_path}' not found. Tried:\n  - {paths_msg}")
 
@@ -81,6 +82,12 @@ def validate_ref_path(ref_path: str, base_path: Path, root_path: Path, max_paren
         )
 
     return candidates[0]
+
+
+def _resolve(path: Path) -> Path:
+    """`Path.resolve`, which until Python 3.13 raises a RuntimeError for a
+    symbolic link that leads to itself: a file that is not there."""
+    return Path(os.path.realpath(path))
 
 
 def parse_json_pointer(pointer: str) -> list[str]:

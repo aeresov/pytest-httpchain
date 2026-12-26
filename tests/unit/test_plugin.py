@@ -1,10 +1,12 @@
 """The plugin's start: its settings, what it collects, and what waits for a
 scenario (`scenario_hooks`)."""
 
+import inspect
 import logging
+import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -12,15 +14,45 @@ import pytest
 import pytest_httpchain
 from pytest_httpchain import connections, scenario_hooks
 from pytest_httpchain.constants import ConfigOptions
-from pytest_httpchain.plugin import _HTTPX_LOG_FILTER, _SCENARIO_HOOKS, _load_scenario_hooks, _LoggedAborts, pytest_collect_file
+from pytest_httpchain.plugin import _HTTPX_LOG_FILTER, _SCENARIO_HOOKS, _LoggedAborts, _start_scenario_hooks, pytest_collect_file
 from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION
 
 
 def test_the_package_offers_what_it_imports_later():
     assert pytest_httpchain.ProtocolAdapter is connections.ProtocolAdapter
     assert {name for name in pytest_httpchain.__all__ if hasattr(pytest_httpchain, name)} == {"ProtocolAdapter", "ScenarioValidationWarning"}
+    assert "ProtocolAdapter" in dir(pytest_httpchain)
     with pytest.raises(AttributeError, match="module 'pytest_httpchain' has no attribute 'Adapter'"):
         _ = pytest_httpchain.Adapter
+
+
+@pytest.mark.parametrize(
+    ("hook", "called"),
+    [
+        *((hook, hook) for hook in ("pytest_collection_modifyitems", "pytest_runtest_setup", "pytest_runtest_teardown", "pytest_runtest_makereport", "pytest_sessionfinish")),
+        *((hook, hook) for hook in ("pytest_itemcollected", "pytest_collection_finish", "pytest_report_collectionfinish")),
+        ("pytest_runtest_logreport", "abort_reported"),
+        ("pytest_runtest_logreport", "before_stepwise"),
+        ("pytest_unconfigure", "stop"),
+    ],
+)
+def test_a_run_with_scenarios_has_its_hooks_called(pytester, hook, called):
+    """Those of `scenario_hooks`, which pytest does not register itself."""
+    calls = []
+
+    def wrapper(*_):
+        calls.append(called)
+        return (yield)
+
+    config = pytester.parseconfigure()
+    function = getattr(scenario_hooks, called)
+    config.stash[_SCENARIO_HOOKS] = MagicMock(**{called: wrapper if inspect.isgeneratorfunction(function) else lambda *_: calls.append(called)})
+    known = {"config": config, "session": SimpleNamespace(config=config), "item": SimpleNamespace(config=config)}
+    ours = [plugin for plugin in config.pluginmanager.get_plugins() if getattr(plugin, "__module__", getattr(plugin, "__name__", "")) == "pytest_httpchain.plugin"]
+    others = [plugin for plugin in config.pluginmanager.get_plugins() if plugin not in ours]
+    caller = config.pluginmanager.subset_hook_caller(hook, others)
+    caller(**{name: known.get(name, MagicMock()) for name in caller.spec.argnames})
+    assert calls == [called]
 
 
 def test_a_failed_report_in_a_run_without_scenarios(pytester):
@@ -66,7 +98,7 @@ class TestPytestConfigure:
         pytester.makeini(f"[pytest]\n{ConfigOptions.MAX_COMPREHENSION_LENGTH} = 7\n")
         config = pytester.parseconfigure()
         assert simpleeval.MAX_COMPREHENSION_LENGTH == before
-        _load_scenario_hooks(config)
+        _start_scenario_hooks(config)
         assert simpleeval.MAX_COMPREHENSION_LENGTH == 7
 
         config._ensure_unconfigure()
@@ -159,7 +191,7 @@ def test_redaction_rules_from_ini(pytester, ini, headers, query_params, har_reda
     httpchain_har_redact and none otherwise."""
     pytester.makeini(f"[pytest]\n{ini}\n")
     config = pytester.parseconfigure()
-    _load_scenario_hooks(config)
+    _start_scenario_hooks(config)
 
     redaction = config.stash[scenario_hooks._REDACTION]
     assert (redaction.headers, redaction.query_params) == (headers, query_params)
@@ -182,7 +214,7 @@ def test_redaction_rules_from_ini(pytester, ini, headers, query_params, har_reda
 def test_message_key_rules_from_ini(pytester, ini, message_keys):
     pytester.makeini(f"[pytest]\n{ini}\n")
     config = pytester.parseconfigure()
-    _load_scenario_hooks(config)
+    _start_scenario_hooks(config)
     assert config.stash[scenario_hooks._REDACTION].message_keys == message_keys
 
 
@@ -207,11 +239,19 @@ def test_httpx_request_log_is_redacted_for_the_session(pytester):
     assert log_filter not in httpx_logger.filters
 
 
+@pytest.mark.parametrize("module", [None, MagicMock()], ids=["dropped", "mock"])
+def test_a_url_of_an_httpx_since_replaced_is_redacted(pytester, monkeypatch, module):
+    """By a test, under a client that is still sending."""
+    log_filter = pytester.parseconfigure().stash[_HTTPX_LOG_FILTER]
+    record = logging.makeLogRecord({"msg": "%s", "args": (httpx.URL("https://x.test/?token=t"),)})
+    monkeypatch.setitem(sys.modules, "httpx", module)
+    assert log_filter.filter(record)
+    assert record.getMessage() == "https://x.test/?token=[REDACTED]"
+
+
 def _collect_parent(suffix: str) -> MagicMock:
     parent = MagicMock()
     parent.config.getini.return_value = suffix
-    parent.config.stash = pytest.Stash()
-    parent.config.stash[_SCENARIO_HOOKS] = MagicMock()
     return parent
 
 
@@ -232,8 +272,8 @@ def _collect_parent(suffix: str) -> MagicMock:
 def test_collect_file_matches(suffix, filename, expected_name):
     parent = _collect_parent(suffix)
     file_path = Path("/some/path") / filename
-    json_module = parent.config.stash[_SCENARIO_HOOKS].JsonModule
-    assert pytest_collect_file(file_path, parent) is json_module.from_parent.return_value
+    with patch("pytest_httpchain.plugin.JsonModule") as json_module:
+        assert pytest_collect_file(file_path, parent) is json_module.from_parent.return_value
     json_module.from_parent.assert_called_once_with(parent, path=file_path, name=expected_name)
 
 

@@ -26,12 +26,13 @@ import json
 import re
 from collections.abc import Iterable, Mapping
 from functools import lru_cache
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote_plus
 
-import httpx
-
 from pytest_httpchain.constants import DEFAULT_REDACT_HEADERS, DEFAULT_REDACT_MESSAGE_KEYS, DEFAULT_REDACT_QUERY_PARAMS
+
+if TYPE_CHECKING:
+    import httpx
 
 REDACTED = "[REDACTED]"
 
@@ -233,7 +234,7 @@ class Redaction:
             return self.url(value, by_name=by_name)
         return value
 
-    def header_items(self, headers: httpx.Headers) -> list[tuple[str, str]]:
+    def header_items(self, headers: "httpx.Headers") -> list[tuple[str, str]]:
         """Every header line as it may be shown. ``multi_items()``, so a repeated
         header (notably Set-Cookie, which must never be comma-folded) stays the
         separate wire lines it was sent as."""
@@ -258,7 +259,7 @@ class Redaction:
             return by_name or not is_boolean_text(value)
         return not by_name and is_jwt(value)
 
-    def url(self, url: str | httpx.URL, *, by_name: bool = False) -> str:
+    def url(self, url: "str | httpx.URL", *, by_name: bool = False) -> str:
         """A URL as it may be shown, otherwise exactly as written.
 
         The hidden parameters' values are replaced in the query and in a
@@ -273,7 +274,7 @@ class Redaction:
             before_query = _URL_AUTHORITY.sub(_redact_userinfo, before_query, count=1)
         return f"{before_query}{question_mark}{self._query(query, by_name=by_name)}{hash_mark}{self._query(fragment, by_name=by_name)}"
 
-    def error_text(self, text: str, headers: httpx.Headers) -> str:
+    def error_text(self, text: str, headers: "httpx.Headers") -> str:
         """An error message about a request with ``headers``, as it may be shown.
 
         A header value the message quotes is replaced by that value as the

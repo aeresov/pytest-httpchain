@@ -1,22 +1,21 @@
 """pytest plugin entry point (the ``pytest11`` hook module).
 
 Registers the ini options and ``--httpchain-output-dir``, checks their values,
-and collects ``test_<name>.<suffix>.json`` and ``.jsonc`` files. What the hooks
-do with the scenarios is `scenario_hooks`', loaded with a run's first scenario
-file: pytest imports this module in every run, scenarios or not, so it imports
-nothing at the top that takes long (`startup`). The hooks themselves are all
-here, and registered as pytest starts: pluggy calls them in an order that hangs
-on when each was.
+and has ``test_<name>.<suffix>.json`` and ``.jsonc`` files collected
+(`JsonModule`). What the hooks do with the scenarios is `scenario_hooks`',
+loaded as a run collects its first: pytest imports this module in every run,
+scenarios or not, so it imports nothing at the top that takes long (`startup`).
+The hooks themselves are all here, and registered as pytest starts: pluggy calls
+them in an order that hangs on when each was.
 """
 
 import functools
 import logging
 import re
-import sys
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, override
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard, override
 
 import pytest
 
@@ -35,9 +34,30 @@ from pytest_httpchain.constants import (
 from pytest_httpchain.startup import as_at_startup
 
 if TYPE_CHECKING:
+    import httpx
+
     from pytest_httpchain.redaction import Redaction
 
-# The `scenario_hooks` module, in a run that has found a scenario file.
+
+@functools.cache
+def load_scenario_hooks() -> types.ModuleType:
+    """The `scenario_hooks` module, and with it all the plugin has: what an
+    import left for later would load, under a name of the project's by then,
+    would be a library's second copy (`startup`)."""
+    with as_at_startup():
+        from pytest_httpchain import scenario_hooks
+    return scenario_hooks
+
+
+def pytest_plugin_registered(plugin: object) -> None:
+    """Load it at once in the tests of a pytest plugin. pytester's in-process
+    runs drop the modules they were the first to import, and the next one's user
+    functions would import another ``httpx`` than the plugin has."""
+    if getattr(plugin, "__name__", None) == "_pytest.pytester":
+        load_scenario_hooks()
+
+
+# The `scenario_hooks` module, in a run that has collected a scenario.
 _SCENARIO_HOOKS: pytest.StashKey[types.ModuleType] = pytest.StashKey()
 
 
@@ -46,13 +66,30 @@ def _scenario_hooks(config: pytest.Config) -> types.ModuleType | None:
     return config.stash.get(_SCENARIO_HOOKS, None)
 
 
-def _load_scenario_hooks(config: pytest.Config) -> types.ModuleType:
+def _start_scenario_hooks(config: pytest.Config) -> types.ModuleType:
     if (hooks := _scenario_hooks(config)) is None:
-        with as_at_startup():
-            from pytest_httpchain import scenario_hooks as hooks
+        hooks = load_scenario_hooks()
         hooks.start(config, config.stash[_REDACTION]())
         config.stash[_SCENARIO_HOOKS] = hooks
     return hooks
+
+
+class JsonModule(pytest.Module):
+    """Collector for one scenario file. pytest makes one of each it comes
+    across, those beside the only test file a run names too, and calls `collect`
+    where the run wants its tests."""
+
+    @override
+    def collect(self) -> Iterable[pytest.Item | pytest.Collector]:
+        return _start_scenario_hooks(self.config).collect_scenario(self)
+
+    @override
+    def _getobj(self) -> types.ModuleType:
+        """Nothing, until `collect` has set ``obj`` to a module that carries the
+        test class. ``Module._getobj`` would import ``self.path`` as a Python
+        module, a .json or .jsonc file, so it is overridden (the extension point
+        ``_pytest.python.PyobjMixin`` documents)."""
+        raise AttributeError(f"{self.nodeid} is not collected yet")
 
 
 def pytest_collect_file(file_path: Path, parent: pytest.Collector) -> pytest.Collector | None:
@@ -65,7 +102,7 @@ def pytest_collect_file(file_path: Path, parent: pytest.Collector) -> pytest.Col
     """
     suffix: str = parent.config.getini(ConfigOptions.SUFFIX)
     if file_match := scenario_file_pattern(suffix).fullmatch(file_path.name):
-        return _load_scenario_hooks(parent.config).JsonModule.from_parent(parent, path=file_path, name=file_match["name"])
+        return JsonModule.from_parent(parent, path=file_path, name=file_match["name"])
     return None
 
 
@@ -149,10 +186,7 @@ def pytest_testnodedown(node: Any) -> None:
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter, config: pytest.Config) -> None:
     if added := config.stash.get(_ADDED_BY_WORKERS, None):
-        with as_at_startup():
-            from pytest_httpchain.selection import Added, summary_lines
-        stages = {scenario: Added(tuple(earlier), tuple(cleanup)) for scenario, (earlier, cleanup) in added.items()}
-        for line in summary_lines(stages, config.get_verbosity()):
+        for line in load_scenario_hooks().added_by_worker(added, config.get_verbosity()):
             terminalreporter.write_line(line)
 
 
@@ -260,11 +294,15 @@ class _HttpxUrlRedaction(logging.Filter):
 
     @override
     def filter(self, record: logging.LogRecord) -> bool:
-        # httpx is imported by whoever logs one of its URLs.
-        url_type = getattr(sys.modules.get("httpx"), "URL", None)
-        if url_type is not None and isinstance(record.args, tuple) and any(isinstance(arg, url_type) for arg in record.args):
-            record.args = tuple(self.redaction().url(arg) if isinstance(arg, url_type) else arg for arg in record.args)
+        if isinstance(record.args, tuple) and any(map(_is_httpx_url, record.args)):
+            record.args = tuple(self.redaction().url(arg) if _is_httpx_url(arg) else arg for arg in record.args)
         return True
+
+
+def _is_httpx_url(value: object) -> TypeGuard["httpx.URL"]:
+    """By the name of its type: whichever ``httpx`` it is of, one that a test
+    has since replaced or dropped included, it is not to be shown."""
+    return any(t.__name__ == "URL" and t.__module__.partition(".")[0] == "httpx" for t in type(value).__mro__)
 
 
 _HTTPX_LOG_FILTER: pytest.StashKey[_HttpxUrlRedaction] = pytest.StashKey()

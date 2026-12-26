@@ -518,7 +518,9 @@ def test_only_the_picked_stages_run_if_pytest_renames_its_matcher(pytester, run_
 
 @pytest.mark.slow
 def test_the_plugin_loads_if_pytest_renames_its_matchers(pytester):
-    result = pytester.runpython_c("import _pytest.mark as m, _pytest.mark.expression as e; del m.KeywordMatcher, m.MarkMatcher, e.Expression; import pytest_httpchain.plugin")
+    result = pytester.runpython_c(
+        "import _pytest.mark as m, _pytest.mark.expression as e; del m.KeywordMatcher, m.MarkMatcher, e.Expression; import pytest_httpchain.scenario_hooks"
+    )
     assert result.ret == 0, str(result.stderr)
 
 

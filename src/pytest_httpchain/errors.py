@@ -1,7 +1,12 @@
 from datetime import datetime
+from typing import TYPE_CHECKING
 
-import httpx
 import pytest
+
+if TYPE_CHECKING:
+    # User code imports its errors from here, perhaps where `httpx` is a
+    # directory of the project's (`startup`).
+    import httpx
 
 # Raised by user code a call runs, or by a user module as it is imported,
 # these are never taken for a stage's failure by the plugin's catch-alls:
@@ -15,7 +20,7 @@ import pytest
 # pass), a `closed: true` wait passes, its message naming the interrupt, and
 # an end no stage sees is logged as a warning when that connection's session
 # ends (the scenario's end, a close or a reopening). At collection,
-# plugin.JsonModule.collect reports pytest.exit()'s as the file's error,
+# scenario_hooks.collect_scenario reports pytest.exit()'s as the file's error,
 # while a SystemExit ends pytest's session with its internal error; and
 # `validate --deep`, in no run, reports a module's pytest.exit() or
 # SystemExit at import as that module's failure to import. pytest.exit()'s
@@ -72,8 +77,8 @@ class StageExecutionError(HttpChainError):
     def __init__(
         self,
         message: str,
-        request: httpx.Request | None = None,
-        response: httpx.Response | None = None,
+        request: "httpx.Request | None" = None,
+        response: "httpx.Response | None" = None,
         started: datetime | None = None,
         *,
         retryable: bool | None = None,

@@ -4,6 +4,7 @@ Never run at collection time; every finding is a warning.
 """
 
 import inspect
+import os
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -67,7 +68,8 @@ def check_scenario_deep(
 
     saved_path = list(sys.path)
     try:
-        entries = [*(str(Path(p).resolve()) for p in (syspaths or [])), str(Path.cwd())]
+        # Not Path.resolve(), which raises for a link that leads to itself on Python 3.12.
+        entries = [*(os.path.realpath(p) for p in (syspaths or [])), str(Path.cwd())]
         sys.path[:0] = list(dict.fromkeys(entries))
         # Consumed inside the try: the checks import user modules, so they must
         # run while the temporary sys.path entries are in place.

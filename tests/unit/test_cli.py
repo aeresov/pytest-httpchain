@@ -538,6 +538,14 @@ def test_validate_deep(project, args, exit_code, reports_import, given):
     assert ("does_not_exist" in result.output) is reports_import
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="making a symbolic link takes a privilege there")
+def test_validate_deep_with_a_syspath_that_leads_to_itself(project):
+    f = _write(project / "test_deep.http.json", OK)
+    (project / "loop").symlink_to(project / "loop")
+    result = runner.invoke(app, ["validate", "--deep", "--syspath", str(project / "loop"), str(f)])
+    assert (result.exit_code, result.output) == (0, f"{f}: OK\n")
+
+
 # --- validate over directories ---
 
 

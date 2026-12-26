@@ -721,11 +721,11 @@ class TestBodySchemaFileWithPointer:
         message = self._failure("a\x00b.json", {}, tmp_path, status=201)
         # Escaped as repr() escapes it: a Windows path's backslashes too.
         shown = repr(str(tmp_path / "a\x00b.json"))[1:-1]
-        assert message.split("\n") == [
-            "2 verification checks failed:",
-            "  1. Status code doesn't match: expected 201, got 200",
-            f"  2. Error reading body schema file '{shown}': stat: embedded null character in path",
-        ]
+        *lines, last = message.split("\n")
+        assert lines == ["2 verification checks failed:", "  1. Status code doesn't match: expected 201, got 200"]
+        # Python's own words from there on, which change with its patch releases.
+        assert last.startswith(f"  2. Error reading body schema file '{shown}': ")
+        assert "embedded null" in last
 
     @pytest.mark.parametrize(
         ("ref", "reason"),
