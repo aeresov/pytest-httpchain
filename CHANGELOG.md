@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-26
+
 ### Added
 
 - **A shared login and base URL.** A scenario's `client` and `auth` can read the fixtures the scenario
@@ -22,12 +24,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `get()` and `exists()` in a scenario's `client` and `auth` find the scenario's fixtures, and in `auth`
-  saved values too, where the name is written out in the call. They never did before: `"bearer": "{{ get('token', 'anon') }}"` sent `anon` in every
-  stage, also after the login. Two things follow for a scenario that uses them there. If the name is a
-  fixture of function scope, the run now fails and says to widen it. And its login may be built more than
-  once: for each param of a parametrized fixture, and after each save of the name.
-- `HTTPCHAIN016` for a fixture in `client` or `auth` now means that only some stages request it, and says
-  to list it in the scenario's `fixtures`.
+  saved values too, where the name is written out in the call. They never did before:
+  `"bearer": "{{ get('token', 'anon') }}"` sent `anon` in every stage, also after the login. Three things
+  follow for a scenario that uses them there. If the name is a fixture of function scope, the run now
+  fails and says to widen it. Its login may be built more than once: for each param of a parametrized
+  fixture, and after each save of the name. And if that login fails, an `always_run` stage that sends it
+  fails with the same message, where it was skipped.
+- A scenario fails to start when a function in its `substitutions`, or in an `auth` that reads no fixture
+  and no saved value, ends with `pytest.fail()` or `sys.exit()`, as it did for any other exception. So an
+  `xfail` mark no longer turns that into an expected failure: use `pytest.xfail()` in the function for a
+  login that may be missing.
+- `HTTPCHAIN016` for a fixture in `client` or `auth` now means that only stages request it, and says to
+  list it in the scenario's `fixtures`.
 
 ### Fixed
 
@@ -35,11 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The message now names the type it returned and says what to return instead.
 - A user function that ended a stage with `pytest.fail()` or `sys.exit()` had the stage's fixtures printed
   in the report, a token among them included: pytest shows what called the function, with its arguments.
-  The report now starts at your function. `--full-trace` still shows everything.
-- A login function for a scenario's `auth` that refused with `pytest.fail()` was called again by every
-  `always_run` stage after it, which could lock the account. It is called once, as when it raises any other
-  exception, and those stages skip and say why. The same goes for a function in the scenario's
-  `substitutions`.
+  The report now starts at your function, whose own arguments it still shows. Where a plugin such as
+  pytest-timeout ended the stage, it shows the line the stage was at. `--full-trace` shows everything.
+- A login function for a scenario's `auth` that refused with `pytest.fail()` or `sys.exit()` was called
+  again by every `always_run` stage after it, which could lock the account. It is called once, as when it
+  raises any other exception, and those stages do not run and say why. The same goes for a function in the
+  scenario's `substitutions`.
 
 ## [0.24.3] - 2026-12-25
 
@@ -2458,7 +2467,8 @@ This release carries a test-suite and CI pass.
 - Configurable test file suffix (default: `http`)
 - Configurable `$ref` path traversal depth
 
-[Unreleased]: https://github.com/aeresov/pytest-httpchain/compare/v0.24.3...HEAD
+[Unreleased]: https://github.com/aeresov/pytest-httpchain/compare/v0.25.0...HEAD
+[0.25.0]: https://github.com/aeresov/pytest-httpchain/compare/v0.24.3...v0.25.0
 [0.24.3]: https://github.com/aeresov/pytest-httpchain/compare/v0.24.2...v0.24.3
 [0.24.2]: https://github.com/aeresov/pytest-httpchain/compare/v0.24.1...v0.24.2
 [0.24.1]: https://github.com/aeresov/pytest-httpchain/compare/v0.24.0...v0.24.1
