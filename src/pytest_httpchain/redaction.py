@@ -31,17 +31,9 @@ from urllib.parse import unquote_plus
 
 import httpx
 
-REDACTED = "[REDACTED]"
+from pytest_httpchain.constants import DEFAULT_REDACT_HEADERS, DEFAULT_REDACT_MESSAGE_KEYS, DEFAULT_REDACT_QUERY_PARAMS
 
-# The ini defaults (`httpchain_redact_headers`, `httpchain_redact_query_params`):
-# the credential carriers common enough that a report showing them is a leak,
-# those that say so themselves (`names_secret`) included, for a reader of the
-# setting. A list of a user's own replaces these names, and only these.
-DEFAULT_REDACT_HEADERS = ("Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie", "X-API-Key", "API-Key", "X-Auth-Token")
-DEFAULT_REDACT_QUERY_PARAMS = ("access_token", "refresh_token", "id_token", "api_key", "apikey", "client_secret", "password", "token")
-# And `httpchain_redact_message_keys`: both lists, lowercased, as a message's
-# keys are matched (case-insensitively).
-DEFAULT_REDACT_MESSAGE_KEYS = tuple(dict.fromkeys(name.lower() for name in (*DEFAULT_REDACT_HEADERS, *DEFAULT_REDACT_QUERY_PARAMS)))
+REDACTED = "[REDACTED]"
 
 # Headers whose value is a URL, which can carry the same query credentials a
 # request URL does: a redirect's Location is how OAuth hands a code or token over.

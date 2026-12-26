@@ -278,6 +278,8 @@ containers = ["pytest_httpchain"]
 exhaustive = true
 layers = [
     "plugin | cli",
+    # What the plugin's hooks do, loaded with a run's first scenario file.
+    "scenario_hooks",
     # selection puts back, on pytest's items, the stages completion names.
     "selection",
     # chains is the item side of a scenario's stage order, which the plugin's
@@ -310,7 +312,8 @@ layers = [
     "models",
     "templates | jsonref",
     "wire_codec",
-    "errors | constants | warnings",
+    # startup: how the plugin and the package import the rest once it is needed.
+    "errors | constants | warnings | startup",
 ]
 
 # Horizontal refinement the layers contract cannot express: models sits above

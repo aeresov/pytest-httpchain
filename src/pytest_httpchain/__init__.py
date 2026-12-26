@@ -6,7 +6,22 @@ comments and trailing commas allowed in either) with ``$ref`` support,
 stage talks over a protocol adapter instead (`ProtocolAdapter`).
 """
 
-from pytest_httpchain.connections import ProtocolAdapter
+from typing import TYPE_CHECKING
+
+from pytest_httpchain.startup import as_at_startup
 from pytest_httpchain.warnings import ScenarioValidationWarning
+
+if TYPE_CHECKING:
+    from pytest_httpchain.connections import ProtocolAdapter
+else:
+    # Not for a type checker, which would take any name for one of the package's.
+    def __getattr__(name):
+        """`ProtocolAdapter`, imported when asked for (`startup`)."""
+        if name != "ProtocolAdapter":
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+        with as_at_startup():
+            from pytest_httpchain.connections import ProtocolAdapter
+        return ProtocolAdapter
+
 
 __all__ = ["ProtocolAdapter", "ScenarioValidationWarning"]

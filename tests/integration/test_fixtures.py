@@ -56,6 +56,26 @@ def test_factory_fixture_context_manager_exits_with_its_stage(run_scenario, call
     result.stdout.fnmatch_lines([f"*{line}*"])
 
 
+@pytest.mark.parametrize("fixture", ["raise RuntimeError('no database')", "yield\n                raise RuntimeError('no database')"], ids=["set-up", "teardown"])
+def test_a_fixture_error_shows_little_of_the_plugin(pytester, run_scenario, fixture):
+    """pytest prints the functions between it and the fixture, and the hooks
+    that wrap a stage's phases are two each: one is enough."""
+    pytester.makepyfile(
+        database=f"""
+            import pytest
+
+            @pytest.fixture
+            def database():
+                {fixture}
+        """
+    )
+    pytester.syspathinsert()
+    result = run_scenario({"stages": [stage("s", "/headers", fixtures=["server", "database"])]}, args=("-p", "database", "--tb=short"))
+    result.assert_outcomes(errors=1, passed=int(fixture.startswith("yield")))
+    result.stdout.fnmatch_lines(["*pytest_httpchain?plugin.py:*", "database.py:*", "E   RuntimeError: no database"])
+    assert "scenario_hooks" not in str(result.stdout)
+
+
 def _per_tenant(*stages):
     """A scenario whose every stage requests the class-scoped ``tenant`` fixture
     (params alpha, beta), so it runs as one chain per tenant."""
