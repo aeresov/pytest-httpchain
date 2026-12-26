@@ -45,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in the report, a token among them included: pytest shows what called the function, with its arguments.
   The report now starts at your function, whose own arguments it still shows. Where a plugin such as
   pytest-timeout ended the stage, it shows the line the stage was at. `--full-trace` shows everything.
+- When a `parametrize` mark set a name that a connection's `params` read, the message said to widen a
+  fixture, which could not help. It now says to give the mark `scope='class'`.
 - A login function for a scenario's `auth` that refused with `pytest.fail()` or `sys.exit()` was called
   again by every `always_run` stage after it, which could lock the account. It is called once, as when it
   raises any other exception, and those stages do not run and say why. The same goes for a function in the

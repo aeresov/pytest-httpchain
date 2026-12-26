@@ -404,7 +404,7 @@ class ScopedAdapter(LineJsonAdapter):
     output = result.stdout.str()
     assert f"RESOURCE-SETUP {effective_scope}" in output
     if effective_scope == "function":
-        assert "params read fixture 'resource', which is function-scoped" in output
+        assert "params read 'resource', which a parametrize mark sets for one stage at a time" in output
         assert "ADAPTER-CONNECTED" not in output
     else:
         assert output.count("ADAPTER-CONNECTED") == 1

@@ -74,6 +74,8 @@ def token(server_url):
     refused (`HTTPCHAIN016`), since `client` and `auth` are the scenario's.
 -   **They need `class` scope or wider.** A fixture of function scope is torn down after each stage,
     and the client and the login outlive it. Reading one fails the run with a message that says so.
+    The same goes for a value that a `parametrize` mark sets in a fixture's place: give the mark
+    `scope='class'`.
 -   **A fixture with `params`** gives each param its own address and login: the scenario
     [runs once per param](scenarios.md#parametrized-fixtures). Where one stage has a fixture set up
     anew, by a mark like `parametrize('tenant', ['other'], indirect=True)`, that stage gets the

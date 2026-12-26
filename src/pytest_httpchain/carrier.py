@@ -891,10 +891,10 @@ class Carrier:
 
     # Placeholders only: create_test_class() overrides every one of these per
     # scenario (the mutable ones from `fresh_scenario_state`) but
-    # ``fixture_scopes``, ``entry`` and ``snapshot_passed_exchanges``, which the
-    # plugin sets for each item as it is set up. This state must stay at class
-    # level — the stage methods are classmethods sharing one running context
-    # via `cls`.
+    # ``fixture_scopes``, ``marked_parameters``, ``entry`` and
+    # ``snapshot_passed_exchanges``, which the plugin sets for each item as it
+    # is set up. This state must stay at class level — the stage methods are
+    # classmethods sharing one running context via `cls`.
     scenario: ClassVar[Scenario | None] = None
     scenario_dir: ClassVar[Path | None] = None
     # What a body schema's references to files are held to: pytest's rootdir
@@ -944,6 +944,9 @@ class Carrier:
     # scope, set by the plugin as the item is set up: a fixture a
     # connection's params read must outlive the stage that opens it.
     fixture_scopes: ClassVar[Mapping[str, str]] = {}
+    # Those of them whose value, and so whose scope, is that of a parametrize
+    # mark: it is the mark that must change, not the fixture.
+    marked_parameters: ClassVar[Collection[str]] = frozenset()
     # And which set-up of it the item has, an object of its own for each: an
     # indirect parametrize on one stage has a fixture set up again within the
     # chain, and what the scenario's `client` and `auth` read of it is old.
@@ -1260,17 +1263,18 @@ class Carrier:
         """Around resolving the scenario's ``client`` or ``auth`` from the
         running stage's fixtures, for the stages after it too.
 
-        One of ``reads`` that is function-scoped is refused, as in a
-        connection's params (`_open_connection`): the next stage would use its
-        value after its teardown. So is what a factory fixture called in the
-        block returns, when that is a context manager: it is exited with the
-        stage, while the value it gave would stay in use.
+        One of ``reads`` that is function-scoped is refused
+        (`_refuse_function_scoped`): the next stage would use its value after
+        its teardown. So is what a factory fixture called in the block
+        returns, when that is a context manager: it is exited with the stage,
+        while the value it gave would stay in use.
         """
-        if narrow := sorted(name for name in reads if cls.fixture_scopes.get(name) == "function"):
-            raise StageExecutionError(
-                f"'{field}' reads fixture '{narrow[0]}', which is function-scoped: it is resolved once for all the scenario's stages, "
-                f'so the fixture must last as long. Give it class scope or wider, as in @pytest.fixture(scope="session")'
-            )
+        cls._refuse_function_scoped(
+            reads,
+            reader=f"'{field}' reads",
+            outlives=f"'{field}' is resolved once for all the scenario's stages",
+            widen='so the fixture must last as long. Give it class scope or wider, as in @pytest.fixture(scope="session")',
+        )
         resources = _IterationContextManagers()
         token = _ITERATION_CONTEXT_MANAGERS.set(resources)
         try:
@@ -1285,6 +1289,22 @@ class Carrier:
                 f"'{field}' calls fixture '{factories[0]}', which returned a context manager: that ends with the stage, and '{field}' is kept "
                 f"for the later ones. Yield the value from the fixture itself, with class scope or wider"
             )
+
+    @classmethod
+    def _refuse_function_scoped(cls, reads: Iterable[str], *, reader: str, outlives: str, widen: str) -> None:
+        """Fail when a fixture among ``reads`` ends with the running stage, for
+        what ``outlives`` it: ``widen`` says what the fixture needs. A value a
+        ``parametrize`` mark gives in its place ends with the stage whatever
+        the fixture's scope is, if there is a fixture at all."""
+        name = min((name for name in reads if cls.fixture_scopes.get(name) == "function"), default=None)
+        if name is None:
+            return
+        if name in cls.marked_parameters:
+            raise StageExecutionError(
+                f"{reader} '{name}', which a parametrize mark sets for one stage at a time, while {outlives}. "
+                f"Give the mark scope='class' to use its values there, or give its parameter another name"
+            )
+        raise StageExecutionError(f"{reader} fixture '{name}', which is function-scoped: {outlives}, {widen}")
 
     @classmethod
     def _resolve_always_run(cls, stage: Stage, stage_fixtures: dict[str, Any]) -> bool:
@@ -2334,11 +2354,12 @@ class Carrier:
         assert context is not None, "execute_stage sets a connection stage's params context before its attempts"
         scenario_fixtures = frozenset(cls.scenario.fixtures) if cls.scenario is not None else frozenset()
         read = extract_template_variables(config.params, defined=DefinedNames(scenario_fixtures, scenario_fixtures)) & scenario_fixtures
-        if narrow := sorted(fixture for fixture in read if cls.fixture_scopes.get(fixture) == "function"):
-            raise StageExecutionError(
-                f"Stage '{stage.name}': connection '{name}' params read fixture '{narrow[0]}', which is function-scoped: "
-                f"the connection outlives the stage that opens it, so a fixture its params read must be class-scoped or wider"
-            )
+        cls._refuse_function_scoped(
+            read,
+            reader=f"Stage '{stage.name}': connection '{name}' params read",
+            outlives="the connection outlives the stage that opens it",
+            widen="so a fixture its params read must be class-scoped or wider",
+        )
         cls.connections.prepare_open(name)
         # Factories called by these templates create resources for the session,
         # which outlives the iteration opening it. Capture their exits separately

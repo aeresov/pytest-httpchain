@@ -4406,6 +4406,14 @@ class TestConnectionStages:
             "the connection outlives the stage that opens it, so a fixture its params read must be class-scoped or wider"
         )
         carrier, scenario = self._carrier([{"name": "open", "connection": {"name": "dev", "open": True}}], fixtures=["token"], params={"peer": "carrier", "token": "{{ token }}"})
+        carrier.fixture_scopes, carrier.marked_parameters = {"token": "function"}, {"token"}
+        [outcome] = self._run(carrier, scenario, {"token": "t"})
+        assert outcome == (
+            "failed: Stage 'open': connection 'dev' params read 'token', which a parametrize mark sets for one stage at a time, "
+            "while the connection outlives the stage that opens it. "
+            "Give the mark scope='class' to use its values there, or give its parameter another name"
+        )
+        carrier, scenario = self._carrier([{"name": "open", "connection": {"name": "dev", "open": True}}], fixtures=["token"], params={"peer": "carrier", "token": "{{ token }}"})
         carrier.fixture_scopes = {"token": "class"}
         assert self._run(carrier, scenario, {"token": "t"}) == ["passed"]
 
