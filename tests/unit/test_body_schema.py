@@ -588,7 +588,8 @@ class TestReferences:
             ),
             pytest.param(
                 {"properties": {"a": {"$ref": "%FF.json"}}},
-                "$ref '%FF.json' names {uri}/%FF.json, which is not a local file path: 'utf-8' codec can't encode character '\\udcff'",
+                # As the path is encoded, on Windows as the URI is decoded.
+                "$ref '%FF.json' names {uri}/%FF.json, which is not a local file path: 'utf-8' codec can't ",
                 id="not-utf-8",
             ),
         ],

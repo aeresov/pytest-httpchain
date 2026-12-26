@@ -1241,9 +1241,9 @@ class _LocalFiles:
             raise _Refused(f"names {shown}, a file on another host: nothing is read over the network, so keep it in a local file")
         try:
             path = _path_of_file_uri(uri)
-            # Bytes that are not UTF-8 (`%FF`) are lone surrogates in a path,
-            # as one the URI itself holds is refused for: exists() would read
-            # such a name as a file that is not there.
+            # A lone surrogate, the URI's own or a byte that is not UTF-8
+            # (`%FF`, which Windows' decoding refuses already): exists() would
+            # read such a name as a file that is not there.
             str(path).encode("utf-8")
         except ValueError as e:
             raise _Refused(f"names {shown}, which is not a local file path: {e}") from e

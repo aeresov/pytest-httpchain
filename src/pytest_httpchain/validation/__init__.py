@@ -13,9 +13,10 @@ adds the semantic checks a JSON Schema cannot express. Every finding is a
   finds them, and the settings pytest's configuration gives a run on them
 """
 
+from pytest_httpchain.scenario_files import DiscoveryError, find_scenario_files
 from pytest_httpchain.validation.deep import check_scenario_deep
 from pytest_httpchain.validation.diagnostics import SEVERITY, Diagnostic, DiagnosticCode, ScenarioInfo, Severity, ValidateResult
-from pytest_httpchain.validation.discovery import DiscoveryError, configured_depth, configured_suffix, find_scenario_files
+from pytest_httpchain.validation.discovery import configured_depth, configured_suffix
 from pytest_httpchain.validation.loader import (
     is_alternatives_position,
     is_expected_value_position,

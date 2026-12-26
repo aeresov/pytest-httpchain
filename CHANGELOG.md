@@ -13,10 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- pytest starts faster where the plugin is installed. The plugin loads the libraries that run scenarios
-  when a run collects its first scenario, no longer as pytest starts. In our measurements that takes 0.35 s
-  off a run without scenarios, and 0.7 s with `-n 4`. A run with scenarios takes 0.35 s less with `-n 4`,
-  and as long as before in one process.
+- pytest starts faster where the plugin is installed. The plugin loads the libraries that run scenarios only
+  if there is a scenario file in what the run is to collect. In our measurements that takes 0.35 s off a run
+  without scenarios, and 0.7 s with `-n 4`. A run with scenarios takes 0.35 s less with `-n 4`, and as long
+  as before in one process.
 - An error as a stage's fixture is set up shows a few lines of the plugin's own code above it, where it was
   over twenty.
 - On Python 3.14, a `?` in a body schema's `$ref` to a file is part of the file's name, as it was on 3.13.
