@@ -26,6 +26,7 @@ from pytest_httpchain.plugin import (
     _fixture_scopes,
     _format_section,
     _LoggedAborts,
+    _marked_parameters,
     _passed_sections_shown,
     _register_connection_finalizers,
     _sections_will_be_shown,
@@ -56,6 +57,14 @@ class TestFixtureScopes:
         assert _fixture_scopes(SimpleNamespace()) == {}
 
 
+def test_marked_parameters_are_those_of_marks():
+    """Not a param of a fixture's own, which pytest keeps beside them."""
+    forms: tuple[Any, ...] = ("a, b", ["c", "d"])
+    marks = [*(pytest.mark.parametrize(names, [(1, 2)]).mark for names in forms), pytest.mark.parametrize(argnames="e", argvalues=[1], indirect=True).mark]
+    item: Any = SimpleNamespace(iter_markers=lambda name: marks if name == "parametrize" else [], callspec=SimpleNamespace(params={"a": 1, "own": 1}))
+    assert _marked_parameters(item) == {"a", "b", "c", "d", "e"}
+
+
 @pytest.fixture
 def connection_finalizers():
     class_callbacks, parent_callbacks, local_callbacks = [], [], []
@@ -81,6 +90,7 @@ def connection_finalizers():
         config=MagicMock(),
         getparent=lambda _: class_node,
         get_closest_marker=lambda _: None,
+        iter_markers=lambda _: [],
         _request=SimpleNamespace(_fixture_defs={"pool": parent, "local": local}),
     )
     item.config.stash = pytest.Stash()

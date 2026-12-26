@@ -368,6 +368,7 @@ def pytest_runtest_setup(item: pytest.Item) -> Iterator[None]:
         else:
             item.config.stash[_LAST_ITEM] = (item, cls.start_item())
         cls.fixture_scopes = _fixture_scopes(item)
+        cls.marked_parameters = _marked_parameters(item)
         cls.entry = item.stash.get(ENTRY, StageEntry())
         # A stage marked xfail is reported failed when it passes (strict).
         cls.snapshot_passed_exchanges = _passed_sections_shown(item.config) or item.get_closest_marker("xfail") is not None
@@ -492,6 +493,17 @@ def _fixture_scopes(item: pytest.Item) -> dict[str, str]:
     if (callspec := getattr(item, "callspec", None)) is not None:
         scopes.update({name: scope.value for name, scope in callspec._arg2scope.items()})
     return scopes
+
+
+def _marked_parameters(item: pytest.Item) -> frozenset[str]:
+    """The names ``item`` has a value for from a ``parametrize`` mark, its own
+    or the scenario's. A fixture's own ``params`` are none of them, though
+    pytest's callspec does not tell the two apart."""
+    names: set[str] = set()
+    for mark in item.iter_markers("parametrize"):
+        argnames = mark.args[0] if mark.args else mark.kwargs["argnames"]
+        names.update(name.strip() for name in argnames.split(",")) if isinstance(argnames, str) else names.update(argnames)
+    return frozenset(names)
 
 
 @pytest.hookimpl(optionalhook=True)

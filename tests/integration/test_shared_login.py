@@ -95,7 +95,7 @@ def test_a_function_scoped_fixture_is_refused(run_scenario, client):
     result.assert_outcomes(failed=1, skipped=1)
     result.stdout.fnmatch_lines(
         [
-            "*Failed to initialize scenario: 'client' reads fixture 'server', which is function-scoped: it is resolved once for all the scenario's "
+            "*Failed to initialize scenario: 'client' reads fixture 'server', which is function-scoped: 'client' is resolved once for all the scenario's "
             'stages, so the fixture must last as long. Give it class scope or wider, as in @pytest.fixture(scope="session")*'
         ]
     )
@@ -228,7 +228,7 @@ RETURNED_A_CONTEXT_MANAGER = (
         pytest.param(
             "short",
             {"bearer": "{{ short }}"},
-            "'auth' reads fixture 'short', which is function-scoped: it is resolved once for all the scenario's stages, so the fixture must last as long. "
+            "'auth' reads fixture 'short', which is function-scoped: 'auth' is resolved once for all the scenario's stages, so the fixture must last as long. "
             'Give it class scope or wider, as in @pytest.fixture(scope="session")',
             id="function-scoped",
         ),
@@ -290,10 +290,18 @@ def of_an_org(*stages: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def test_a_fixture_set_up_again_for_one_stage(run_scenario, own_fixtures):
+@pytest.mark.parametrize(
+    "mark",
+    [
+        pytest.param("parametrize('org', ['gamma'], indirect=True)", id="by-the-fixture"),
+        pytest.param("parametrize('org', [{'name': 'gamma'}], scope='class')", id="in-its-place"),
+    ],
+)
+def test_a_fixture_set_up_again_for_one_stage(run_scenario, own_fixtures, mark):
     """An indirect ``parametrize`` mark has pytest set the fixture up again for
-    that stage, and once more for those after it. Client and login follow, the
-    cookies stay, and nobody logs in twice for one set-up."""
+    that stage, and once more for those after it; any other gives the stage the
+    value itself. Client and login follow, the cookies stay, and nobody logs in
+    twice for one set-up."""
 
     def sent_as(name: str, authorization: str, **fields: Any) -> dict[str, Any]:
         sent = received(X_Org=name, Authorization=authorization)
@@ -304,7 +312,7 @@ def test_a_fixture_set_up_again_for_one_stage(run_scenario, own_fixtures):
         of_an_org(
             at("cookies", "/scoped-cookies"),
             sent_as("alpha", alpha, stage="before"),
-            sent_as("gamma", gamma, stage="other", marks=["parametrize('org', ['gamma'], indirect=True)"]),
+            sent_as("gamma", gamma, stage="other", marks=[mark]),
             sent_as("alpha", alpha, stage="after"),
             sent_as("alpha", alpha, stage="last"),
         ),
@@ -319,7 +327,7 @@ def test_a_fixture_set_up_again_for_one_stage(run_scenario, own_fixtures):
     [
         pytest.param("parametrize('org', [['gamma']], indirect=True)", "headers.X-Org\n  Input should be a valid string", id="unusable"),
         # The parameter stands for the fixture, for this stage alone.
-        pytest.param("parametrize('org', [{'name': 'own'}])", "'client' reads fixture 'org', which is function-scoped", id="parameter-of-the-same-name"),
+        pytest.param("parametrize('org', [{'name': 'own'}])", "'client' reads 'org', which a parametrize mark sets for one stage at a time", id="parameter-of-the-same-name"),
     ],
 )
 def test_a_client_that_fails_for_one_stage(run_scenario, own_fixtures, mark, reason):
@@ -329,6 +337,25 @@ def test_a_client_that_fails_for_one_stage(run_scenario, own_fixtures, mark, rea
     result.assert_outcomes(passed=2, failed=1)
     result.stdout.fnmatch_lines(["FAILED *- other*"])
     assert reason in result.stdout.str()
+
+
+def test_a_login_with_the_values_of_a_mark(run_scenario):
+    """There may be no fixture of that name, so none to widen: the message says
+    what the mark needs, and that does it."""
+
+    def with_mark(mark: str) -> dict[str, Any]:
+        checks = received(Authorization="Bearer {{ key }}")
+        stages = [at("one", "/headers", response=checks, fixtures=["key"]), at("two", "/headers", response=checks, fixtures=["key"])]
+        return {"marks": [mark], "fixtures": ["api_root", "key"], "client": {"base_url": "{{ api_root }}"}, "auth": {"bearer": "{{ key }}"}, "stages": stages}
+
+    result = run_scenario(with_mark("parametrize('key', ['a', 'b'])"))
+    assert (
+        "'auth' reads 'key', which a parametrize mark sets for one stage at a time, while 'auth' is resolved once for all the scenario's stages. "
+        "Give the mark scope='class' to use its values there, or give its parameter another name"
+    ) in result.stdout.str()
+    assert "function-scoped" not in result.stdout.str()
+
+    run_scenario(with_mark("parametrize('key', ['a', 'b'], scope='class')")).assert_outcomes(passed=4)
 
 
 def test_a_login_stage_in_a_shared_file(run_scenario):
