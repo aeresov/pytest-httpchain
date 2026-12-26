@@ -4569,15 +4569,20 @@ class TestConnectionStages:
         monkeypatch.setattr(carrier_module, "_wait_to_retry", lambda seconds, cancel: True)
         asked: list[str] = []
         late = connections_module.Session.late
-        monkeypatch.setattr(connections_module.Session, "late", lambda session, outcome, since: asked.append(outcome.result) or late(session, outcome, since))
         peer = helpers.peer("carrier")
+
+        def waits_for_one(session, outcome, since):
+            asked.append(outcome.result)
+            peer.push({"n": 1})
+            return late(session, outcome, since)
+
+        monkeypatch.setattr(connections_module.Session, "late", waits_for_one)
         carrier, scenario = self._carrier(
             [
                 {"name": "polls", "retry": {"attempts": 3, "delay": 0}, "connection": {"name": "dev", "send": {"op": "x"}, "expect": {"match": "n == `9`", "timeout": 0.02}}},
             ]
         )
         kept = self._recording(carrier)
-        threading.Timer(0.12, lambda: peer.push({"n": 1})).start()
         started = time.monotonic()
         [outcome] = self._run(carrier, scenario)
         assert outcome.endswith("(after 3 attempts)")
