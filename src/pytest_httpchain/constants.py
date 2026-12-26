@@ -1,4 +1,4 @@
-"""Ini option names, the scenario file-name grammar and the user-function name grammar."""
+"""Ini option names and defaults, the scenario file-name grammar and the user-function name grammar."""
 
 import functools
 import re
@@ -68,6 +68,22 @@ DEFAULT_REF_PARENT_TRAVERSAL_DEPTH = 3
 DEFAULT_MAX_PARALLEL_ITERATIONS = 10_000
 
 
+# The ``httpchain_redact_headers`` and ``httpchain_redact_query_params`` when
+# the ini options are unset: the credential carriers common enough that a report
+# showing them is a leak, those that say so themselves (`redaction.names_secret`)
+# included, for a reader of the setting. A list of a user's own replaces these
+# names, and only these.
+DEFAULT_REDACT_HEADERS = ("Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie", "X-API-Key", "API-Key", "X-Auth-Token")
+DEFAULT_REDACT_QUERY_PARAMS = ("access_token", "refresh_token", "id_token", "api_key", "apikey", "client_secret", "password", "token")
+# And `httpchain_redact_message_keys`: both lists, lowercased, as a message's
+# keys are matched (case-insensitively).
+DEFAULT_REDACT_MESSAGE_KEYS = tuple(dict.fromkeys(name.lower() for name in (*DEFAULT_REDACT_HEADERS, *DEFAULT_REDACT_QUERY_PARAMS)))
+
+# What an xdist worker tells the controller of the stages it added: the key in
+# its ``workeroutput``.
+ADDED_BY_WORKER = "httpchain_added"
+
+
 @functools.cache
 def scenario_file_pattern(suffix: str) -> re.Pattern[str]:
     """The names pytest collects as scenarios: ``test_<name>.<suffix>`` and one
@@ -84,8 +100,8 @@ class ConfigOptions(StrEnum):
 
     The ``httpchain_`` prefix is required: pytest ini options share one global
     namespace across plugins. Defaults are registered in
-    ``plugin.pytest_addoption`` (the redaction lists come from ``redaction``);
-    the HAR output directory is a CLI flag, not an ini option.
+    ``plugin.pytest_addoption``; the HAR output directory is a CLI flag, not an
+    ini option.
     """
 
     SUFFIX = "httpchain_suffix"

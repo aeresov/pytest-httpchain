@@ -754,7 +754,7 @@ class SkipCause:
     """Why a stage may end without committing its saves while the stages after
     it still run: its ``skip_if``, or a ``skip``, ``skipif`` or ``xfail`` mark of
     its own. pytest reports all of them skipped (an expected failure is a skip
-    carrying ``wasxfail``), which `plugin.pytest_runtest_makereport` leaves
+    carrying ``wasxfail``), which `scenario_hooks.pytest_runtest_makereport` leaves
     chain-healthy."""
 
     mark: str | None
