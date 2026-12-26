@@ -4,8 +4,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 if TYPE_CHECKING:
-    # User code imports its errors from here, perhaps where `httpx` is a
-    # directory of the project's (`startup`).
+    # This module is imported as every pytest run starts (`plugin`).
     import httpx
 
 # Raised by user code a call runs, or by a user module as it is imported,

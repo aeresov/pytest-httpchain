@@ -1,12 +1,11 @@
-"""The scenario files a directory given to ``validate`` holds, the
-``httpchain_suffix`` they are named by, and the
-``httpchain_ref_parent_traversal_depth`` their references are held to.
+"""The ``httpchain_suffix`` that names the scenario files of a directory given
+to ``validate``, and the ``httpchain_ref_parent_traversal_depth`` their
+references are held to.
 
-`find_scenario_files` walks a directory as pytest's collection does by default,
-and `configured_suffix` and `configured_depth` read their options from the
+`configured_suffix` and `configured_depth` read their options from the
 configuration file pytest would read for the same paths, so ``validate tests/``
-checks the files ``pytest tests/`` runs, loaded as collection loads them. A
-file pytest reads on the way is read as pytest reads it, and refused where the
+checks the files ``pytest tests/`` runs (`scenario_files.find_scenario_files`),
+loaded as collection loads them. A file pytest reads on the way is read as pytest reads it, and refused where the
 installed pytest refuses it: the configuration file, the ones it passes over
 for holding no pytest configuration, and those it reads after it in the same
 directory, to name the ones it ignores. All follow what pytest documents and
@@ -15,45 +14,23 @@ files with, and ``pytest.version_tuple`` where pytest's releases read a file
 differently), not ``_pytest``'s internals.
 """
 
-import errno
-import fnmatch
 import os
 import tomllib
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
 import iniconfig
 import pytest
 
-from pytest_httpchain.constants import DEFAULT_REF_PARENT_TRAVERSAL_DEPTH, DEFAULT_SUFFIX, ConfigOptions, check_suffix, scenario_file_pattern
-
-# pytest's default ``norecursedirs``, matched against a directory's name, as
-# pytest matches a pattern without a path separator (``fnmatch``, which ignores
-# case on Windows only). A project's own ``norecursedirs`` is not read: it often
-# hides scenarios pytest must not collect directly but that are still meant to
-# be valid (fixtures a test runs through pytester), and the other ways to leave
-# files out of a run (``--ignore``, a conftest's ``collect_ignore``) cannot be
-# read without running pytest.
-DEFAULT_NORECURSEDIRS = ("*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}")
-
-# The errors pytest's collection passes over when it looks at a directory's
-# entry: the entry is gone, is under something that is not a directory, is a
-# link to itself or a link loop (ELOOP; on Windows, error 1921), or its drive is
-# not ready (Windows error 21). Any other error stops the search.
-_IGNORED_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP)
-_IGNORED_WINERRORS = (21, 1921)
+from pytest_httpchain.constants import DEFAULT_REF_PARENT_TRAVERSAL_DEPTH, DEFAULT_SUFFIX, ConfigOptions, check_suffix
+from pytest_httpchain.scenario_files import DiscoveryError
 
 # The files pytest takes its configuration from, in the order it looks for
 # them in a directory. Having found the one it reads, it reads each one after
 # it in the same directory too, to name those it ignores (a warning), and stops
 # on one it cannot read or refuses as it stops on the one it reads.
 _CONFIG_FILE_NAMES = ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg")
-
-
-class DiscoveryError(Exception):
-    """A directory cannot be searched, or the configured suffix or depth cannot
-    be read: the command exits with the message before it checks anything."""
 
 
 class _Config(NamedTuple):
@@ -68,83 +45,10 @@ class _Config(NamedTuple):
     native: bool
 
 
-def find_scenario_files(directory: Path, suffix: str) -> Iterator[Path]:
-    """Every scenario file under ``directory`` (named by
-    ``constants.scenario_file_pattern``), in the order pytest collects them:
-    depth first, each directory's entries by name, files and subdirectories
-    interleaved.
-
-    A subdirectory pytest's collection skips by default (`_skipped`) is not
-    entered, nor one that is a symlink or a Windows junction, so a link back up
-    the tree cannot loop the search. ``directory`` itself is searched whatever
-    its name, and followed when it is a link, as pytest collects a directory it
-    is given. A symlink to a file is found as the file is: pytest collects it.
-    An entry pytest passes over when looking at it fails (`_IGNORED_ERRNOS`: a
-    link to itself, one gone since the listing) is passed over too, as is a
-    subdirectory gone before it is listed.
-
-    Raises `DiscoveryError` when a directory cannot be listed, or an entry
-    named like a scenario cannot be looked at for another reason, such as a
-    permission error, which pytest stops on too.
-    """
-    pattern = scenario_file_pattern(suffix)
-    stack = [_entries(directory)]
-    while stack:
-        entry = next(stack[-1], None)
-        if entry is None:
-            stack.pop()
-            continue
-        try:
-            if entry.is_dir(follow_symlinks=False) and not entry.is_junction():
-                if not _skipped(entry):
-                    stack.append(_entries(Path(entry.path)))
-                continue
-            # The name first: only an entry named like a scenario is stat()ed.
-            found = pattern.fullmatch(entry.name) is not None and entry.is_file()
-        except OSError as e:
-            if _ignored(e):
-                continue
-            raise DiscoveryError(f"cannot look at {entry.path}: {e.strerror or e}") from e
-        if found:
-            yield Path(entry.path)
-
-
 def absolute(path: Path) -> Path:
     """``path`` made absolute as pytest makes an argument absolute: ``..``
     and ``.`` are dropped from the text, not resolved through symlinks."""
     return Path(os.path.abspath(path))
-
-
-def _ignored(error: OSError) -> bool:
-    """Whether pytest's collection passes over an entry looking at which raised ``error``."""
-    return error.errno in _IGNORED_ERRNOS or getattr(error, "winerror", None) in _IGNORED_WINERRORS
-
-
-def _entries(directory: Path) -> Iterator[os.DirEntry[str]]:
-    """``directory``'s entries in name order, as pytest's collection lists
-    them; none when it is gone, as pytest finds none."""
-    try:
-        with os.scandir(directory) as entries:
-            return iter(sorted(entries, key=lambda entry: entry.name))
-    except FileNotFoundError:
-        return iter(())
-    except OSError as e:
-        raise DiscoveryError(f"cannot search directory {directory}: {e.strerror or e}") from e
-
-
-def _skipped(entry: os.DirEntry[str]) -> bool:
-    """Whether pytest's collection passes over a directory by default: a
-    default ``norecursedirs`` pattern matches its name, it is ``__pycache__``,
-    or it is a virtual environment (``--collect-in-virtualenv`` is off by
-    default), known as pytest knows one: it holds a ``pyvenv.cfg``, or a
-    ``conda-meta/history`` (a conda environment, which may have no
-    ``pyvenv.cfg``)."""
-    return (
-        entry.name == "__pycache__"
-        or any(fnmatch.fnmatch(entry.name, pattern) for pattern in DEFAULT_NORECURSEDIRS)
-        or os.path.isfile(os.path.join(entry.path, "pyvenv.cfg"))
-        or os.path.isfile(os.path.join(entry.path, "conda-meta", "history"))
-    )
 
 
 def configured_suffix(paths: Sequence[Path]) -> str:

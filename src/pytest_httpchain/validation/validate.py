@@ -9,9 +9,10 @@ from typing import NamedTuple
 
 from pytest_httpchain.body_schema import ReferenceBounds
 from pytest_httpchain.constants import DEFAULT_REF_PARENT_TRAVERSAL_DEPTH, SCENARIO_FILE_EXTENSIONS
+from pytest_httpchain.scenario_files import find_scenario_files
 from pytest_httpchain.validation.deep import check_scenario_deep
 from pytest_httpchain.validation.diagnostics import Diagnostic, DiagnosticCode, ValidateResult, diag, result
-from pytest_httpchain.validation.discovery import absolute, configured_depth, configured_suffix, find_scenario_files, pytest_rootdir
+from pytest_httpchain.validation.discovery import absolute, configured_depth, configured_suffix, pytest_rootdir
 from pytest_httpchain.validation.loader import load_with_diagnostics, resolve_root_path
 from pytest_httpchain.validation.semantic import check_scenario, describe_scenario
 

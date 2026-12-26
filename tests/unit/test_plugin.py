@@ -16,6 +16,7 @@ from pytest_httpchain import connections, scenario_hooks
 from pytest_httpchain.constants import ConfigOptions
 from pytest_httpchain.plugin import _HTTPX_LOG_FILTER, _SCENARIO_HOOKS, _LoggedAborts, _start_scenario_hooks, pytest_collect_file
 from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION
+from pytest_httpchain.scenario_files import DiscoveryError
 
 
 def test_the_package_offers_what_it_imports_later():
@@ -24,6 +25,80 @@ def test_the_package_offers_what_it_imports_later():
     assert "ProtocolAdapter" in dir(pytest_httpchain)
     with pytest.raises(AttributeError, match="module 'pytest_httpchain' has no attribute 'Adapter'"):
         _ = pytest_httpchain.Adapter
+
+
+@pytest.fixture
+def loads(pytester, monkeypatch):
+    """Whether a run with these arguments, in a project with a scenario in
+    ``api/`` and a Python test in ``tests/``, loads `scenario_hooks` as it
+    starts: before its first conftest, which would say so otherwise."""
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    for name in ("api/test_a.http.json", "tests/test_b.py", "tests/build/test_c.http.json"):
+        path = pytester.path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    pytester.makeconftest("import builtins\nbuiltins.httpchain_loads.append('conftest')\ndef pytest_addoption(parser): parser.addoption('--env')")
+
+    def _loads(*args):
+        seen = []
+        monkeypatch.setattr("builtins.httpchain_loads", seen, raising=False)
+        monkeypatch.setattr("pytest_httpchain.plugin.load_scenario_hooks", lambda: seen.append("loaded"))
+        pytester.parseconfig(*args)
+        assert seen in (["conftest"], ["loaded", "conftest"])
+        return "loaded" in seen
+
+    return _loads
+
+
+@pytest.mark.parametrize(
+    ("args", "loaded"),
+    [
+        pytest.param([], True, id="current-directory"),
+        pytest.param(["api"], True, id="directory"),
+        pytest.param(["tests", "api"], True, id="second-directory"),
+        pytest.param(["api/test_a.http.json"], True, id="file"),
+        pytest.param(["api/test_a.http.json::a::test 0 - s[x::y]"], True, id="node-id"),
+        # Of an option a conftest adds, which pytest knows only once it is loaded.
+        pytest.param(["--env", "staging"], True, id="value-of-an-unknown-option"),
+        pytest.param(["-n", "0"], True, id="xdist-off"),
+        pytest.param(["-n", "2", "--collect-only"], True, id="xdist-collects-itself"),
+        pytest.param(["-n", "auto", "--pdb"], True, id="xdist-off-for-pdb"),
+        pytest.param(["tests"], False, id="directory-without"),
+        pytest.param(["tests/test_b.py"], False, id="python-file"),
+        pytest.param(["tests/test_b.py::test_x"], False, id="python-node-id"),
+        pytest.param(["-o", "httpchain_suffix=api"], False, id="other-suffix"),
+        pytest.param(["-o", "norecursedirs=api tests"], False, id="not-recursed-into"),
+        pytest.param(["-o", "norecursedirs=", "tests"], True, id="recursed-into"),
+        pytest.param(["-n", "2"], False, id="xdist-controller"),
+        pytest.param(["-n", "2", "-p", "no:debugging"], False, id="xdist-controller-without-pdb"),
+    ],
+)
+def test_a_run_with_scenarios_loads_them_as_it_starts(loads, args, loaded):
+    assert loads(*args) is loaded
+
+
+def test_a_worker_loads_them_as_it_starts(loads, monkeypatch):
+    """It is given the controller's arguments, ``-n`` too."""
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+    assert loads("-n", "2")
+
+
+@pytest.mark.parametrize(("testpaths", "loaded"), [("tests", False), ("tests a*", True), ("missing", True)])
+def test_testpaths_stand_for_no_arguments(pytester, loads, monkeypatch, testpaths, loaded):
+    """In the rootdir only. Where none is there, pytest searches the current directory."""
+    pytester.makeini(f"[pytest]\ntestpaths = {testpaths}")
+    (pytester.path / "api" / "tests").mkdir()
+    assert loads() is loaded
+    monkeypatch.chdir(pytester.path / "api")
+    assert loads()
+
+
+def test_a_directory_that_cannot_be_listed_is_left_to_pytest(pytester, loads, monkeypatch):
+    def denied(*_):
+        raise DiscoveryError("cannot search directory api: Permission denied")
+
+    monkeypatch.setattr("pytest_httpchain.plugin.find_scenario_files", denied)
+    assert not loads("api")
 
 
 @pytest.mark.parametrize(

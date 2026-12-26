@@ -4,7 +4,7 @@ Turns the files `plugin` finds into test classes, keeps each scenario's stages
 contiguous and ordered, and attaches the HTTP exchange (plus an optional HAR
 file, and a parallel stage's stats) to test reports, credentials redacted.
 
-`plugin` loads this module as a run collects its first scenario (`start`), and
+`plugin` loads this module in a run that has scenarios (`start`), and
 each ``pytest_*`` function here is called by the hook of that name there: pytest
 itself never registers it.
 """
@@ -42,7 +42,7 @@ from pytest_httpchain.models import Scenario
 from pytest_httpchain.parallel_stats import ParallelStats
 from pytest_httpchain.redaction import NO_REDACTION, Redaction
 from pytest_httpchain.report_formatter import format_connection_exchange, format_curl, format_request, format_response
-from pytest_httpchain.selection import ENTRY, SELECTION, Added, Selection, summary_lines
+from pytest_httpchain.selection import ENTRY, SELECTION, Selection, summary_lines
 from pytest_httpchain.templates import get_max_comprehension_length, set_max_comprehension_length
 from pytest_httpchain.utils import INTERRUPTS, describe_exception, make_marker, xdist_group_names
 from pytest_httpchain.validation import check_scenario, load_with_diagnostics
@@ -315,7 +315,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
         if selection.added:
             positions = selection.positions
             if (output := _worker_output(session.config)) is not None:
-                output[ADDED_BY_WORKER] = {scenario: (stages.earlier, stages.cleanup) for scenario, stages in selection.summary().items()}
+                output[ADDED_BY_WORKER] = summary_lines(selection.summary(), session.config.get_verbosity())
     regroup_carrier_items(session.items, positions, stash.get(_SCENARIO_CHAIN_ARGS, None))
     if selection is not None:
         selection.warn_on_left_out()
@@ -327,11 +327,6 @@ def pytest_report_collectionfinish(config: pytest.Config) -> list[str]:
     """Say which stages were added to the run."""
     selection = config.stash.get(SELECTION, None)
     return summary_lines(selection.summary(), config.get_verbosity()) if selection is not None else []
-
-
-def added_by_worker(added: dict[str, tuple[list[str], list[str]]], verbosity: int) -> list[str]:
-    """The same, for an xdist controller, from what a worker sent it."""
-    return summary_lines({scenario: Added(tuple(earlier), tuple(cleanup)) for scenario, (earlier, cleanup) in added.items()}, verbosity)
 
 
 def _worker_output(config: pytest.Config) -> dict[str, Any] | None:

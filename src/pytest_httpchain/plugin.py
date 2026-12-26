@@ -2,17 +2,22 @@
 
 Registers the ini options and ``--httpchain-output-dir``, checks their values,
 and has ``test_<name>.<suffix>.json`` and ``.jsonc`` files collected
-(`JsonModule`). What the hooks do with the scenarios is `scenario_hooks`',
-loaded as a run collects its first: pytest imports this module in every run,
-scenarios or not, so it imports nothing at the top that takes long (`startup`).
-The hooks themselves are all here, and registered as pytest starts: pluggy calls
-them in an order that hangs on when each was.
+(`JsonModule`). What the hooks do with the scenarios is `scenario_hooks`'. That
+module and the libraries under it (httpx, pydantic, graphql-core, jsonschema)
+take twice as long to import as pytest does, and pytest imports this one in
+every run of an environment that has the plugin. So they are loaded in a run
+that has scenarios (`pytest_load_initial_conftests`), and nothing at the top
+here takes long. The hooks themselves are all here, and registered as pytest
+starts: pluggy calls them in an order that hangs on when each was.
 """
 
 import functools
+import glob
 import logging
+import os
 import re
 import types
+import warnings
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeGuard, override
@@ -31,7 +36,7 @@ from pytest_httpchain.constants import (
     check_suffix,
     scenario_file_pattern,
 )
-from pytest_httpchain.startup import as_at_startup
+from pytest_httpchain.scenario_files import DiscoveryError, find_scenario_files
 
 if TYPE_CHECKING:
     import httpx
@@ -39,14 +44,60 @@ if TYPE_CHECKING:
     from pytest_httpchain.redaction import Redaction
 
 
-@functools.cache
 def load_scenario_hooks() -> types.ModuleType:
-    """The `scenario_hooks` module, and with it all the plugin has: what an
-    import left for later would load, under a name of the project's by then,
-    would be a library's second copy (`startup`)."""
-    with as_at_startup():
+    """The `scenario_hooks` module, and with it all the plugin has. Without a
+    word of the libraries' own warnings: the run's filters, ``error`` among
+    them, are about the project's code."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
         from pytest_httpchain import scenario_hooks
     return scenario_hooks
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_load_initial_conftests(early_config: pytest.Config) -> None:
+    """Load it as pytest starts, in a run that is to collect scenarios: ahead of
+    the first conftest. Among the project's own modules, one named like a
+    library, a stand-in for one, or an import hook would be the plugin's too.
+
+    `JsonModule.collect` loads it in a run that collects a scenario this did not
+    see: one in a directory that is a link, or in a package named with
+    ``--pyargs``, or added by a conftest.
+    """
+    if not _is_xdist_controller(early_config) and _has_scenarios(early_config):
+        load_scenario_hooks()
+
+
+def _is_xdist_controller(config: pytest.Config) -> bool:
+    """Whether the workers of pytest-xdist collect in place of this process.
+    One of them is given the same options, and named in the environment."""
+    options = config.known_args_namespace
+    return bool(getattr(options, "numprocesses", None)) and not (options.collectonly or getattr(options, "usepdb", False)) and "PYTEST_XDIST_WORKER" not in os.environ
+
+
+def _has_scenarios(config: pytest.Config) -> bool:
+    suffix: str = config.getini(ConfigOptions.SUFFIX)
+    norecursedirs: list[str] = config.getini("norecursedirs")
+    for path in _paths(config):
+        try:
+            if scenario_file_pattern(suffix).fullmatch(path.name) or (path.is_dir() and any(find_scenario_files(path, suffix, norecursedirs))):
+                return True
+        except DiscoveryError:
+            pass  # The run ends with pytest's own error for it.
+    return False
+
+
+def _paths(config: pytest.Config) -> list[Path]:
+    """What the run collects from, worked out as pytest does to find the first
+    conftests: its arguments, else ``testpaths`` in the rootdir, else the
+    current directory. An argument that names nothing is the value of an option
+    that a conftest is yet to add."""
+    current = config.invocation_params.dir
+    arguments = [current / argument.partition("::")[0] for argument in config.known_args_namespace.file_or_dir]
+    if existing := [path for path in arguments if os.path.exists(path)]:
+        return existing
+    testpaths: list[str] = config.getini("testpaths") if current == config.rootpath else []
+    return [current / path for pattern in testpaths for path in glob.iglob(pattern, root_dir=current, recursive=True)] or [current]
 
 
 def pytest_plugin_registered(plugin: object) -> None:
@@ -173,8 +224,8 @@ def pytest_configure_node(node: Any) -> None:
 
 
 # What the first xdist worker to finish told the controller, which collects no
-# items itself, of the stages it added. Every worker adds the same.
-_ADDED_BY_WORKERS: pytest.StashKey[dict[str, tuple[list[str], list[str]]]] = pytest.StashKey()
+# items itself, to say of the stages it added. Every worker adds the same.
+_ADDED_BY_WORKERS: pytest.StashKey[list[str]] = pytest.StashKey()
 
 
 @pytest.hookimpl(optionalhook=True)
@@ -185,9 +236,8 @@ def pytest_testnodedown(node: Any) -> None:
 
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter, config: pytest.Config) -> None:
-    if added := config.stash.get(_ADDED_BY_WORKERS, None):
-        for line in load_scenario_hooks().added_by_worker(added, config.get_verbosity()):
-            terminalreporter.write_line(line)
+    for line in config.stash.get(_ADDED_BY_WORKERS, []):
+        terminalreporter.write_line(line)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -268,7 +318,7 @@ def _redaction_names(config: pytest.Config, option: ConfigOptions, *, header_nam
     return names
 
 
-# The httpchain_redact_* rules, made when first asked for: by the first scenario,
+# The httpchain_redact_* rules, made when first asked for: by a run's scenarios,
 # or by a request the project's own code sends with httpx (`_HttpxUrlRedaction`).
 _REDACTION: "pytest.StashKey[Callable[[], Redaction]]" = pytest.StashKey()
 

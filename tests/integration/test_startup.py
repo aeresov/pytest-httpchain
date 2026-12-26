@@ -1,6 +1,10 @@
 """What a pytest run loads of the plugin, and when: the machinery that runs
-scenarios, and the libraries it is built on, with the first scenario it
-collects. Each test needs a process that has not loaded them yet."""
+scenarios, and the libraries it is built on, as a run that has scenarios
+starts. Each test needs a process that has not loaded them yet. Which runs have
+scenarios is pinned in tests/unit/test_plugin.py."""
+
+import sys
+import textwrap
 
 import pytest
 
@@ -36,6 +40,14 @@ def test_a_run_without_scenarios_loads_no_machinery(pytester, args):
     assert result.ret == pytest.ExitCode.OK
 
 
+@pytest.fixture
+def in_no_worker(monkeypatch):
+    """A controller started by a worker of this suite's own run would take
+    itself for that worker."""
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+
+
+@pytest.mark.usefixtures("in_no_worker")
 def test_an_xdist_controller_loads_no_machinery(pytester):
     """It collects nothing: the workers do."""
     write_scenario(pytester.path, {"stages": [SKIPPED]})
@@ -54,42 +66,87 @@ def project(pytester):
         for name, text in files.items():
             path = pytester.path / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text)
+            path.write_text(textwrap.dedent(text))
         (pytester.path / "tests").mkdir(exist_ok=True)
         write_scenario(pytester.path / "tests", {"stages": [SKIPPED, {**SKIPPED, "name": "second"}]})
 
     return _write
 
 
-# Where a project has a name of one of the plugin's libraries: on the import
-# path, where pytest put tests/ for its conftest; as a module of that name that
-# is imported before the first scenario is collected.
+# A conftest runs after the plugin's libraries are imported, and what it does to
+# importing is about the project's own modules.
 @pytest.mark.parametrize(
     ("files", "args"),
     [
-        pytest.param({"tests/conftest.py": "", "tests/graphql/__init__.py": ""}, (), id="directory"),
+        # On the import path, where pytest puts tests/ for its conftest.
+        pytest.param({"tests/conftest.py": "", "tests/graphql/__init__.py": ""}, (), id="directory-named-as-a-library"),
         pytest.param({"conftest.py": "", "graphql/conftest.py": "", "http/test_a.py": ""}, ("--import-mode=importlib",), id="directory-importlib"),
         pytest.param({"conftest.py": "import sys\nfrom unittest.mock import MagicMock\nsys.modules['httpx'] = MagicMock()"}, (), id="stand-in"),
-        pytest.param({"tests/conftest.py": "", "tests/jsonpointer/__init__.py": ""}, (), id="optional-library"),
-        # The documented import, of a module that names httpx's classes.
-        pytest.param({"tests/conftest.py": "from pytest_httpchain.errors import VerificationError", "tests/httpx/__init__.py": ""}, (), id="errors"),
+        pytest.param({"conftest.py": "import functools, httpx\nhttpx.Client = functools.partial(httpx.Client, verify=False)"}, (), id="patched-library"),
+        pytest.param(
+            {
+                "conftest.py": """
+                import sys
+
+                class Blocker:
+                    def find_spec(self, name, path, target):
+                        if name == "msgpack":
+                            raise ImportError("not in these tests")
+
+                sys.meta_path.insert(0, Blocker())
+                """
+            },
+            (),
+            id="import-hook",
+        ),
+        # What the documentation has a conftest import of the plugin.
         pytest.param({"tests/conftest.py": "from pytest_httpchain import ProtocolAdapter", "tests/httpx/__init__.py": ""}, (), id="adapter"),
+        pytest.param({"tests/conftest.py": "from pytest_httpchain.errors import VerificationError", "tests/httpx/__init__.py": ""}, (), id="errors"),
     ],
 )
-def test_a_name_the_project_shares_with_a_library(pytester, project, files, args):
-    """It is the project's to its own code, and the library's to the plugin."""
+def test_what_a_conftest_does_to_importing(pytester, project, files, args):
     project(**files)
     result = pytester.runpytest_subprocess(*args)
     result.assert_outcomes(skipped=2)
     assert result.ret == pytest.ExitCode.OK
 
 
-def test_an_xdist_controller_that_shares_a_name(pytester, project):
-    """It loads the machinery as it ends, to say which stages were added."""
-    project(**{"tests/conftest.py": "", "tests/graphql/__init__.py": ""})
-    result = pytester.runpytest_subprocess("-n", "1", "--dist", "loadgroup", "tests/test_inline.http.json::inline::test 1 - second")
+@pytest.mark.parametrize("args", [(), ("-n", "1", "--dist", "loadgroup")], ids=["one-process", "xdist"])
+def test_one_httpx_for_the_project_and_the_plugin(pytester, args):
+    """The one the plugin has, where a conftest puts another on the import path
+    for the project's code: an ``httpx.Auth`` of that one would be refused,
+    before there is no server to connect to."""
+    pytester.mkpydir("vendored")
+    pytester.path.joinpath("vendored", "httpx.py").write_text("raise ImportError('a second httpx')")
+    pytester.makeconftest(f"import sys\nsys.path.insert(0, {str(pytester.path / 'vendored')!r})\nimport login")
+    pytester.makepyfile(login="import httpx\n\ndef token():\n    return httpx.BasicAuth('u', 'p')")
+    write_scenario(pytester.path, {"stages": [{"name": "s", "request": {"url": "http://127.0.0.1:9/", "auth": "login:token"}, "response": [{"verify": {"status": 200}}]}]})
+    result = pytester.runpytest_subprocess(*args)
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(["*HTTP connection error*"])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="creating a symlink takes a privilege a Windows runner may not have")
+def test_a_scenario_the_start_did_not_see(pytester, project):
+    """Loaded as it is collected: pytest enters a directory that is a link."""
+    project()
+    (pytester.path / "run").mkdir()
+    (pytester.path / "run" / "linked").symlink_to(pytester.path / "tests", target_is_directory=True)
+    pytester.makeconftest(f"{LOADED}\nassert not loaded")
+    result = pytester.runpytest_subprocess("run")
     result.assert_outcomes(skipped=2)
-    result.stdout.fnmatch_lines(["httpchain: added *"])
+
+
+@pytest.mark.usefixtures("in_no_worker")
+@pytest.mark.parametrize(("args", "lines"), [((), ["httpchain: added s"]), (("-v",), ["httpchain: added s"]), (("-q",), [])], ids=["", "verbose", "quiet"])
+def test_an_xdist_controller_says_what_the_workers_added(pytester, project, args, lines):
+    """It loads nothing for it."""
+    project()
+    pytester.makeconftest(f"def pytest_unconfigure(config):\n    {LOADED}\n    assert bool(loaded) == hasattr(config, 'workerinput'), loaded")
+    result = pytester.runpytest_subprocess("-n", "1", "--dist", "loadgroup", *args, "tests/test_inline.http.json::inline::test 1 - second")
+    result.assert_outcomes(skipped=2)
+    result.stdout.fnmatch_lines(lines)
+    assert result.stdout.str().count("httpchain: added") == len(lines)
     assert result.ret == pytest.ExitCode.OK
 
 
@@ -121,10 +178,9 @@ def test_a_plugin_that_tests_itself_with_pytester(pytester, where):
     pytester.runpytest_subprocess().assert_outcomes(passed=2)
 
 
-@pytest.mark.parametrize("imported_by", ["first-scenario", "conftest"])
-def test_a_library_that_warns_as_it_is_imported(pytester, run_scenario, imported_by):
-    """``-W error`` is about the project's own code, and no reason to fail the
-    file that has the plugin import the library."""
+def test_a_library_that_warns_as_it_is_imported(pytester, run_scenario):
+    """``-W error`` is about the project's own code, and no reason to stop at
+    what the plugin imports."""
     pytester.makepyfile(
         warner="""
         import sys, warnings
@@ -136,8 +192,7 @@ def test_a_library_that_warns_as_it_is_imported(pytester, run_scenario, imported
 
         sys.meta_path.insert(0, Warner())
         """,
-        adapters="from pytest_httpchain import ProtocolAdapter" if imported_by == "conftest" else "",
     )
     pytester.syspathinsert()
-    result = run_scenario({"stages": [stage("s", "/headers")]}, args=("-W", "error", "-p", "warner", "-p", "adapters"), subprocess=True)
+    result = run_scenario({"stages": [stage("s", "/headers")]}, args=("-W", "error", "-p", "warner"), subprocess=True)
     result.assert_outcomes(passed=1)
