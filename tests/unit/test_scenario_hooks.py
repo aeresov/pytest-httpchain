@@ -13,7 +13,7 @@ import pytest
 from pytest_httpchain.carrier import Carrier
 from pytest_httpchain.models import Scenario
 from pytest_httpchain.parallel_stats import ParallelStats, parallel_stats
-from pytest_httpchain.plugin import _load_scenario_hooks
+from pytest_httpchain.plugin import _start_scenario_hooks
 from pytest_httpchain.scenario_hooks import (
     _CALLERS,
     _CONNECTION_CLEANUP_INTERRUPT,
@@ -398,7 +398,7 @@ class TestReportSectionsBuiltOnlyWhenShown:
             last_exchanges = [(request, response, None)]
             last_parallel_stats = stats
 
-        _load_scenario_hooks(config)
+        _start_scenario_hooks(config)
         report = MagicMock(failed=failed, skipped=False, sections=[])
         # `cls` is reserved by Mock's own constructor, so it is set afterwards.
         item = MagicMock(config=config, nodeid="t::s")

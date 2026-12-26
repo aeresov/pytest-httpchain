@@ -1,11 +1,11 @@
 """What the plugin's hooks do in a run that has scenarios.
 
-Collects the files `plugin` finds into `JsonModule`, keeps each scenario's
-stages contiguous and ordered, and attaches the HTTP exchange (plus an optional
-HAR file, and a parallel stage's stats) to test reports, credentials redacted.
+Turns the files `plugin` finds into test classes, keeps each scenario's stages
+contiguous and ordered, and attaches the HTTP exchange (plus an optional HAR
+file, and a parallel stage's stats) to test reports, credentials redacted.
 
-`plugin` loads this module with a run's first scenario file (`start`), and each
-``pytest_*`` function here is called by the hook of that name there: pytest
+`plugin` loads this module as a run collects its first scenario (`start`), and
+each ``pytest_*`` function here is called by the hook of that name there: pytest
 itself never registers it.
 """
 
@@ -42,7 +42,7 @@ from pytest_httpchain.models import Scenario
 from pytest_httpchain.parallel_stats import ParallelStats
 from pytest_httpchain.redaction import NO_REDACTION, Redaction
 from pytest_httpchain.report_formatter import format_connection_exchange, format_curl, format_request, format_response
-from pytest_httpchain.selection import ENTRY, SELECTION, Selection, summary_lines
+from pytest_httpchain.selection import ENTRY, SELECTION, Added, Selection, summary_lines
 from pytest_httpchain.templates import get_max_comprehension_length, set_max_comprehension_length
 from pytest_httpchain.utils import INTERRUPTS, describe_exception, make_marker, xdist_group_names
 from pytest_httpchain.validation import check_scenario, load_with_diagnostics
@@ -76,124 +76,6 @@ def start(config: pytest.Config, redaction: Redaction) -> None:
 def stop(config: pytest.Config) -> None:
     """The run that called `start` is over."""
     set_max_comprehension_length(config.stash[_PREVIOUS_MAX_COMPREHENSION_LENGTH])
-
-
-class JsonModule(pytest.Module):
-    """Collector for one scenario file: loads, validates, and turns it into a
-    test class. Execution belongs to `Carrier`, under pytest's runner."""
-
-    # Seeded in collect(); consumed by _getobj().
-    _generated_module: types.ModuleType
-
-    @override
-    def _getobj(self) -> types.ModuleType:
-        """Return the in-memory module built in ``collect``.
-
-        ``Module._getobj`` defaults to importing ``self.path`` as a Python
-        module — a .json or .jsonc file — so it is overridden (the extension
-        point ``_pytest.python.PyobjMixin`` documents) to hand pytest a
-        generated module that already carries the test class.
-        """
-        return self._generated_module
-
-    def _reject_chain_splitting_dist_mode(self, scenario: Scenario) -> None:
-        """Fail collection when pytest-xdist would scatter a stage chain.
-
-        Modes that distribute tests individually would break a multi-stage
-        chain silently: no in-worker ordering can reunite a scattered chain.
-        Class-preserving modes are fine, and single-stage scenarios have no
-        chain to break.
-        """
-        if len(scenario.stages) <= 1:
-            return
-        dist_mode = _dist_mode(self.config)
-        if dist_mode in {"load", "each", "worksteal"}:
-            raise pytest.Collector.CollectError(
-                f"pytest-httpchain scenarios cannot run under pytest-xdist --dist={dist_mode}: "
-                f"a multi-stage scenario's stages must run in order on a single worker. "
-                f"Use --dist loadscope, loadfile, or loadgroup (scenario classes are grouped automatically), "
-                f"or deselect scenario files when running with -n."
-            )
-
-    @override
-    def collect(self) -> Iterable[pytest.Item | pytest.Collector]:
-        ref_parent_traversal_depth = self.config.getini(ConfigOptions.REF_PARENT_TRAVERSAL_DEPTH)
-
-        # Load failures arrive as coded diagnostics, the same ones `validate`
-        # reports, and go through the one partition below — so a broken file is
-        # described identically by the CLI and by collection.
-        loaded, diagnostics = load_with_diagnostics(
-            self.path,
-            root_path=Path(self.config.rootpath),
-            ref_parent_traversal_depth=ref_parent_traversal_depth,
-        )
-        if loaded is not None:
-            scenario, test_data = loaded
-            self._reject_chain_splitting_dist_mode(scenario)
-            diagnostics += check_scenario(scenario, test_data)
-
-        for diagnostic in diagnostics:
-            if diagnostic.severity == "warning":
-                warnings.warn(ScenarioValidationWarning(f"{self.path}: [{diagnostic.code}] {diagnostic.message}"), stacklevel=2)
-        error_diagnostics = [d for d in diagnostics if d.severity == "error"]
-        if error_diagnostics:
-            detail = "\n".join(f"  - [{d.code}] {d.message}" for d in error_diagnostics)
-            raise pytest.Collector.CollectError(f"Invalid test scenario in {self.path}:\n{detail}")
-        assert loaded is not None, "a failed load always yields at least one error diagnostic"
-
-        max_parallel_iterations = self.config.getini(ConfigOptions.MAX_PARALLEL_ITERATIONS)
-        try:
-            CarrierClass = create_test_class(
-                scenario,
-                self.name,
-                max_parallel_iterations=max_parallel_iterations,
-                scenario_dir=self.path.parent,
-                # The bounds the scenario's $include was held to, for its body
-                # schemas' references (body_schema).
-                ref_bounds=ReferenceBounds(Path(self.config.rootpath), ref_parent_traversal_depth),
-                # Retaining every iteration's exchange costs memory, so it is
-                # done only when the HAR output that consumes them is on.
-                record_all_exchanges=bool(self.config.getoption("httpchain_output_dir")),
-                redaction=self.config.stash[_REDACTION],
-            )
-        except Exception as e:
-            raise pytest.Collector.CollectError(f"Cannot build test class for {self.path}: {e}") from None
-        dummy_module = types.ModuleType("generated")
-        setattr(dummy_module, self.name, CarrierClass)
-        # Consumed by _getobj().
-        self._generated_module = dummy_module
-        json_class = JsonClass.from_parent(
-            self,
-            path=self.path,
-            name=self.name,
-        )
-        # Not left to pytest, which reads it off the module as it is needed: a
-        # file collected twice (--keep-duplicates) has another class each time.
-        json_class.obj = CarrierClass
-        json_class.stash[_SCENARIO_DATA] = test_data
-
-        markers = []
-        for mark_str in scenario.marks:
-            try:
-                markers.append(make_marker(mark_str))
-            except Exception as e:
-                raise pytest.Collector.CollectError(f"Invalid marker '{mark_str}' in {self.path}: {e}") from None
-
-        # Keeps the scenario's stages on one worker under --dist loadgroup. A
-        # group the scenario declares does that too, as every stage inherits it,
-        # and is left alone: xdist joins every group on a test into one name, so
-        # adding this one would give each scenario sharing it a group of its own.
-        # xdist reads a group back as the text after the node id's last '@', and
-        # not at all when a ']' follows that '@', so neither is kept in the name
-        # (the validator rejects a declared name xdist cannot read, HTTPCHAIN033).
-        # Guarded: without xdist the marker fails --strict-markers.
-        if self.config.pluginmanager.hasplugin("xdist") and not xdist_group_names(markers):
-            json_class.add_marker(pytest.mark.xdist_group(name=self.nodeid.replace("@", "_").replace("]", "_")))
-
-        for marker in markers:
-            json_class.add_marker(marker)
-
-        yield json_class
 
 
 def _dist_mode(config: pytest.Config) -> str:
@@ -250,8 +132,8 @@ def _reject_ids_splitting_loadscope(items: list[pytest.Item]) -> None:
     ``ids`` or from a value such as ``"::1"``, or a fixture param's, from the
     fixture's ``ids`` or ``params``. The stage would then run on any worker,
     without the saves of the stages before it. pytest itself handles such an
-    id, so only this mode rejects it, and, as for the modes `JsonModule`
-    rejects, only in a scenario with a chain to split.
+    id, so only this mode rejects it, and, as for the modes
+    `_reject_chain_splitting_dist_mode` does, only where there is a chain to split.
     """
     split = [item for item in items if "::" in item.name]
     cls = carrier_class(split[0]) if split else None
@@ -290,6 +172,106 @@ class JsonClass(pytest.Class):
             if (selection := self.config.stash.get(SELECTION, None)) is not None:
                 selection.record(items, self.stash[_SCENARIO_DATA], names)
         return collected
+
+
+def _reject_chain_splitting_dist_mode(config: pytest.Config, scenario: Scenario) -> None:
+    """Fail collection when pytest-xdist would scatter a stage chain.
+
+    Modes that distribute tests individually would break a multi-stage
+    chain silently: no in-worker ordering can reunite a scattered chain.
+    Class-preserving modes are fine, and single-stage scenarios have no
+    chain to break.
+    """
+    if len(scenario.stages) <= 1:
+        return
+    dist_mode = _dist_mode(config)
+    if dist_mode in {"load", "each", "worksteal"}:
+        raise pytest.Collector.CollectError(
+            f"pytest-httpchain scenarios cannot run under pytest-xdist --dist={dist_mode}: "
+            f"a multi-stage scenario's stages must run in order on a single worker. "
+            f"Use --dist loadscope, loadfile, or loadgroup (scenario classes are grouped automatically), "
+            f"or deselect scenario files when running with -n."
+        )
+
+
+def collect_scenario(module: pytest.Module) -> Iterator[JsonClass]:
+    """Load, validate and turn the scenario file ``module`` stands for into a
+    test class. Execution belongs to `Carrier`, under pytest's runner."""
+    ref_parent_traversal_depth = module.config.getini(ConfigOptions.REF_PARENT_TRAVERSAL_DEPTH)
+
+    # Load failures arrive as coded diagnostics, the same ones `validate`
+    # reports, and go through the one partition below — so a broken file is
+    # described identically by the CLI and by collection.
+    loaded, diagnostics = load_with_diagnostics(
+        module.path,
+        root_path=Path(module.config.rootpath),
+        ref_parent_traversal_depth=ref_parent_traversal_depth,
+    )
+    if loaded is not None:
+        scenario, test_data = loaded
+        _reject_chain_splitting_dist_mode(module.config, scenario)
+        diagnostics += check_scenario(scenario, test_data)
+
+    for diagnostic in diagnostics:
+        if diagnostic.severity == "warning":
+            warnings.warn(ScenarioValidationWarning(f"{module.path}: [{diagnostic.code}] {diagnostic.message}"), stacklevel=2)
+    error_diagnostics = [d for d in diagnostics if d.severity == "error"]
+    if error_diagnostics:
+        detail = "\n".join(f"  - [{d.code}] {d.message}" for d in error_diagnostics)
+        raise pytest.Collector.CollectError(f"Invalid test scenario in {module.path}:\n{detail}")
+    assert loaded is not None, "a failed load always yields at least one error diagnostic"
+
+    max_parallel_iterations = module.config.getini(ConfigOptions.MAX_PARALLEL_ITERATIONS)
+    try:
+        CarrierClass = create_test_class(
+            scenario,
+            module.name,
+            max_parallel_iterations=max_parallel_iterations,
+            scenario_dir=module.path.parent,
+            # The bounds the scenario's $include was held to, for its body
+            # schemas' references (body_schema).
+            ref_bounds=ReferenceBounds(Path(module.config.rootpath), ref_parent_traversal_depth),
+            # Retaining every iteration's exchange costs memory, so it is
+            # done only when the HAR output that consumes them is on.
+            record_all_exchanges=bool(module.config.getoption("httpchain_output_dir")),
+            redaction=module.config.stash[_REDACTION],
+        )
+    except Exception as e:
+        raise pytest.Collector.CollectError(f"Cannot build test class for {module.path}: {e}") from None
+    module.obj = types.ModuleType("generated")
+    setattr(module.obj, module.name, CarrierClass)
+    json_class = JsonClass.from_parent(
+        module,
+        path=module.path,
+        name=module.name,
+    )
+    # Not left to pytest, which reads it off the module as it is needed: a
+    # file collected twice (--keep-duplicates) has another class each time.
+    json_class.obj = CarrierClass
+    json_class.stash[_SCENARIO_DATA] = test_data
+
+    markers = []
+    for mark_str in scenario.marks:
+        try:
+            markers.append(make_marker(mark_str))
+        except Exception as e:
+            raise pytest.Collector.CollectError(f"Invalid marker '{mark_str}' in {module.path}: {e}") from None
+
+    # Keeps the scenario's stages on one worker under --dist loadgroup. A
+    # group the scenario declares does that too, as every stage inherits it,
+    # and is left alone: xdist joins every group on a test into one name, so
+    # adding this one would give each scenario sharing it a group of its own.
+    # xdist reads a group back as the text after the node id's last '@', and
+    # not at all when a ']' follows that '@', so neither is kept in the name
+    # (the validator rejects a declared name xdist cannot read, HTTPCHAIN033).
+    # Guarded: without xdist the marker fails --strict-markers.
+    if module.config.pluginmanager.hasplugin("xdist") and not xdist_group_names(markers):
+        json_class.add_marker(pytest.mark.xdist_group(name=module.nodeid.replace("@", "_").replace("]", "_")))
+
+    for marker in markers:
+        json_class.add_marker(marker)
+
+    yield json_class
 
 
 def pytest_itemcollected(item: pytest.Item) -> None:
@@ -345,6 +327,11 @@ def pytest_report_collectionfinish(config: pytest.Config) -> list[str]:
     """Say which stages were added to the run."""
     selection = config.stash.get(SELECTION, None)
     return summary_lines(selection.summary(), config.get_verbosity()) if selection is not None else []
+
+
+def added_by_worker(added: dict[str, tuple[list[str], list[str]]], verbosity: int) -> list[str]:
+    """The same, for an xdist controller, from what a worker sent it."""
+    return summary_lines({scenario: Added(tuple(earlier), tuple(cleanup)) for scenario, (earlier, cleanup) in added.items()}, verbosity)
 
 
 def _worker_output(config: pytest.Config) -> dict[str, Any] | None:

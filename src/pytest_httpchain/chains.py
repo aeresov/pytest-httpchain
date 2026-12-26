@@ -4,7 +4,7 @@ A scenario's stages run as one chain, or as one per param of a fixture every
 stage requests. This module says which scenario, stage and chain an item
 belongs to, puts the items of each chain back together and in order after
 whatever sorted them, and warns about a chain whose stages cannot see what they
-rely on. The hooks that call it are `plugin`'s.
+rely on. The hooks that call it are in `scenario_hooks`.
 """
 
 import sys

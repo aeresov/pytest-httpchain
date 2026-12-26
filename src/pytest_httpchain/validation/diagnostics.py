@@ -65,7 +65,7 @@ class DiagnosticCode(StrEnum):
 
 
 # A code's severity is a property of the code, not of the site that raises it:
-# `plugin.JsonModule.collect` turns error-severity findings into a CollectError
+# `scenario_hooks.collect_scenario` turns error-severity findings into a CollectError
 # and warning-severity ones into a ScenarioValidationWarning, so typing the
 # severity per call site let one stray "error" silently promote a documented
 # warning into a collection failure. A test asserts this map covers every code

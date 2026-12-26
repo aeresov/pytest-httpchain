@@ -4,7 +4,7 @@ pytest and its plugins choose what runs: ``-k``, ``-m``, ``--deselect``,
 ``--lf``, ``--sw``, a node id, a conftest's own hook. Once they have,
 `Selection` adds the stages a picked one needs (`completion` says which) as
 ordinary items of the run, and corrects pytest's totals. The hooks that call it
-are `plugin`'s; without the ``httpchain_complete_chains`` setting there is no
+are in `scenario_hooks`; without the ``httpchain_complete_chains`` setting there is no
 `Selection`, and a cut chain runs as it is, with a warning.
 """
 

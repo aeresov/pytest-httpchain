@@ -111,8 +111,8 @@ jobs:
               run: uv sync --locked
 
             # `coverage run -m pytest` (not `pytest --cov`) so coverage starts before
-            # pytest imports the plugin under test — otherwise every module-level line
-            # of the package is imported pre-measurement and reported as a 0% floor.
+            # pytest imports the plugin under test — otherwise the module-level lines of
+            # what loads with pytest itself (plugin.py and the like) count as missed.
             # One command per step: on windows-latest the default shell is pwsh, which
             # only propagates the LAST command's exit code from a multi-line block —
             # a failing pytest would be masked by a succeeding `coverage xml`.

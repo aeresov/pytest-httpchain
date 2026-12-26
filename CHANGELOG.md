@@ -13,11 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- pytest starts faster where the plugin is installed. A run without scenario files no longer waits for it:
-  the plugin loads the libraries that run scenarios with the first scenario file it meets, no longer as
-  pytest starts. In our measurements that takes 0.35 s off such a run, and 0.7 s with `-n 4`. A run with
-  scenarios takes 0.35 s less with `-n 4`, and as long as before in one process.
-- An error in a stage's fixture shows four lines of the plugin's own code above it, where it was over twenty.
+- pytest starts faster where the plugin is installed. The plugin loads the libraries that run scenarios
+  when a run collects its first scenario, no longer as pytest starts. In our measurements that takes 0.35 s
+  off a run without scenarios, and 0.7 s with `-n 4`. A run with scenarios takes 0.35 s less with `-n 4`,
+  and as long as before in one process.
+- An error as a stage's fixture is set up shows a few lines of the plugin's own code above it, where it was
+  over twenty.
+- On Python 3.14, a `?` in a body schema's `$ref` to a file is part of the file's name, as it was on 3.13.
+  It ended the name there: `"$ref": "user.json?v=2"` read `user.json`.
 - The JSON Schema no longer shows Python's own notes on HTTP methods and status codes as you hover over
   them in an editor, a list of RFCs, nor lists 413, 414, 416 and 422 twice.
 

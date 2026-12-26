@@ -8,7 +8,8 @@ stage talks over a protocol adapter instead (`ProtocolAdapter`).
 
 from typing import TYPE_CHECKING
 
-from pytest_httpchain.startup import as_at_startup
+from pytest_httpchain import errors as errors
+from pytest_httpchain import startup as startup  # here, to see the start as it is
 from pytest_httpchain.warnings import ScenarioValidationWarning
 
 if TYPE_CHECKING:
@@ -19,9 +20,15 @@ else:
         """`ProtocolAdapter`, imported when asked for (`startup`)."""
         if name != "ProtocolAdapter":
             raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-        with as_at_startup():
-            from pytest_httpchain.connections import ProtocolAdapter
+        from pytest_httpchain.plugin import load_scenario_hooks
+
+        load_scenario_hooks()
+        from pytest_httpchain.connections import ProtocolAdapter
+
         return ProtocolAdapter
+
+    def __dir__():
+        return sorted({*globals(), *__all__})
 
 
 __all__ = ["ProtocolAdapter", "ScenarioValidationWarning"]

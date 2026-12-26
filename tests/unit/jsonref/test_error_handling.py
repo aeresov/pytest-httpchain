@@ -107,6 +107,16 @@ def test_reference_path_the_os_rejects_is_a_resolver_error(tmp_path):
     assert str(excinfo.value).startswith(f"Reference path {ref!r} ")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="making a symbolic link takes a privilege there")
+def test_reference_to_a_link_that_leads_to_itself(tmp_path):
+    """No file, on every Python: `Path.resolve` raised a RuntimeError for one on 3.12."""
+    (tmp_path / "a.json").symlink_to(tmp_path / "b.json")
+    (tmp_path / "b.json").symlink_to(tmp_path / "a.json")
+    (tmp_path / "main.json").write_text(json.dumps({"data": {"$include": "a.json"}}))
+    with pytest.raises(ReferenceResolverError, match="Reference path 'a.json' not found"):
+        load_json(tmp_path / "main.json")
+
+
 def test_invalid_json_pointer(datadir):
     with pytest.raises(ReferenceResolverError, match="Invalid JSON pointer"):
         load_json(datadir / "case_invalid_pointer.json")

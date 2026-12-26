@@ -579,20 +579,17 @@ class TestReferences:
     @pytest.mark.parametrize(
         ("schema", "reason"),
         [
-            # A subschema's `$id` that is a relative `file:` URI, against a
-            # base that is not a file (an `urn:`): what a reference joins to
-            # it stays relative, no path to read.
-            pytest.param(
-                {"properties": {"a": {"$id": "urn:example:a", "properties": {"b": {"$id": "file:rel/", "$ref": "user.json"}}}}},
-                "$ref 'user.json' names file:rel/user.json, which is not a local file path: URI is not absolute: 'file:rel/user.json'",
-                id="relative-file-uri",
-            ),
             # One JSON \u escape away. No file name can hold it, and the
             # message shows it escaped, as a UTF-8 stream cannot encode it.
             pytest.param(
                 {"properties": {"a": {"$ref": "a\ud800.json"}}},
                 "$ref 'a\\ud800.json' names {uri}/a\\ud800.json, which is not a local file path: 'utf-8' codec can't encode character '\\ud800'",
                 id="lone-surrogate",
+            ),
+            pytest.param(
+                {"properties": {"a": {"$ref": "%FF.json"}}},
+                "$ref '%FF.json' names {uri}/%FF.json, which is not a local file path: 'utf-8' codec can't encode character '\\udcff'",
+                id="not-utf-8",
             ),
         ],
     )
@@ -613,6 +610,8 @@ class TestReferences:
             pytest.param("file:///C|/dir/a.json", "C:/dir/a.json", id="drive-bar"),
             pytest.param("file:////host/share/a.json", "//host/share/a.json", id="unc"),
             pytest.param("file:///", "/", id="root"),
+            # What a reference joins to where a subschema's `$id` is a relative
+            # `file:` URI, against a base that is not a file (an `urn:`).
             pytest.param("file:dir/a.json", "dir/a.json", id="relative"),
         ],
     )
