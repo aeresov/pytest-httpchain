@@ -80,10 +80,12 @@ jobs:
             fail-fast: false
             matrix:
                 os: [ubuntu-latest, windows-latest]
-                python-version: ["3.13", "3.14"]
+                python-version: ["3.12", "3.13", "3.14"]
                 exclude:
                     # One Windows job (3.13) covers path semantics; the full
                     # Python matrix runs on Linux.
+                    - os: windows-latest
+                      python-version: "3.12"
                     - os: windows-latest
                       python-version: "3.14"
         env:

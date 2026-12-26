@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Python 3.12 is supported.
+
+### Changed
+
+- The JSON Schema no longer shows Python's own notes on HTTP methods and status codes as you hover over
+  them in an editor, a list of RFCs, nor lists 413, 414, 416 and 422 twice.
+
 ## [0.25.0] - 2026-12-26
 
 ### Added

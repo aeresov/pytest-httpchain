@@ -2,6 +2,7 @@
 so editors accept a reference directive wherever a named type or a root-level
 property is expected."""
 
+from http import HTTPMethod, HTTPStatus
 from typing import Any, override
 
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
@@ -111,9 +112,21 @@ def _add_jsonref_support(schema: dict[str, Any]) -> dict[str, Any]:
     return schema
 
 
+def _same_for_every_python(defs: dict[str, Any]) -> None:
+    """Leave out of the standard library's enumerations what changes with the
+    Python version: the aliases `HTTPStatus` has from 3.13 on, which pydantic
+    lists as values again, and the docstrings, lists of RFCs, which are not the
+    fields' descriptions either."""
+    for enumeration in (HTTPMethod, HTTPStatus):
+        definition = defs[enumeration.__name__]
+        definition["enum"] = list(dict.fromkeys(definition["enum"]))
+        definition.pop("description", None)
+
+
 def build_schema() -> dict[str, Any]:
     """Return the augmented JSON Schema dict for the ``Scenario`` model."""
     schema = Scenario.model_json_schema(schema_generator=_AnyOfTaggedUnions)
+    _same_for_every_python(schema["$defs"])
     schema["$schema"] = SCHEMA_DIALECT
     schema["$id"] = SCHEMA_ID
     return _add_jsonref_support(schema)

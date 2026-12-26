@@ -1,5 +1,4 @@
 import ast
-import copy
 import inspect
 import os
 from collections.abc import Callable, Mapping
@@ -537,7 +536,9 @@ def _walk(obj: Any, evaluator: _Evaluator) -> Any:
             # two frames per level of a nested ``vars`` value. Rebuilt as its
             # own type, so a ``vars`` object keeps its key access (the models'
             # `VarsNamespace`, which this package does not know by name).
-            return copy.replace(obj, **{key: _walk(value, evaluator) for key, value in vars(obj).items()})
+            rendered = type(obj)()
+            vars(rendered).update({key: _walk(value, evaluator) for key, value in vars(obj).items()})
+            return rendered
         case _:
             return obj
 

@@ -84,7 +84,7 @@ Markers, fixtures, parametrization, and other plugins work as expected. You're n
 
 ## Quick Start
 
-Install the plugin (it needs Python 3.13 or newer):
+Install the plugin (it needs Python 3.12 or newer):
 
 ```bash
 pip install pytest-httpchain

@@ -36,6 +36,19 @@ def test_build_schema_matches_committed():
     assert build_schema() == json.loads(SCHEMA_PATH.read_text())
 
 
+def test_enumerations_do_not_depend_on_the_python_version():
+    """The standard library's `HTTPStatus` has aliases from Python 3.13 on (413
+    is CONTENT_TOO_LARGE and REQUEST_ENTITY_TOO_LARGE), which pydantic lists as
+    values again, and a docstring that changes with it, on the RFCs it follows:
+    the schema published, of one version, would be no other's."""
+    defs = build_schema()["$defs"]
+    found = {name: next(branch["enum"] for branch in defs[name]["anyOf"] if "enum" in branch) for name in ("HTTPMethod", "HTTPStatus")}
+    assert found["HTTPMethod"] == ["CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "TRACE"]
+    assert len(set(found["HTTPStatus"])) == len(found["HTTPStatus"])
+    assert {200, 413, 414, 416, 418, 422} <= set(found["HTTPStatus"])
+    assert not any("description" in defs[name] for name in found)
+
+
 def test_schema_metadata_is_hoisted_out_of_jsonref_branches():
     """Widening a subschema MOVES its title/description onto the `anyOf`
     wrapper. Copying them instead leaves an editor showing the same text twice

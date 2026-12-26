@@ -442,7 +442,10 @@ def _file_part(name: str, entry: Path | str | FileSpec, scenario_dir: Path | Non
         filename = name
     if spec.filename is not None:
         filename = spec.filename
-    content_type = spec.content_type or mimetypes.guess_file_type(filename)[0] or "application/octet-stream"
+    # guess_type() takes a URL, or a path, which "./" makes of any name: one with
+    # a colon ("data:,x.txt") would be the URL. (Python 3.12 has no
+    # guess_file_type().)
+    content_type = spec.content_type or mimetypes.guess_type(f"./{filename}")[0] or "application/octet-stream"
     return filename, content, content_type
 
 

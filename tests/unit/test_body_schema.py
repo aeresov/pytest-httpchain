@@ -8,6 +8,7 @@ dialect applies and how often a file is read.
 import json
 import os
 import pathlib
+import re
 import threading
 import time
 import urllib.request
@@ -600,6 +601,30 @@ class TestReferences:
         assert found.startswith(reason.format(uri=tmp_path.as_uri()))
         assert missing is False
 
+    @pytest.mark.parametrize(
+        ("uri", "path"),
+        [
+            pytest.param("file:///dir/a.json", "/dir/a.json", id="empty-authority"),
+            pytest.param("file:/dir/a.json", "/dir/a.json", id="no-authority"),
+            pytest.param("file://localhost/dir/a.json", "/dir/a.json", id="localhost"),
+            pytest.param("file:///dir/my%20types%C3%A9.json", "/dir/my types\xe9.json", id="percent-encoded"),
+            pytest.param("file:///dir/a?b.json", "/dir/a?b.json", id="question-mark"),
+            pytest.param("file:///C:/dir/a.json", "C:/dir/a.json", id="drive"),
+            pytest.param("file:///C|/dir/a.json", "C:/dir/a.json", id="drive-bar"),
+            pytest.param("file:////host/share/a.json", "//host/share/a.json", id="unc"),
+            pytest.param("file:///", "/", id="root"),
+            pytest.param("file:dir/a.json", "dir/a.json", id="relative"),
+        ],
+    )
+    def test_path_of_a_file_uri(self, uri, path):
+        """A path with a drive is absolute on Windows only, one without
+        elsewhere only."""
+        if pathlib.Path(path).is_absolute():
+            assert body_schema_module._path_of_file_uri(uri) == pathlib.Path(path)
+        else:
+            with pytest.raises(ValueError, match=re.escape(f"URI is not absolute: {uri!r}")):
+                body_schema_module._path_of_file_uri(uri)
+
     def test_pointer_missing_its_slash(self, tmp_path):
         """The mistake a JSON pointer invites: read as an anchor, and one that
         could never be."""
@@ -650,7 +675,7 @@ class TestReferenceBounds:
         def touched(*args, **kwargs):
             raise AssertionError("the filesystem was consulted")
 
-        # The paths body_schema makes (Path.from_uri among them), and no one else's.
+        # The paths body_schema makes, and no one else's.
         untouchable = type("Untouchable", (type(pathlib.Path()),), dict.fromkeys(("exists", "resolve", "stat", "is_file", "open", "read_text", "read_bytes"), touched))
         monkeypatch.setattr(body_schema_module, "Path", untouchable)
 
