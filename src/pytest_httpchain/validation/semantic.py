@@ -368,8 +368,8 @@ def _shared_template_diagnostics(
         them = "it" if len(stage_fixtures) == 1 else "them"
         yield diag(
             DiagnosticCode.FIXTURE_IN_SCENARIO_TEMPLATE,
-            f"Fixtures referenced in scenario-level '{field}' templates: {sorted(stage_fixtures)} (only some stages request {them}, and '{field}' is every "
-            f"stage's: list {them} in the scenario's fixtures{_builtin_fallback(stage_fixtures, fails=fails)})",
+            f"Fixtures referenced in scenario-level '{field}' templates: {sorted(stage_fixtures)} (only stages request {them}, and '{field}' is the "
+            f"scenario's: list {them} in the scenario's fixtures{_builtin_fallback(stage_fixtures, fails=fails)})",
             location=field,
         )
     refs -= fixtures
@@ -405,6 +405,7 @@ def _auth_save_diagnostics(scenario: Scenario, scopes: list[StageScopes], name: 
     early = [i for i in senders if name not in scopes[i].scenario_auth]
     unsure = [i for i in senders if name in scopes[i].skippable_saves]
     fallback = _builtin_fallback({name}, fails=_FAILS_SCENARIO_INIT)
+    guard = f"unless the template checks exists('{name}') first"
 
     def listed(stages: list[int]) -> str:
         return f"stage{'s' if len(stages) > 1 else ''} {', '.join(repr(scenario.stages[i].name) for i in stages)}"
@@ -414,7 +415,7 @@ def _auth_save_diagnostics(scenario: Scenario, scopes: list[StageScopes], name: 
         send, fail = ("sends", "fails") if len(early) == 1 else ("send", "fail")
         yield diag(
             DiagnosticCode.FORWARD_REF,
-            f"Scenario-level 'auth' references '{name}', but {listed(early)} {send} it before '{name}' is saved (saved in stage '{saver}'), and so {fail}: "
+            f"Scenario-level 'auth' references '{name}', but {listed(early)} {send} it before '{name}' is saved (saved in stage '{saver}'), and so {fail} {guard}: "
             f'a stage that needs no login, such as the one that logs in, sets "auth": false in its request{fallback}',
             location="auth",
         )
@@ -423,7 +424,7 @@ def _auth_save_diagnostics(scenario: Scenario, scopes: list[StageScopes], name: 
         yield diag(
             DiagnosticCode.UNDEFINED_VAR,
             f"Scenario-level 'auth' references '{name}', {_skippable_savers(scenario, scopes, unsure[-1], name)}, '{name}' is undefined, "
-            f"and {listed(unsure)}, which {send} the auth, {fail}{fallback}",
+            f"and {listed(unsure)}, which {send} the auth, {fail} {guard}{fallback}",
             location="auth",
         )
 

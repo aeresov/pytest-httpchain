@@ -471,7 +471,7 @@ after them: default query parameters belong in `params`.
 They read the scenario's `substitutions` and the fixtures its `fixtures` list
 names, so a fixture that starts the server can give the
 [base URL](shared-login.md). Such a fixture needs `class` scope or wider, and
-one that only some stages request is refused (`HTTPCHAIN016`). Saved values are
+one that only stages request is refused (`HTTPCHAIN016`). Saved values are
 not available there (`HTTPCHAIN017`). A value from the environment comes through
 `env()`, as in the example. A template on `base_url`, `proxy`, `max_connections` or
 `max_keepalive_connections` that renders to `null` fails the scenario's

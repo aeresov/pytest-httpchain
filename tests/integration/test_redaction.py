@@ -6,6 +6,7 @@ failure messages (through the carrier) and, only when asked, the HAR file.
 """
 
 import json
+import re
 
 import pytest
 
@@ -102,8 +103,14 @@ def test_off_command_shows_every_value(run_scenario, pytester, name, path, body,
 
 
 _GIVES_UP = """
+import contextlib
 import sys
+import httpx
 import pytest
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item):
+    return (yield)
 
 @pytest.fixture(scope="session")
 def token():
@@ -121,7 +128,35 @@ def log_in():
 
 def leave():
     sys.exit("refused")
+
+class LogsIn(httpx.Auth):
+    def auth_flow(self, request):
+        pytest.fail("refused")
+        yield request
+
+def signs(request):
+    pytest.fail("refused")
+
+def signer():
+    return signs
+
+@pytest.fixture
+def lease():
+    @contextlib.contextmanager
+    def leased():
+        yield "x"
+        sys.exit("refused")
+    return leased
+
+def hidden(reason):
+    __tracebackhide__ = True
+    pytest.fail(reason)
+
+exec("def nameless(reason): pytest.fail(reason)", unnamed := {"pytest": pytest, "__name__": None})
+nameless = unnamed["nameless"]
 """
+
+_SECRET_REQUEST = {"method": "POST", "headers": {"X-Api-Key": "s3cret-header"}, "body": {"json": {"password": "s3cret-body"}}}
 
 
 @pytest.mark.parametrize("args", [(), ("--tb=long", "-l")], ids=["default", "long-with-locals"])
@@ -137,12 +172,18 @@ def leave():
         ("factory_fixture", {}, {"request": {"headers": {"X-Token": "{{ refuse() }}"}}}),
         ("template_function", {"substitutions": [{"functions": {"log_in": "gives_up:log_in"}}]}, {"request": {"headers": {"X-Token": "{{ log_in() }}"}}}),
         ("exit", {}, {"request": {"auth": "gives_up:leave"}}),
+        # httpx calls these, with the request's body and headers among its own arguments.
+        ("httpx_auth", {}, {"request": {"auth": "gives_up:LogsIn", **_SECRET_REQUEST}}),
+        ("callable_auth", {}, {"request": {"auth": "gives_up:signer", **_SECRET_REQUEST}}),
+        # The failure before it is printed too, as what it happened during.
+        ("exit_after_a_failure", {}, {"request": {"headers": {"X-Lease": "{{ lease() }}"}}, "response": _WRONG_STATUS}),
     ),
 )
 def test_a_function_that_gives_up_shows_no_fixture(run_scenario, pytester, name, scenario, fields, args):
     """pytest prints the function that called pytest.fail(), and what called
     it with the arguments it had: the plugin's own functions, which hold every
-    fixture of the stage. They are left out, the user's stay."""
+    fixture of the stage, and those of a library between them and the user's.
+    The report starts at the user's, not at a hook of theirs around the stage."""
     if "auth" in scenario and "refuse()" in str(scenario["auth"]):
         # A fixture the auth reads is the scenario's, of its scope.
         pytester.makepyfile(gives_up=_GIVES_UP.replace("@pytest.fixture\n", '@pytest.fixture(scope="session")\n'))
@@ -150,14 +191,77 @@ def test_a_function_that_gives_up_shows_no_fixture(run_scenario, pytester, name,
         pytester.makepyfile(gives_up=_GIVES_UP)
     pytester.syspathinsert()
     declared = stage(name, "/ok", request=fields.get("request"), **{key: value for key, value in fields.items() if key != "request"})
-    declared["fixtures"] = [*declared["fixtures"], "token", "refuse"]
+    declared["fixtures"] = [*declared["fixtures"], "token", "refuse", "lease"]
     result = run_scenario({"stages": [declared], **scenario}, args=("-p", "gives_up", "--junitxml=report.xml", *args))
 
     result.assert_outcomes(failed=1)
     output = result.stdout.str()
     assert "refused" in output
-    assert "gives_up.py:" in output
+    assert set(re.findall(r"^(\S+\.py):\d+: ", output, re.MULTILINE)) == {"gives_up.py"}
+    assert "return (yield)" not in output
     assert [line for line in (output + (pytester.path / "report.xml").read_text()).splitlines() if "s3cret" in line] == []
+
+
+@pytest.mark.parametrize("args", [(), ("--tb=long", "-l")], ids=["default", "long-with-locals"])
+@pytest.mark.parametrize(
+    ("name", "function", "error"),
+    named(
+        ("pytest_fail", "pytest:fail", "Failed: refused"),
+        ("sys_exit", "sys:exit", "SystemExit: refused"),
+        ("hidden", "gives_up:hidden", "Failed: refused"),
+        ("in_no_module", "gives_up:nameless", "Failed: refused"),
+    ),
+)
+def test_giving_up_with_no_function_to_show_shows_no_fixture(run_scenario, pytester, name, function, error, args):
+    """There is none for the report to start at, or pytest is told to hide it:
+    it says where that was called."""
+    pytester.makepyfile(gives_up=_GIVES_UP)
+    pytester.syspathinsert()
+    declared = stage(name, "/ok", request={"headers": {"X-Token": "{{ give_up('refused') }}"}})
+    declared["fixtures"] = [*declared["fixtures"], "token"]
+    result = run_scenario({"substitutions": [{"functions": {"give_up": function}}], "stages": [declared]}, args=("-p", "gives_up", *args))
+
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines([f"E *{error}", f"FAILED * - {error}"])
+    assert [line for line in result.stdout.lines if "s3cret" in line] == []
+
+
+def test_a_hook_that_fails_a_stage_is_shown(run_scenario, pytester):
+    """No function a stage called: one of the user's own around it."""
+    pytester.makepyfile(
+        watches="""
+        import pytest
+
+        @pytest.hookimpl(wrapper=True)
+        def pytest_runtest_call(item):
+            yield
+            pytest.fail("left something behind")
+        """
+    )
+    pytester.syspathinsert()
+    result = run_scenario({"stages": [stage("tidy")]}, args=("-p", "watches"))
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(["*pytest.fail(*", "E *left something behind", "watches.py:*"])
+
+
+def test_a_hook_that_fails_instead_of_a_stage_shows_no_fixture(run_scenario, pytester):
+    """pytest prints the stage's own failure before the hook's."""
+    around = "def pytest_runtest_call(item):\n    try:\n        return (yield)\n    except BaseException:\n        pytest.fail('gave up')\n"
+    pytester.makepyfile(gives_up=_GIVES_UP.replace("def pytest_runtest_call(item):\n    return (yield)\n", around))
+    pytester.syspathinsert()
+    declared = stage("check", "/ok", response=[{"verify": {"user_functions": ["gives_up:check"]}}])
+    declared["fixtures"] = [*declared["fixtures"], "token"]
+    result = run_scenario({"stages": [declared]}, args=("-p", "gives_up"))
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(["E *refused", "*During handling*", "E *gave up"])
+    assert "s3cret" not in result.stdout.str()
+
+
+def test_a_failed_check_is_not_placed_in_pytest(run_scenario):
+    result = run_scenario({"stages": [stage("teapot", response=[{"verify": {"status": 418}}])]}, args="--tb=line")
+    result.assert_outcomes(failed=1)
+    [place] = [line for line in result.stdout.lines if ": Failed: " in line]
+    assert "_pytest" not in place
 
 
 @pytest.mark.parametrize(

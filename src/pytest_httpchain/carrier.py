@@ -15,7 +15,6 @@ rendered: the iteration matrix, the retry policy), ``request_builder``
 sessions, readers and waits).
 """
 
-import copy
 import functools
 import inspect
 import itertools
@@ -24,13 +23,14 @@ import logging
 import math
 import threading
 import time
+import types
 import warnings
 from collections import ChainMap
 from collections.abc import Callable, Collection, Generator, Hashable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar, NoReturn, TypeGuard
@@ -540,7 +540,7 @@ class _ScenarioParts:
     that send it (`_SharedAuth`)."""
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _SharedAuth:
     """The login a chain's client carries, when the scenario's ``auth`` reads
     fixtures or saves (`Carrier._apply_scenario_auth`)."""
@@ -555,6 +555,21 @@ class _SharedAuth:
     chain's is replaced."""
     failure: BaseException | None = None
     """What it ended in, when it could not be built."""
+    _traceback: types.TracebackType | None = field(init=False)
+    _message: str | None = field(init=False)
+
+    def __post_init__(self) -> None:
+        self._traceback = self.failure.__traceback__ if self.failure is not None else None
+        self._message = getattr(self.failure, "msg", None)
+
+    def reported(self) -> BaseException:
+        """``failure``, a user function's own report, as it was: what ends a
+        stage has the stage's notes written into it. No copy of it, which would
+        lose what caused it, and which its class may not allow."""
+        assert self.failure is not None, "only a failed login is reported"
+        if isinstance(self.failure, pytest.fail.Exception):
+            self.failure.msg = self._message
+        return self.failure.with_traceback(self._traceback)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1107,9 +1122,10 @@ class Carrier:
         as it was. An ``auth`` that reads fixtures is built by the stages that
         send it (`_apply_scenario_auth`).
 
-        A user function's pytest.fail() is a failure like any other, and is
-        reported as it is by the stage that ran it. Its pytest.skip() and
-        pytest.xfail() are none: every stage calls it, and ends as it says.
+        A user function's pytest.fail() or sys.exit() is a failure like any
+        other, and is reported as it is by the stage that ran it. Its
+        pytest.skip() and pytest.xfail() are none: every stage calls it, and
+        ends as it says.
         """
         with _INIT_LOCK:
             if cls._init_failed is not None:
@@ -1127,6 +1143,12 @@ class Carrier:
                     cls._client_setups = setups
                 if cls.client is None and cls._client_kwargs is not None:
                     cls._open_client(cls._client_kwargs)
+            except SystemExit as e:
+                # It fails the stage alone, and the later ones must not call
+                # what raised it again.
+                if replaced is None:
+                    cls._init_failed = _describe_exception(e)
+                raise
             except _INTERRUPTS:
                 # A user function's pytest.exit() stops the run: no failure.
                 raise
@@ -1186,11 +1208,11 @@ class Carrier:
 
         It is built by the first stage that sends it, and kept until a stage
         saves one of the names it reads, or pytest sets one of the fixtures up
-        again: its user function runs once per
-        login, and a digest auth goes on counting on the server's nonce. A
-        failure is kept too, whatever ended it but an interrupt, and every
-        stage that sends the auth fails with it: a refused login is not tried
-        again by each cleanup stage. A stage that sends none, or its own, runs.
+        again: its user function runs once per login, and a digest auth goes
+        on counting on the server's nonce. A failure is kept too, whatever
+        ended it but an interrupt that ends the run, and every stage that
+        sends the auth fails with it: a refused login is not tried again by
+        each cleanup stage. A stage that sends none, or its own, runs.
 
         Only the scenario's fixtures count among ``stage_fixtures``: the
         stage's own fixtures and parameters, of the same name as a save the
@@ -1214,18 +1236,16 @@ class Carrier:
                 with cls._resolving_shared("auth", frozenset(fixtures)):
                     context = shared_context(cls.global_context, fixtures, cls._auth_reads)
                     shared = _SharedAuth(sources, build_auth(render_declared(scenario.auth, context, "auth", validate=validate_rendered_scenario_auth), scenario.auth))
-            except _INTERRUPTS:
+            except (KeyboardInterrupt, pytest.exit.Exception):
                 raise
-            except (Exception, pytest.skip.Exception, pytest.fail.Exception) as e:
+            except (Exception, SystemExit, pytest.skip.Exception, pytest.fail.Exception) as e:
                 shared = _SharedAuth(sources, failure=e)
             cls._shared_auth = shared
         match shared.failure:
             case None:
                 cls.client.auth = shared.auth
-            case pytest.skip.Exception() | pytest.fail.Exception() as reported:
-                # A user function's own report goes on as it is, but as a copy:
-                # what ends a stage has the stage's notes written into it.
-                raise copy.copy(reported).with_traceback(reported.__traceback__)
+            case pytest.skip.Exception() | pytest.fail.Exception() | SystemExit():
+                raise shared.reported()
             case failure if (name := _undefined_name(failure)) in saves:
                 raise StageExecutionError(
                     f"Stage '{stage.name}': the scenario's auth reads '{name}', which no stage has saved yet, so nothing was sent. "

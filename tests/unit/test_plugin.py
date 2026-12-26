@@ -1,6 +1,8 @@
 import json
 import logging
+import re
 import weakref
+from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -9,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
+import pytest_httpchain.plugin as plugin_module
 from pytest_httpchain.carrier import Carrier
 from pytest_httpchain.constants import ConfigOptions
 from pytest_httpchain.models import Scenario
@@ -675,3 +678,12 @@ class TestReportSectionsBuiltOnlyWhenShown:
 
         assert [title for title, _ in sections] == ["HTTP Request", "HTTP Request (curl)", "HTTP Response"]
         assert [record.getMessage().split(": ", 1)[0] for record in caplog.records] == ["Failed to write HAR file for t::s"]
+
+
+def test_no_dependency_is_taken_for_a_user_function():
+    """A timeout can end a stage in any of them, and the report starts at the
+    first function that is not the plugin's or theirs, with its arguments."""
+    declared = {re.match(r"[\w.-]+", requirement)[0].lower() for requirement in metadata.requires("pytest-httpchain") or [] if "extra ==" not in requirement}
+    packages = {package for package, owners in metadata.packages_distributions().items() if declared.intersection(map(str.lower, owners))}
+    assert {"httpx", "jsonschema", "simpleeval"} <= packages
+    assert packages - plugin_module._CALLERS == set()
