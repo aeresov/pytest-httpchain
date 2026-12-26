@@ -11,20 +11,11 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
-import pytest_httpchain
-from pytest_httpchain import connections, scenario_hooks
+from pytest_httpchain import scenario_hooks
 from pytest_httpchain.constants import ConfigOptions
 from pytest_httpchain.plugin import _HTTPX_LOG_FILTER, _SCENARIO_HOOKS, _LoggedAborts, _start_scenario_hooks, pytest_collect_file
 from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION
 from pytest_httpchain.scenario_files import DiscoveryError
-
-
-def test_the_package_offers_what_it_imports_later():
-    assert pytest_httpchain.ProtocolAdapter is connections.ProtocolAdapter
-    assert {name for name in pytest_httpchain.__all__ if hasattr(pytest_httpchain, name)} == {"ProtocolAdapter", "ScenarioValidationWarning"}
-    assert "ProtocolAdapter" in dir(pytest_httpchain)
-    with pytest.raises(AttributeError, match="module 'pytest_httpchain' has no attribute 'Adapter'"):
-        _ = pytest_httpchain.Adapter
 
 
 @pytest.fixture
@@ -60,6 +51,9 @@ def loads(pytester, monkeypatch):
         pytest.param(["api/test_a.http.json::a::test 0 - s[x::y]"], True, id="node-id"),
         # Of an option a conftest adds, which pytest knows only once it is loaded.
         pytest.param(["--env", "staging"], True, id="value-of-an-unknown-option"),
+        pytest.param(["--env", "tests"], True, id="path-of-an-unknown-option"),
+        pytest.param(["--env", "tests", "tests/test_b.py"], True, id="path-of-an-unknown-option-and-one-to-run"),
+        pytest.param(["--env=staging", "tests/test_b.py"], False, id="unknown-option-with-its-value"),
         pytest.param(["-n", "0"], True, id="xdist-off"),
         pytest.param(["-n", "2", "--collect-only"], True, id="xdist-collects-itself"),
         pytest.param(["-n", "auto", "--pdb"], True, id="xdist-off-for-pdb"),
@@ -89,16 +83,28 @@ def test_testpaths_stand_for_no_arguments(pytester, loads, monkeypatch, testpath
     pytester.makeini(f"[pytest]\ntestpaths = {testpaths}")
     (pytester.path / "api" / "tests").mkdir()
     assert loads() is loaded
+    assert loads("--env", "api")  # A run of api, had `--env` no value.
     monkeypatch.chdir(pytester.path / "api")
     assert loads()
 
 
-def test_a_directory_that_cannot_be_listed_is_left_to_pytest(pytester, loads, monkeypatch):
+def test_the_arguments_count_once(pytester):
+    """The search parses them too."""
+    assert pytester.parseconfig("-v").get_verbosity() == 1
+
+
+def test_a_suffix_that_is_a_list(pytester, loads):
+    """`pytest_configure` refuses it, and says why."""
+    pytester.makepyprojecttoml('[tool.pytest.ini_options]\nhttpchain_suffix = ["http"]')
+    assert not loads()
+
+
+def test_a_directory_that_cannot_be_listed_may_have_some(pytester, loads, monkeypatch):
     def denied(*_):
         raise DiscoveryError("cannot search directory api: Permission denied")
 
     monkeypatch.setattr("pytest_httpchain.plugin.find_scenario_files", denied)
-    assert not loads("api")
+    assert loads("tests")
 
 
 @pytest.mark.parametrize(

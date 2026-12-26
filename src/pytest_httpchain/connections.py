@@ -3,7 +3,7 @@ and inboxes, and the wait for a message.
 
 A scenario's ``connections`` name adapter classes (``module:Class``) the user
 writes: the plugin knows no protocol, only the adapter's four calls
-(`ADAPTER_METHODS`, typed as `ProtocolAdapter`). Each open makes a fresh
+(`adapter.ADAPTER_METHODS`, typed as `adapter.ProtocolAdapter`). Each open makes a fresh
 `Session`: the adapter instance, a reader thread calling ``receive()`` over and
 over, and a bounded inbox of what it returned, in arrival order. A chain's
 sessions live in its `Connections` registry, by name; the carrier
@@ -27,7 +27,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from types import UnionType
-from typing import Any, Literal, NamedTuple, Protocol, override
+from typing import Any, Literal, NamedTuple, override
 
 from pydantic import BaseModel
 
@@ -38,45 +38,6 @@ from pytest_httpchain.utils import INTERRUPTS as _INTERRUPTS
 from pytest_httpchain.utils import describe_exception, exception_text
 
 logger = logging.getLogger(__name__)
-
-
-class ProtocolAdapter(Protocol):
-    """What a connection's adapter class provides, for type checkers.
-
-    The plugin builds it with the connection's rendered ``params`` as keyword
-    arguments, calls ``connect`` and ``send`` on the test's thread and
-    ``receive`` on the connection's reader thread, at the same time, and
-    ``close`` while a ``receive`` may be waiting, which it must make return.
-    An optional ``debug_info() -> str`` adds text to failure reports.
-    """
-
-    def connect(self, timeout: float) -> dict[str, Any] | None:
-        """Open the connection and do any handshake; the result is a stage's message."""
-        ...
-
-    def send(self, message: dict[str, Any]) -> dict[str, Any] | None:
-        """Send one message; a returned dict is the stage's ``sent``."""
-        ...
-
-    def receive(self, timeout: float) -> dict[str, Any] | None:
-        """The next message, or None when none came within about ``timeout``;
-        raise EOFError for a clean end of the connection."""
-        ...
-
-    def close(self) -> None:
-        """Close the connection, making a ``receive()`` in progress return."""
-        ...
-
-
-# Each method an adapter must have, with the arguments the plugin passes it,
-# positionally, in this order: for `validate --deep`, which checks an adapter
-# class against them.
-ADAPTER_METHODS: Mapping[str, tuple[str, ...]] = {
-    "connect": ("timeout",),
-    "send": ("message",),
-    "receive": ("timeout",),
-    "close": (),
-}
 
 # What the reader passes `receive()`: how long a stop waits for it at most.
 RECEIVE_TIMEOUT = 0.2

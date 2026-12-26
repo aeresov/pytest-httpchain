@@ -12,8 +12,8 @@ from typing import Any
 
 import pytest
 
+from pytest_httpchain.adapter import ADAPTER_METHODS, ProtocolAdapter
 from pytest_httpchain.body_schema import UNBOUNDED, ReferenceBounds, SchemaFile, file_body_schema, inline_body_schema, schema_error_text
-from pytest_httpchain.connections import ADAPTER_METHODS, ProtocolAdapter
 from pytest_httpchain.errors import SchemaFileError, SchemaPointerError
 from pytest_httpchain.models import (
     BinaryBody,
@@ -367,7 +367,7 @@ def _import_failure(name: str, e: BaseException) -> str:
 def _adapter_diagnostics(scenario: Scenario) -> Iterator[Diagnostic]:
     """HTTPCHAIN046: each connection's adapter, as the plugin uses it when a
     stage opens the connection: imported (`userfunc.import_adapter`, which
-    refuses what is no class), each method of `connections.ADAPTER_METHODS`
+    refuses what is no class), each method of `adapter.ADAPTER_METHODS`
     its own and callable with the arguments the plugin passes, positionally,
     and its constructor taking the connection's ``params`` as keyword
     arguments (the keys are known even where the values are templates).

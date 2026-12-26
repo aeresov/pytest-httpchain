@@ -313,7 +313,8 @@ layers = [
     "templates | jsonref",
     # scenario_files: which files are scenarios, for validation and the plugin.
     "wire_codec | scenario_files",
-    "errors | constants | warnings",
+    # adapter: what a connection's adapter class provides, which the package exports.
+    "errors | constants | warnings | adapter",
 ]
 
 # Horizontal refinement the layers contract cannot express: models sits above

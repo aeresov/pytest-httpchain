@@ -99,9 +99,13 @@ def project(pytester):
             (),
             id="import-hook",
         ),
-        # What the documentation has a conftest import of the plugin.
-        pytest.param({"tests/conftest.py": "from pytest_httpchain import ProtocolAdapter", "tests/httpx/__init__.py": ""}, (), id="adapter"),
-        pytest.param({"tests/conftest.py": "from pytest_httpchain.errors import VerificationError", "tests/httpx/__init__.py": ""}, (), id="errors"),
+        # An option of the conftest's own, which pytest does not know yet: its
+        # value looks like the only thing the run is to collect.
+        pytest.param(
+            {"conftest.py": "def pytest_addoption(parser): parser.addoption('--data-dir')", "graphql/conftest.py": "", "data/a.txt": ""},
+            ("--import-mode=importlib", "--data-dir", "data"),
+            id="option-with-a-path",
+        ),
     ],
 )
 def test_what_a_conftest_does_to_importing(pytester, project, files, args):
@@ -111,13 +115,26 @@ def test_what_a_conftest_does_to_importing(pytester, project, files, args):
     assert result.ret == pytest.ExitCode.OK
 
 
+# What the documentation has a conftest import of the plugin, in a run that
+# loads nothing else of it: that needs none of the libraries.
+@pytest.mark.parametrize("args", [("-n", "1", "--dist", "loadgroup"), ("tests/test_a.py",)], ids=["xdist-controller", "no-scenarios"])
+@pytest.mark.parametrize("line", ["from pytest_httpchain import ProtocolAdapter", "from pytest_httpchain.errors import VerificationError"], ids=["adapter", "errors"])
+@pytest.mark.usefixtures("in_no_worker")
+def test_what_a_conftest_imports_of_the_plugin(pytester, project, line, args):
+    project(**{"tests/conftest.py": line, "tests/httpx/__init__.py": "", "tests/test_a.py": "def test_a(): pass"})
+    result = pytester.runpytest_subprocess(*args)
+    result.assert_outcomes(passed=1, skipped=0 if "tests/test_a.py" in args else 2)
+    assert result.ret == pytest.ExitCode.OK
+
+
 @pytest.mark.parametrize("args", [(), ("-n", "1", "--dist", "loadgroup")], ids=["one-process", "xdist"])
+@pytest.mark.usefixtures("in_no_worker")
 def test_one_httpx_for_the_project_and_the_plugin(pytester, args):
     """The one the plugin has, where a conftest puts another on the import path
     for the project's code: an ``httpx.Auth`` of that one would be refused,
     before there is no server to connect to."""
     pytester.mkpydir("vendored")
-    pytester.path.joinpath("vendored", "httpx.py").write_text("raise ImportError('a second httpx')")
+    pytester.path.joinpath("vendored", "httpx.py").write_text("class BasicAuth:\n    def __init__(self, *args): pass")
     pytester.makeconftest(f"import sys\nsys.path.insert(0, {str(pytester.path / 'vendored')!r})\nimport login")
     pytester.makepyfile(login="import httpx\n\ndef token():\n    return httpx.BasicAuth('u', 'p')")
     write_scenario(pytester.path, {"stages": [{"name": "s", "request": {"url": "http://127.0.0.1:9/", "auth": "login:token"}, "response": [{"verify": {"status": 200}}]}]})
@@ -176,6 +193,15 @@ def test_a_plugin_that_tests_itself_with_pytester(pytester, where):
         """
     )
     pytester.runpytest_subprocess().assert_outcomes(passed=2)
+
+
+def test_pytester_where_the_libraries_cannot_be_imported(pytester):
+    """The tests of a plugin that has nothing to do with this one."""
+    for name, text in {"conftest.py": "pytest_plugins = ['pytester']", "graphql/__init__.py": "", "test_a.py": "def test_a(pytester): pass"}.items():
+        path = pytester.path / "tests" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    pytester.runpytest_subprocess().assert_outcomes(passed=1)
 
 
 def test_a_library_that_warns_as_it_is_imported(pytester, run_scenario):

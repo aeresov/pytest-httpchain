@@ -59,7 +59,7 @@ uv run pytest-httpchain validate --deep --syspath tests/integration/examples tes
 # Use `coverage run -m pytest` (NOT `pytest --cov`, which is not installed): the
 # plugin is imported via its pytest11 entry point before a pytest plugin could start
 # recording, so `--cov` would count as missed the module-level lines of what loads
-# as pytest starts (plugin.py, scenario_files.py, constants.py, errors.py). CI uses this form.
+# as pytest starts (plugin.py, scenario_files.py, adapter.py, constants.py, errors.py). CI uses this form.
 # `parallel` + `patch=subprocess` measure pytester subprocesses too and write
 # pid-suffixed data files — always `combine` before `report`.
 # Run the WHOLE suite: `fail_under = 96` applies to every `coverage report`, and
@@ -94,7 +94,8 @@ src/pytest_httpchain/
 ├── completion.py              # Which stages a chain gets back when a selection picked only some (complete_chain: the earlier ones, the cleanup, and why one stays out), and whether --deselect, -m or -k rules a stage out (left_out_by, rules_out: no further name or mark could make the expression true); on stage indices, no pytest hooks
 ├── factory.py                 # Collection-time test-class factory (create_test_class)
 ├── carrier.py                 # Runtime execution engine (Carrier class): chain state, running a stage's iterations and their retry attempts, threading, reporting; the scenario's client, opened once per scenario, or per chain when it reads a fixture, and its auth, which one that reads a fixture or a save has built by the first stage that sends it and again after a new save (_apply_scenario_auth), both renewed where pytest sets a fixture they read up again within the chain; forks a connection stage's attempt to its connection step (open, drain, send, expect) on the chain's connections
-├── connections.py             # Connection stages' runtime: ProtocolAdapter, a chain's Connections registry, each open's Session (adapter, reader thread, bounded inbox), the expect wait (taken/absent/closed), message-value checks, the immutable ConnectionExchange report snapshot, teardown (close_all)
+├── adapter.py                 # What a connection's adapter class provides: ProtocolAdapter, which the package exports, and the calls it must take (ADAPTER_METHODS, checked by `validate --deep`); needs none of the libraries, since pytest imports the package in every run
+├── connections.py             # Connection stages' runtime: a chain's Connections registry, each open's Session (adapter, reader thread, bounded inbox), the expect wait (taken/absent/closed), message-value checks, the immutable ConnectionExchange report snapshot, teardown (close_all)
 ├── rendering.py               # The guard every declared model the carrier renders goes through (render_declared): walk() plus re-validation, refusing a field a template rendered to None; a verify step rendered value by value (verify_renderer), a save step (render_save), a connection's expect.match (rendered_match)
 ├── stage_settings.py          # A stage's parallel and retry blocks once rendered (pure): each setting coerced, or refused as a stage failure naming it (setting_number, parallel_flag, threshold_limits), the iteration matrix and its max_parallel_iterations cap (build_iteration_substitutions), the retry policy (retry_policy: attempts, wait schedule, which failures it retries), the rate and concurrency settings, read only where they apply (rate_settings)
 ├── request_builder.py         # Resolved models -> httpx kwargs (build_client_kwargs, build_request_kwargs), multipart bodies encoded to bytes, and auth flows (build_auth: basic, digest, bearer, user functions)
