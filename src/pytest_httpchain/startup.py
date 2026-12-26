@@ -59,6 +59,7 @@ def _from_elsewhere() -> dict[str, ModuleType]:
 def _origin(name: str) -> str | None:
     """Where an import would find the top-level module ``name``, or None."""
     for finder in sys.meta_path:
-        if (spec := finder.find_spec(name, None)) is not None:
+        find_spec = getattr(finder, "find_spec", None)
+        if find_spec is not None and (spec := find_spec(name, None)) is not None:
             return spec.origin
     return None
