@@ -11,6 +11,8 @@ here takes long. The hooks themselves are all here, and registered as pytest
 starts: pluggy calls them in an order that hangs on when each was.
 """
 
+import contextlib
+import copy
 import functools
 import glob
 import logging
@@ -55,7 +57,7 @@ def load_scenario_hooks() -> types.ModuleType:
 
 
 @pytest.hookimpl(tryfirst=True)
-def pytest_load_initial_conftests(early_config: pytest.Config) -> None:
+def pytest_load_initial_conftests(early_config: pytest.Config, parser: pytest.Parser, args: list[str]) -> None:
     """Load it as pytest starts, in a run that is to collect scenarios: ahead of
     the first conftest. Among the project's own modules, one named like a
     library, a stand-in for one, or an import hook would be the plugin's too.
@@ -64,7 +66,7 @@ def pytest_load_initial_conftests(early_config: pytest.Config) -> None:
     see: one in a directory that is a link, or in a package named with
     ``--pyargs``, or added by a conftest.
     """
-    if not _is_xdist_controller(early_config) and _has_scenarios(early_config):
+    if not _is_xdist_controller(early_config) and _has_scenarios(early_config, _paths(early_config, parser, args)):
         load_scenario_hooks()
 
 
@@ -75,37 +77,38 @@ def _is_xdist_controller(config: pytest.Config) -> bool:
     return bool(getattr(options, "numprocesses", None)) and not (options.collectonly or getattr(options, "usepdb", False)) and "PYTEST_XDIST_WORKER" not in os.environ
 
 
-def _has_scenarios(config: pytest.Config) -> bool:
-    suffix: str = config.getini(ConfigOptions.SUFFIX)
+def _has_scenarios(config: pytest.Config, paths: list[Path]) -> bool:
+    pattern = scenario_file_pattern(suffix := str(config.getini(ConfigOptions.SUFFIX)))  # Not checked yet (`pytest_configure`).
     norecursedirs: list[str] = config.getini("norecursedirs")
-    for path in _paths(config):
-        try:
-            if scenario_file_pattern(suffix).fullmatch(path.name) or (path.is_dir() and any(find_scenario_files(path, suffix, norecursedirs))):
-                return True
-        except DiscoveryError:
-            pass  # The run ends with pytest's own error for it.
-    return False
+    try:
+        return any(pattern.fullmatch(path.name) or (path.is_dir() and any(find_scenario_files(path, suffix, norecursedirs))) for path in paths)
+    except DiscoveryError:
+        return True  # As far as one can tell: a run may ignore the directory that cannot be listed.
 
 
-def _paths(config: pytest.Config) -> list[Path]:
+def _paths(config: pytest.Config, parser: pytest.Parser, args: list[str]) -> list[Path]:
     """What the run collects from, worked out as pytest does to find the first
     conftests: its arguments, else ``testpaths`` in the rootdir, else the
-    current directory. An argument that names nothing is the value of an option
-    that a conftest is yet to add."""
+    current directory. All of them after an option that a conftest is yet to
+    add, whose value, a path or not, passes for an argument until then."""
     current = config.invocation_params.dir
     arguments = [current / argument.partition("::")[0] for argument in config.known_args_namespace.file_or_dir]
-    if existing := [path for path in arguments if os.path.exists(path)]:
+    existing = [path for path in arguments if os.path.exists(path)]
+    unknown = parser.parse_known_and_unknown_args(args, copy.copy(config.option))[1]
+    if existing and all("=" in option for option in unknown):
         return existing
     testpaths: list[str] = config.getini("testpaths") if current == config.rootpath else []
-    return [current / path for pattern in testpaths for path in glob.iglob(pattern, root_dir=current, recursive=True)] or [current]
+    return existing + ([current / path for pattern in testpaths for path in glob.iglob(pattern, root_dir=current, recursive=True)] or [current])
 
 
 def pytest_plugin_registered(plugin: object) -> None:
     """Load it at once in the tests of a pytest plugin. pytester's in-process
     runs drop the modules they were the first to import, and the next one's user
-    functions would import another ``httpx`` than the plugin has."""
+    functions would import another ``httpx`` than the plugin has. Where it does
+    not load, that is for a run with scenarios to report."""
     if getattr(plugin, "__name__", None) == "_pytest.pytester":
-        load_scenario_hooks()
+        with contextlib.suppress(Exception):
+            load_scenario_hooks()
 
 
 # The `scenario_hooks` module, in a run that has collected a scenario.

@@ -188,7 +188,7 @@ This only affects a literal `}` that is adjacent to the template close; a single
 - `dict`: Recursively processes values
 - `list`: Recursively processes items
 - `BaseModel` (Pydantic): Dumps, processes, and revalidates
-- `SimpleNamespace`: Processes namespace attributes, rebuilt as its own type (`copy.replace`), so a `vars` object (the models' `VarsNamespace`, a SimpleNamespace that is a registered `Mapping`) keeps its key access once rendered
+- `SimpleNamespace`: Processes namespace attributes, rebuilt as its own type, so a `vars` object (the models' `VarsNamespace`, a SimpleNamespace that is a registered `Mapping`) keeps its key access once rendered
 - A model or namespace with nothing to render (`needs_rendering`) is handed back as it is
 
 ### Objects read by key

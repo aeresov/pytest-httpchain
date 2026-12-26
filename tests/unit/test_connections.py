@@ -20,8 +20,8 @@ import pytest
 
 import pytest_httpchain.connections as connections_module
 from pytest_httpchain import ProtocolAdapter
+from pytest_httpchain.adapter import ADAPTER_METHODS
 from pytest_httpchain.connections import (
-    ADAPTER_METHODS,
     DEBUG_INFO_LIMIT,
     LATE_WINDOW,
     Connections,
