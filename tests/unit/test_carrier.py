@@ -510,6 +510,16 @@ class TestScenarioAuthRenderedWhole:
         assert "s3cret" not in str(excinfo.value)
 
 
+class _Locked(SystemExit):
+    def __init__(self):
+        super().__init__("wrong password")
+
+
+class _Refused(pytest.fail.Exception):  # ty: ignore[unsupported-base]
+    def __init__(self, user, why):
+        super().__init__(why)
+
+
 class TestScenarioAuthReadingFixtures:
     """A scenario's ``auth`` that reads its fixtures is built by the first
     stage that sends it, and kept for its chain's later ones: a user function
@@ -560,6 +570,9 @@ class TestScenarioAuthReadingFixtures:
             except pytest.fail.Exception as e:
                 outcomes[stage.name] = e.msg
                 cls.abort(index)
+            except SystemExit as e:
+                outcomes[stage.name] = f"exited: {e}"
+                cls.abort(index)
             except pytest.skip.Exception as e:
                 outcomes[stage.name] = f"skipped: {e.msg}"
             else:
@@ -596,7 +609,10 @@ class TestScenarioAuthReadingFixtures:
             pytest.param(LOGIN, RuntimeError("wrong password"), "Stage '{stage}': the scenario's auth could not be built: ", id="user-function"),
             pytest.param({"bearer": "{{ url() }}"}, RuntimeError("wrong password"), "Stage '{stage}': the scenario's auth could not be built: ", id="factory-fixture"),
             # The function's own report goes on as it is.
-            pytest.param(LOGIN, pytest.fail.Exception("wrong password"), None, id="pytest-fail"),
+            pytest.param(LOGIN, pytest.fail.Exception("wrong password"), "wrong password\nThis stage ran without 'seed'", id="pytest-fail"),
+            pytest.param(LOGIN, SystemExit("wrong password"), "exited: wrong password", id="sys-exit"),
+            pytest.param(LOGIN, _Locked(), "exited: wrong password", id="own-exit"),
+            pytest.param(LOGIN, _Refused("ann", "wrong password"), "wrong password\nThis stage ran without 'seed'", id="own-fail"),
         ],
     )
     def test_a_refused_login_is_tried_once(self, scenario_class, auth, refuse, message):
@@ -620,30 +636,54 @@ class TestScenarioAuthReadingFixtures:
         assert (len(calls), len(sent)) == (1, 1)
         for stage in ("me", "logout", "cleanup"):
             assert "wrong password" in outcomes[stage]
-            if message is not None:
-                assert outcomes[stage].startswith(message.format(stage=stage))
-            else:
-                assert outcomes[stage] == "wrong password\nThis stage ran without 'seed'"
+            assert outcomes[stage].startswith(message.format(stage=stage))
+            assert outcomes[stage].count("This stage ran without") <= 1
         cls.restart_item(start)
         self._run(cls, **fixtures)
         assert len(calls) == 2
 
-    @pytest.mark.parametrize("field", ["auth", "client"])
-    def test_a_refusal_as_the_scenario_starts_is_reported_once(self, scenario_class, field):
-        """By pytest.fail(), which no ``except Exception`` sees: the scenario
-        failed to start, and its other stages say so without trying again."""
+    def test_every_stage_reports_what_the_login_failed_of(self, scenario_class):
+        def login(url):
+            try:
+                raise ConnectionError("no route")
+            except ConnectionError:
+                pytest.fail("no login")
+
+        cls, _ = scenario_class(self.LOGIN, {"me": {}, "logout": {"always_run": True}}, function=login)
+        for stage in cls.scenario.stages:
+            with pytest.raises(pytest.fail.Exception, match="no login") as excinfo:
+                cls.execute_stage(stage, {"url": "http://t/"})
+            assert isinstance(excinfo.value.__context__, ConnectionError)
+            assert [entry.name for entry in excinfo.traceback].count("login") == 1
+
+    @pytest.mark.parametrize(
+        ("refuse", "first", "why"),
+        [
+            pytest.param(pytest.fail.Exception("wrong password"), "wrong password", "wrong password", id="pytest-fail"),
+            pytest.param(SystemExit("wrong password"), "exited: wrong password", "SystemExit: wrong password", id="sys-exit"),
+        ],
+    )
+    @pytest.mark.parametrize("field", ["auth", "client", "substitutions"])
+    def test_a_refusal_as_the_scenario_starts_is_reported_once(self, scenario_class, field, refuse, first, why):
+        """By pytest.fail() or sys.exit(), which no ``except Exception`` sees:
+        the scenario failed to start, and its other stages say so without
+        trying again."""
         calls = []
 
         def login():
             calls.append(1)
-            raise pytest.fail.Exception("wrong password")
+            raise refuse
 
         stages = {"me": {}, "logout": {"always_run": True}, "public": {"always_run": True, "request": self.NO_AUTH}}
-        read = {"auth": "login_functions:login"} if field == "auth" else {"auth": None, "client": {"base_url": "{{ url() }}"}}
+        read = {
+            "auth": {"auth": "login_functions:login"},
+            "client": {"auth": None, "client": {"base_url": "{{ url() }}"}},
+            "substitutions": {"auth": None, "substitutions": [{"functions": {"log_in": "login_functions:login"}}, {"vars": {"token": "{{ log_in() }}"}}]},
+        }[field]
         cls, sent = scenario_class(read.pop("auth"), stages, function=login, **read)
         start = cls.start_item()
-        stopped = "skipped: Scenario initialization failed: wrong password"
-        assert self._run(cls, url=login) == {"me": "wrong password", "logout": stopped, "public": stopped}
+        stopped = f"skipped: Scenario initialization failed: {why}"
+        assert self._run(cls, url=login) == {"me": first, "logout": stopped, "public": stopped}
         assert (len(calls), sent) == (1, [])
         cls.restart_item(start)
         self._run(cls, url=login)

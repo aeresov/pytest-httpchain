@@ -361,9 +361,12 @@ DIAGNOSED = [
     # And what stages save, judged for each stage that sends it.
     ("scenario_auth_saved_value.json", []),
     ("scenario_auth_variable_and_save.json", []),
-    ("scenario_auth_login_inherits.json", [(C.FORWARD_REF, "auth", r"stage 'login' sends it before 'token' is saved \(saved in stage 'login'\).*\"auth\": false")]),
+    (
+        "scenario_auth_login_inherits.json",
+        [(C.FORWARD_REF, "auth", r"stage 'login' sends it before 'token' is saved \(saved in stage 'login'\), and so fails unless .* exists\('token'\) first: .*\"auth\": false")],
+    ),
     ("scenario_auth_sent_early.json", [(C.FORWARD_REF, "auth", r"stages 'a', 'b' send it before 'token' is saved \(saved in stage 'login'\)")]),
-    ("scenario_auth_skippable_login.json", [(C.UNDEFINED_VAR, "auth", r"which only stage 'login' saves, and it has skip_if: when it skips")]),
+    ("scenario_auth_skippable_login.json", [(C.UNDEFINED_VAR, "auth", r"only stage 'login' saves, and it has skip_if: when it skips.*fails unless .* exists\('token'\) first")]),
     ("scenario_auth_user_function_save.json", [(C.UNDEFINED_VAR, "auth", r"'token'.*a user function's save may define it")]),
     ("scenario_auth_stage_fixture_and_function_save.json", [(C.FIXTURE_IN_SCENARIO_TEMPLATE, "auth", r"'token'.*list it in the scenario's fixtures")]),
     (

@@ -64,14 +64,14 @@ def token(server_url):
     try:
         response = httpx.post(f"{server_url}/login", json=credentials)
         response.raise_for_status()
-    except httpx.HTTPError as e:
+        return response.json()["token"]
+    except Exception as e:
         # The message alone: with --tb=long or -l, pytest would print the password too.
-        pytest.fail(f"login failed: {e}", pytrace=False)
-    return response.json()["token"]
+        pytest.fail(f"login failed: {e!r}", pytrace=False)
 ```
 
--   **List the fixtures in the scenario's `fixtures`**, as above. One that only some stages request
-    is refused (`HTTPCHAIN016`), since `client` and `auth` are every stage's.
+-   **List the fixtures in the scenario's `fixtures`**, as above. One that only stages request is
+    refused (`HTTPCHAIN016`), since `client` and `auth` are the scenario's.
 -   **They need `class` scope or wider.** A fixture of function scope is torn down after each stage,
     and the client and the login outlive it. Reading one fails the run with a message that says so.
 -   **A fixture with `params`** gives each param its own address and login: the scenario
@@ -80,8 +80,10 @@ def token(server_url):
     address and the login of its own param, and the next one those of the scenario's again.
 -   **Any scheme works**, not only `bearer`. A user function can take a fixture:
     `"auth": {"name": "sso:log_in", "kwargs": {"url": "{{ server_url }}"}}`. It runs once for the
-    scenario, or once per param. If it fails, each stage that sends the login fails with the same
-    message, and the login is not tried again.
+    scenario, or once per param. If it fails, the login is not tried again: the stages after it are
+    skipped, and an `always_run` stage that sends the login fails with the same message. pytest
+    prints the arguments of a function that calls `pytest.fail()`, so have it read a password itself,
+    or pass `pytrace=False` as above.
 
 ## Login in JSON
 
@@ -177,8 +179,8 @@ If several files need it, give them a shared file too.
     `token` does not change the login.
 -   `get()` and `exists()` need the name written out, as in `get('token')`. They look up a name put
     together at run time among the scenario's variables only.
--   Where `auth` finds a name twice, a fixture comes first, then the scenario's variable, then the
-    saved value. A stage's templates read the saved value before the variable.
+-   Where `auth` finds a name twice, a fixture or the scenario's variable comes before the saved
+    value. A stage's templates read the saved value before the variable.
 -   A login that reads a fixture or a saved value is built by the first stage that sends it, and
     kept until a stage saves one of the values it reads, or pytest sets one of the fixtures up again.
     So a function runs once per token, and a digest login keeps the server's nonce.

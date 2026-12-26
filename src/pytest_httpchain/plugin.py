@@ -10,6 +10,8 @@ credentials redacted.
 import functools
 import logging
 import re
+import sys
+import traceback
 import types
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -815,13 +817,77 @@ def _format_section[T](what: str, formatter: Callable[[T], str], exchange: T) ->
         return f"<Error formatting {what}: {e}>"
 
 
-def _leave_out_plugin_frames(excinfo: pytest.ExceptionInfo[BaseException]) -> None:
-    """Have pytest report the user function that ended a stage without the
-    plugin's functions that called it: it prints their arguments, which are the
-    stage's fixtures, a token included. Any other exception that gets here is
-    the plugin's own mistake, and those functions are what to report."""
-    if isinstance(excinfo.value, (pytest.fail.Exception, SystemExit)):
-        excinfo.traceback = excinfo.traceback.filter(lambda entry: entry.frame.f_globals.get("__name__", "").partition(".")[0] != __package__)
+# What stands between a stage and the user function it calls: the plugin, and
+# what it calls the function through (httpx an auth, simpleeval one a template
+# calls, the standard library a context manager or a parallel stage's worker).
+# All it depends on, as a timeout may end a stage anywhere.
+_CALLERS = frozenset(
+    {
+        *sys.stdlib_module_names,
+        *("httpx", "httpcore", "h11", "h2", "simpleeval", "pyrate_limiter", "jmespath", "jsonschema", "jsonschema_specifications", "referencing"),
+        *("pydantic", "msgpack", "graphql", "deepmerge", "attr", "attrs", "typer", "iniconfig", "pytest", "_pytest", "py"),
+        __package__,
+    }
+)
+
+
+def _package(frame: types.FrameType) -> str:
+    # str(): code run by exec() may name its module anything.
+    return str(frame.f_globals.get("__name__", "")).partition(".")[0]
+
+
+def _users_first(frames: list[types.FrameType]) -> int | None:
+    """Where in a traceback the user function that a stage called starts: its
+    length when there is none, None when no stage is in it. Looked for from the
+    stage on: a hook of the user's own may be around it."""
+    stage = next((i for i, frame in enumerate(frames) if frame.f_globals.get("__name__") == Carrier.__module__), None)
+    if stage is None:
+        return None
+    return next((i for i in range(stage, len(frames)) if _package(frames[i]) not in _CALLERS), len(frames))
+
+
+def _earlier_exceptions(e: BaseException) -> Iterator[BaseException]:
+    """Those pytest prints before ``e``: what caused it, or what was being
+    handled when it was raised, and so on."""
+    seen = {id(e)}
+    while True:
+        earlier = e.__cause__ if e.__cause__ is not None or e.__suppress_context__ else e.__context__
+        if earlier is None or id(earlier) in seen:
+            return
+        seen.add(id(earlier))
+        yield (e := earlier)
+
+
+def _start_at_the_users_function(excinfo: pytest.ExceptionInfo[BaseException]) -> None:
+    """Have pytest report the user function that ended a stage without what
+    called it (`_CALLERS`): it prints the arguments of the first function it
+    shows, which would be the stage's fixtures, a token included, or the body
+    and headers httpx sends. The same for the exceptions before that one.
+    Where there is no user function to show, as pytest.fail() or sys.exit() is
+    called itself, or it asks pytest to hide it, the line that called it is all
+    there is, without arguments.
+
+    A failure of the plugin's own making has no traceback to print. Any other
+    exception that gets here is the plugin's mistake, and its functions are
+    what to report."""
+    outcome = excinfo.value
+    if not isinstance(outcome, SystemExit) and not (isinstance(outcome, pytest.fail.Exception) and outcome.pytrace):
+        return
+    for earlier in _earlier_exceptions(outcome):
+        called = earlier.__traceback__
+        for _ in range(_users_first([frame for frame, _ in traceback.walk_tb(called)]) or 0):
+            assert called is not None, "walk_tb() went that far"
+            called = called.tb_next
+        earlier.__traceback__ = called
+    entries = list(excinfo.traceback)
+    first = _users_first([entry.frame.raw for entry in entries])
+    if first is None:
+        return
+    shown = [entry for entry in entries[first:] if _package(entry.frame.raw) != __package__]
+    if all(entry.ishidden(excinfo) for entry in shown):
+        calls = [entry for entry in entries[:first] if _package(entry.frame.raw) != "_pytest" and not entry.ishidden(excinfo)]
+        shown = [calls[-1].with_repr_style("short")]
+    excinfo.traceback = type(excinfo.traceback)(shown)
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
@@ -830,7 +896,7 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[Any]) -> 
     # final outcome after pytest has applied skip/xfail/strict semantics.
     cls = carrier_class(item)
     if call.when == "call" and cls is not None and call.excinfo is not None and not item.config.getoption("fulltrace", False):
-        _leave_out_plugin_frames(call.excinfo)
+        _start_at_the_users_function(call.excinfo)
     report: pytest.TestReport = yield
 
     if call.when == "call" and cls is not None:
