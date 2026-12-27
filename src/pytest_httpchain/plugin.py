@@ -64,15 +64,30 @@ def pytest_load_initial_conftests(early_config: pytest.Config, parser: pytest.Pa
     see: one in a directory that is a link, or in a package named with
     ``--pyargs``, or added by a conftest.
 
+    What goes wrong here is reported where the run comes to it, if it does: a
+    setting that cannot be read, by pytest, and a library that cannot be
+    imported, as an error of the scenario file.
+
     A wrapper, which pluggy calls ahead of every plugin's own hook: pytest-cov
     would measure the import, and take longer.
     """
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")  # pytest is yet to read the same, and says what is wrong with it.
-        collects = not _is_xdist_controller(early_config) and _has_scenarios(early_config, _paths(early_config, parser, args))
-    if collects:
-        load_scenario_hooks()
+    with contextlib.suppress(Exception):
+        if not _is_xdist_controller(early_config) and _collects_scenarios(early_config, parser, args):
+            load_scenario_hooks()
     return (yield)
+
+
+def _collects_scenarios(config: pytest.Config, parser: pytest.Parser, args: list[str]) -> bool:
+    """Leaves nothing behind in the config: pytest keeps a setting it has read,
+    and a plugin or a conftest may yet set these."""
+    known = set(kept := getattr(config, "_inicache", {}))
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # pytest warns of the same as it reads them.
+            return _has_scenarios(config, _paths(config, parser, args))
+    finally:
+        for name in set(kept) - known:
+            del kept[name]
 
 
 def _is_xdist_controller(config: pytest.Config) -> bool:
@@ -83,12 +98,8 @@ def _is_xdist_controller(config: pytest.Config) -> bool:
 
 
 def _has_scenarios(config: pytest.Config, paths: list[Path]) -> bool:
-    # pytest keeps a setting it has read, and a conftest may yet set these.
-    known = set(kept := getattr(config, "_inicache", {}))
     pattern = scenario_file_pattern(suffix := str(config.getini(ConfigOptions.SUFFIX)))  # Not checked yet (`pytest_configure`).
     norecursedirs: list[str] = config.getini("norecursedirs")
-    for name in set(kept) - known:
-        del kept[name]
     try:
         return any(pattern.fullmatch(path.name) or (path.is_dir() and any(find_scenario_files(path, suffix, norecursedirs))) for path in paths)
     except DiscoveryError:
