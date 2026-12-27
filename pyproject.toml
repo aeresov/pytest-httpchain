@@ -21,7 +21,7 @@ dependencies = [
     # client.proxy accepts. (0.27.0 also percent-encoded a `\` in a URL path,
     # `/a%5Cb`, so a URL the plugin sends as written did not reach the server
     # as written.) Below 1: its 1.0 pre-releases have no httpx.Auth, Timeout or
-    # Limits, which the plugin is built on, and pytest then fails to start.
+    # Limits, which the plugin is built on, and a run with scenarios then fails to start.
     # Before taking a new 0.x too: the built-in digest auth
     # (request_builder._DigestAuth) builds on DigestAuth's private state, which
     # its unit tests in tests/unit/test_request_builder.py pin.

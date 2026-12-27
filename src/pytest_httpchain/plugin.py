@@ -13,14 +13,13 @@ starts: pluggy calls them in an order that hangs on when each was.
 
 import contextlib
 import copy
-import functools
 import glob
 import logging
 import os
 import re
 import types
 import warnings
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeGuard, override
 
@@ -38,12 +37,11 @@ from pytest_httpchain.constants import (
     check_suffix,
     scenario_file_pattern,
 )
+from pytest_httpchain.redaction import Redaction
 from pytest_httpchain.scenario_files import DiscoveryError, find_scenario_files
 
 if TYPE_CHECKING:
     import httpx
-
-    from pytest_httpchain.redaction import Redaction
 
 
 def load_scenario_hooks() -> types.ModuleType:
@@ -56,8 +54,8 @@ def load_scenario_hooks() -> types.ModuleType:
     return scenario_hooks
 
 
-@pytest.hookimpl(tryfirst=True)
-def pytest_load_initial_conftests(early_config: pytest.Config, parser: pytest.Parser, args: list[str]) -> None:
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_load_initial_conftests(early_config: pytest.Config, parser: pytest.Parser, args: list[str]) -> Iterator[None]:
     """Load it as pytest starts, in a run that is to collect scenarios: ahead of
     the first conftest. Among the project's own modules, one named like a
     library, a stand-in for one, or an import hook would be the plugin's too.
@@ -65,9 +63,16 @@ def pytest_load_initial_conftests(early_config: pytest.Config, parser: pytest.Pa
     `JsonModule.collect` loads it in a run that collects a scenario this did not
     see: one in a directory that is a link, or in a package named with
     ``--pyargs``, or added by a conftest.
+
+    A wrapper, which pluggy calls ahead of every plugin's own hook: pytest-cov
+    would measure the import, and take longer.
     """
-    if not _is_xdist_controller(early_config) and _has_scenarios(early_config, _paths(early_config, parser, args)):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # pytest is yet to read the same, and says what is wrong with it.
+        collects = not _is_xdist_controller(early_config) and _has_scenarios(early_config, _paths(early_config, parser, args))
+    if collects:
         load_scenario_hooks()
+    return (yield)
 
 
 def _is_xdist_controller(config: pytest.Config) -> bool:
@@ -78,8 +83,12 @@ def _is_xdist_controller(config: pytest.Config) -> bool:
 
 
 def _has_scenarios(config: pytest.Config, paths: list[Path]) -> bool:
+    # pytest keeps a setting it has read, and a conftest may yet set these.
+    known = set(kept := getattr(config, "_inicache", {}))
     pattern = scenario_file_pattern(suffix := str(config.getini(ConfigOptions.SUFFIX)))  # Not checked yet (`pytest_configure`).
     norecursedirs: list[str] = config.getini("norecursedirs")
+    for name in set(kept) - known:
+        del kept[name]
     try:
         return any(pattern.fullmatch(path.name) or (path.is_dir() and any(find_scenario_files(path, suffix, norecursedirs))) for path in paths)
     except DiscoveryError:
@@ -123,7 +132,7 @@ def _scenario_hooks(config: pytest.Config) -> types.ModuleType | None:
 def _start_scenario_hooks(config: pytest.Config) -> types.ModuleType:
     if (hooks := _scenario_hooks(config)) is None:
         hooks = load_scenario_hooks()
-        hooks.start(config, config.stash[_REDACTION]())
+        hooks.start(config, config.stash[_REDACTION])
         config.stash[_SCENARIO_HOOKS] = hooks
     return hooks
 
@@ -321,15 +330,9 @@ def _redaction_names(config: pytest.Config, option: ConfigOptions, *, header_nam
     return names
 
 
-# The httpchain_redact_* rules, made when first asked for: by a run's scenarios,
-# or by a request the project's own code sends with httpx (`_HttpxUrlRedaction`).
-_REDACTION: "pytest.StashKey[Callable[[], Redaction]]" = pytest.StashKey()
-
-
-def _redaction(headers: list[str], query_params: list[str], message_keys: list[str]) -> "Redaction":
-    from pytest_httpchain.redaction import Redaction
-
-    return Redaction(headers, query_params, message_keys)
+# The httpchain_redact_* rules: for a run's scenarios, and for the requests the
+# project's own code sends with httpx (`_HttpxUrlRedaction`).
+_REDACTION: pytest.StashKey[Redaction] = pytest.StashKey()
 
 
 class _HttpxUrlRedaction(logging.Filter):
@@ -341,14 +344,14 @@ class _HttpxUrlRedaction(logging.Filter):
     only: an in-process pytester run must not leave its rules behind.
     """
 
-    def __init__(self, redaction: "Callable[[], Redaction]") -> None:
+    def __init__(self, redaction: Redaction) -> None:
         super().__init__()
         self.redaction = redaction
 
     @override
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.args, tuple) and any(map(_is_httpx_url, record.args)):
-            record.args = tuple(self.redaction().url(arg) if _is_httpx_url(arg) else arg for arg in record.args)
+            record.args = tuple(self.redaction.url(arg) if _is_httpx_url(arg) else arg for arg in record.args)
         return True
 
 
@@ -445,12 +448,11 @@ def pytest_configure(config: pytest.Config) -> None:
     _check_bool(ConfigOptions.HAR_REDACT)
     _check_bool(ConfigOptions.COMPLETE_CHAINS)
 
-    names = (
+    config.stash[_REDACTION] = redaction = Redaction(
         _redaction_names(config, ConfigOptions.REDACT_HEADERS, header_names=True),
         _redaction_names(config, ConfigOptions.REDACT_QUERY_PARAMS, header_names=False),
         _redaction_names(config, ConfigOptions.REDACT_MESSAGE_KEYS, header_names=False),
     )
-    config.stash[_REDACTION] = redaction = functools.cache(functools.partial(_redaction, *names))
     config.stash[_HTTPX_LOG_FILTER] = httpx_log_filter = _HttpxUrlRedaction(redaction)
     logging.getLogger("httpx").addFilter(httpx_log_filter)
 

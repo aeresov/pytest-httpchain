@@ -88,6 +88,13 @@ def test_testpaths_stand_for_no_arguments(pytester, loads, monkeypatch, testpath
     assert loads()
 
 
+@pytest.mark.parametrize(("setting", "kind", "value"), [("norecursedirs", "args", ["api"]), ("httpchain_suffix", "string", "api")])
+def test_a_conftest_may_set_what_the_search_read(pytester, setting, kind, value):
+    """pytest keeps the value of a setting once it is read."""
+    pytester.makeconftest(f"def pytest_addoption(parser): parser.addini({setting!r}, 'a project default', type={kind!r}, default={value!r})")
+    assert pytester.parseconfig().getini(setting) == value
+
+
 def test_the_arguments_count_once(pytester):
     """The search parses them too."""
     assert pytester.parseconfig("-v").get_verbosity() == 1

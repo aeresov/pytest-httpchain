@@ -31,6 +31,7 @@ from typing import Any, Literal, NamedTuple, override
 
 from pydantic import BaseModel
 
+from pytest_httpchain.adapter import ProtocolAdapter as ProtocolAdapter
 from pytest_httpchain.errors import RequestError, StageExecutionError, VerificationError
 from pytest_httpchain.redaction import DEFAULT_REDACTION, SHOWN_BYTES, Redaction, cut, shown_bytes
 from pytest_httpchain.userfunc import UserFunctionError, import_adapter
