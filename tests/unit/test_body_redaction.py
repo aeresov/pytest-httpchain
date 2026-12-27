@@ -7,9 +7,10 @@ import re
 from typing import Any
 from urllib.parse import parse_qsl, urlencode
 
+import httpx
 import pytest
 
-from pytest_httpchain.body_redaction import BodyCopy, copy_body, json_scalars, redacted_value
+from pytest_httpchain.body_redaction import BodyCopy, copy_body, copy_response, json_scalars, redacted_value
 from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, REDACTED, Redaction
 from pytest_httpchain.wire_codec import pack_msgpack, unpack_msgpack
 from tests.unit.helpers import in_less_than
@@ -469,6 +470,131 @@ def test_changes_of_a_sentence():
     copy = copy_body(b'{"why": "\'p1-x\' is weak", "field": "password", "value": "p1-x"}', "application/json", DEFAULT_REDACTION)
     assert copy.changes == (("'p1-x' is weak", "'[REDACTED]' is weak"), ("p1-x", REDACTED))
     assert copy.written == (("\"'p1-x' is weak\"", "\"'[REDACTED]' is weak\""), ('"p1-x"', '"[REDACTED]"'))
+
+
+_REFUSED = "hunter2xx"
+
+
+def answered(answer: Any, redaction: Redaction = DEFAULT_REDACTION, *, history: tuple[httpx.Response, ...] = (), **request: Any) -> Any:
+    """What shows of ``answer``, a JSON value or a text, to a ``request``."""
+    sent = httpx.Request("POST", **({"url": "https://a.test/"} | request))
+    sent.read()  # a multipart body, which httpx makes as it sends one
+    body = {"text": answer, "headers": {"content-type": "text/html"}} if isinstance(answer, str) else {"json": answer}
+    response = httpx.Response(400, request=sent, history=list(history), **body)
+    copy = copy_response(response, redaction).content
+    return copy.decode() if isinstance(answer, str) else json.loads(copy)
+
+
+_LOGIN = {"username": "ann", "password": _REFUSED}
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        pytest.param({"json": _LOGIN}, id="json"),
+        pytest.param({"json": {"query": "mutation($p: String!) { login(password: $p) }", "variables": {"password": _REFUSED}}}, id="graphql"),
+        pytest.param({"data": _LOGIN}, id="form"),
+        pytest.param({"content": pack_msgpack(_LOGIN), "headers": {"content-type": "application/msgpack"}}, id="msgpack"),
+        pytest.param({"files": {"password": (None, _REFUSED), "photo": ("a.png", b"\x00\xff")}}, id="multipart"),
+        pytest.param({"json": {"name": "DB_PASSWORD", "value": _REFUSED}}, id="named-beside-it"),
+        pytest.param({"headers": {"X-Api-Key": _REFUSED}}, id="header"),
+        pytest.param({"headers": {"Authorization": f"Bearer {_REFUSED}"}}, id="bearer"),
+        pytest.param({"headers": {"Authorization": httpx.BasicAuth("ann", _REFUSED)._auth_header}}, id="basic"),
+        pytest.param({"headers": {"Cookie": "theme=dark; sid=hunter2xx"}, "answers": False}, id="cookie-that-may-be-a-word"),
+        pytest.param({"url": "https://a.test/", "params": {"api_key": _REFUSED, "page": 2}}, id="url"),
+    ],
+)
+def test_sentence_that_quotes_what_the_request_hides(request_):
+    """No name says what it quotes: only the request, which this answers."""
+    hidden = REDACTED if request_.pop("answers", True) else _REFUSED
+    for sentence in ('"{}" is not a valid choice.', "Invalid value '{}'.", "'dark' or ({})"):
+        body = {"password": [sentence.format(_REFUSED)], "errors": [{"message": sentence.format(_REFUSED), "code": 7}]}
+        assert answered(body, **request_) == {"password": [sentence.format(hidden)], "errors": [{"message": sentence.format(hidden), "code": 7}]}
+        page = f"<p>caf\u00e9: {sentence.format(_REFUSED)}</p>"
+        assert answered(page, **request_) == page.replace(_REFUSED, hidden)
+
+
+def test_sentence_that_quotes_a_long_cookie():
+    session = "s1-0123456789"
+    assert answered({"detail": f"Session '{session}' has expired"}, headers={"Cookie": f"a=b; sid={session}"}) == {"detail": f"Session '{REDACTED}' has expired"}
+
+
+def test_sentence_that_quotes_a_code_sent_as_a_number():
+    assert answered({"detail": "Code '73519' is wrong, not '735'"}, json={"otp": 73519, "passcode": 735}) == {"detail": f"Code '{REDACTED}' is wrong, not '735'"}
+
+
+def test_sentence_that_quotes_what_a_redirected_request_hides():
+    """The one that was answered at last had no body."""
+    first = httpx.Response(303, request=httpx.Request("POST", "https://a.test/login", json=_LOGIN))
+    assert answered({"detail": f"'{_REFUSED}' is wrong"}, history=(first,)) == {"detail": f"'{REDACTED}' is wrong"}
+
+
+@pytest.mark.parametrize(
+    ("request_", "sentence"),
+    [
+        pytest.param({"json": {"username": "admin", "password": "admin"}}, "User 'admin' is locked", id="a-user-name-as-well"),
+        pytest.param({"data": {"username": "admin", "password": "admin"}}, "User 'admin' is locked", id="a-form-field-as-well"),
+        pytest.param({"files": {"username": (None, "admin"), "password": (None, "admin")}}, "User 'admin' is locked", id="a-part-as-well"),
+        pytest.param({"headers": {"Authorization": httpx.BasicAuth("admin", "admin")._auth_header}}, "User 'admin' is locked", id="a-basic-user-as-well"),
+        pytest.param({"url": "https://a.test/admin?api_key=admin"}, "No page 'admin'", id="a-path-beside-a-parameter"),
+        pytest.param({"json": {"password": "password"}}, "Field 'password' is too short", id="the-name-of-its-field"),
+        pytest.param({"data": {"password": "password"}}, "Field 'password' is too short", id="the-name-of-its-form-field"),
+        # As a sentence that quotes a value the response names.
+        pytest.param({"json": {"password": "off"}}, "It is 'off'", id="too-short-to-tell"),
+        pytest.param({"json": {"password": "false"}}, "It is 'false'", id="boolean"),
+        pytest.param({"json": _LOGIN}, f"{_REFUSED} is wrong", id="bare"),
+        pytest.param({"json": {"passphrase_hint": _REFUSED, "note": _REFUSED}}, f"'{_REFUSED}' is wrong", id="shown-in-the-request"),
+    ],
+)
+def test_sentence_that_quotes_what_the_request_shows(request_, sentence):
+    """Hiding it there would take the reason of a failure out of its report,
+    and keep nothing from a reader who has the request beside it."""
+    assert answered({"detail": sentence}, **request_) == {"detail": sentence}
+
+
+def test_only_sentences_are_searched_for_what_the_request_hides():
+    """A text that is the value and no more may be another field's own."""
+    assert answered({"id": 7, "received": _REFUSED}, json=_LOGIN) == {"id": 7, "received": _REFUSED}
+
+
+def test_a_secret_of_the_request_and_one_of_the_response():
+    refusal = {"field": "password", "value": "p1-x", "message": f"'p1-x' was '{_REFUSED}'"}
+    assert answered(refusal, json=_LOGIN) == {"field": "password", "value": REDACTED, "message": f"'{REDACTED}' was '{REDACTED}'"}
+
+
+@pytest.mark.parametrize(
+    ("redaction", "request_"),
+    [
+        pytest.param(NO_REDACTION, {"json": _LOGIN}, id="nothing"),
+        pytest.param(Redaction(message_keys=["password"]), {"headers": {"X-Api-Key": _REFUSED}, "params": {"api_key": _REFUSED}}, id="message-keys-alone"),
+        pytest.param(Redaction(message_keys=["!password"]), {"json": _LOGIN}, id="an-exception-in-the-request"),
+        pytest.param(Redaction(message_keys=["!detail"]), {"json": _LOGIN}, id="an-exception-in-the-response"),
+    ],
+)
+def test_a_request_that_hides_nothing(redaction, request_):
+    answer = {"detail": f"'{_REFUSED}' is wrong"}
+    assert answered(answer, redaction, **request_) == answer
+
+
+def test_a_response_to_no_request():
+    """Built by hand, as a test of a user function does."""
+    response = httpx.Response(400, json={"password": "p1", "detail": "'p1-x'"})
+    assert json.loads(copy_response(response, DEFAULT_REDACTION).content) == {"password": REDACTED, "detail": "'p1-x'"}
+
+
+def test_a_response_with_nothing_to_hide_is_its_own_body():
+    request = httpx.Request("POST", "https://a.test/", json=_LOGIN)
+    for body in ({"json": {"detail": "'no'"}}, {"text": "<p title='no'>"}, {"content": b"\x89PNG\x00'hunter2xx'"}):
+        response = httpx.Response(400, request=request, **body)  # type: ignore[arg-type]
+        assert copy_response(response, DEFAULT_REDACTION).content is response.content
+
+
+def test_text_of_another_charset_keeps_its_bytes():
+    request = httpx.Request("POST", "https://a.test/", json=_LOGIN)
+    response = httpx.Response(400, request=request, content=b"caf\xe9 'hunter2xx'", headers={"content-type": "text/plain; charset=latin-1"})
+    copy = copy_response(response, DEFAULT_REDACTION)
+    assert copy.content == b"caf\xe9 '[REDACTED]'"
+    assert copy.changes == (("caf\udce9 'hunter2xx'", "caf\udce9 '[REDACTED]'"),)
 
 
 @pytest.mark.parametrize(

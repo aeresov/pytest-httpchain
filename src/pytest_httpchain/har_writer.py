@@ -20,7 +20,7 @@ from urllib.parse import parse_qsl, urlparse
 
 import httpx
 
-from pytest_httpchain.body_redaction import copy_body
+from pytest_httpchain.body_redaction import copy_body, copy_response
 
 # `Exchange` (a request, its response or None, and when it went on the wire)
 # is the one errors defines, where a failure carries those it saw; the name is
@@ -124,7 +124,7 @@ def _format_response_content(response: httpx.Response, redaction: Redaction) -> 
     }
     if response.content:
         codec = response.extensions.get(RESPONSE_CODEC_EXTENSION, "auto")
-        content |= _body_text(copy_body(response.content, content_type, redaction, codec).content)
+        content |= _body_text(copy_response(response, redaction, codec).content)
     return content
 
 

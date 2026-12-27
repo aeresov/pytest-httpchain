@@ -13,14 +13,16 @@ A field is judged by its own name, by the rules a connection's messages go by
   from the parts beside it, or else the one of the object or list they are in;
 - a secret hidden that way is hidden too where another string of the body
   quotes it, as a server's sentence about a value it refused does
-  (`Repeated`);
+  (`Repeated`); and so is, in a response's, what the report hides of the
+  request (`copy_response`), for many a server names that nowhere else;
 - a sentence in a list under a secret name (``{"password": ["This field is
   required."]}``), and what is directly inside ``errors``, says why the field
   was refused, and is shown.
 
 The kind of a body is told by what it is where that is possible: JSON by its
 text, whatever its Content-Type, a form and a multipart body by theirs, and
-MessagePack as the stage's codec reads it. Any other body is shown as sent.
+MessagePack as the stage's codec reads it. Any other body is shown as sent,
+but for what a response's text quotes of the request.
 
 JSON is edited in place (`_scan` keeps where each value stands), so all that is
 not hidden keeps its spelling, in a string hidden in part too (`_spelled`):
@@ -29,6 +31,7 @@ a number its digits. No walk here recurses, so a deeply nested body raises
 nothing.
 """
 
+import base64
 import codecs
 import email
 import email.message
@@ -41,7 +44,10 @@ from itertools import repeat
 from typing import Any, NamedTuple
 from urllib.parse import unquote_plus
 
-from pytest_httpchain.redaction import REDACTED, Redaction, is_boolean_text, is_jwt
+import httpx
+
+from pytest_httpchain.redaction import REDACTED, URL_HEADERS, Redaction, is_boolean_text, is_jwt
+from pytest_httpchain.utils import request_content
 from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, ResponseCodec, pack_msgpack, selected_codec, unpack_msgpack
 
 # The largest text without a name of its own (a whole body, a multipart part)
@@ -52,6 +58,11 @@ _MAX_LABEL = 1 << 12
 # The shortest value the rest of a body is searched for (`Repeated`): a
 # shorter one is as likely a word or a count of its own, ``(off)``, ``(8)``.
 _MIN_REPEATED = 4
+# The shortest cookie the rest of an exchange is searched for: many a shorter
+# one is a plain word (``theme=dark``).
+_MIN_COOKIE = 12
+# What stands around the names and values of a JSON body, a form or a URL.
+_AROUND_VALUES = re.compile(r'["&=?/#\r\n]')
 # The quotes and brackets a sentence puts a value in, and what closes each:
 # also those of other languages, one of which opens with what another closes with.
 _QUOTES: dict[str, tuple[str, ...]] = {
@@ -84,10 +95,11 @@ class BodyCopy(NamedTuple):
     written: tuple[tuple[str, str], ...] = ()
 
 
-def copy_body(content: bytes, content_type: str, redaction: Redaction, codec: ResponseCodec = "auto") -> BodyCopy:
-    """``content``, sent as ``content_type``, as it may be shown. ``codec`` is
-    the stage's ``response_codec``, for a response. With message keys switched
-    off, the body itself."""
+def copy_body(content: bytes, content_type: str, redaction: Redaction, codec: ResponseCodec = "auto", *, sent: Collection[str] = ()) -> BodyCopy:
+    """``content``, sent as ``content_type``, as it may be shown. For a
+    response, ``codec`` is the stage's ``response_codec``, and ``sent`` what
+    its request hides (`sent_secrets`). With message keys switched off, the
+    body itself."""
     if not content or not redaction.message_keys:
         return BodyCopy(content)
     if selected_codec(codec, content_type) == "msgpack":
@@ -96,16 +108,100 @@ def copy_body(content: bytes, content_type: str, redaction: Redaction, codec: Re
         except MSGPACK_DECODE_ERRORS:
             pass  # mislabelled: it may be any other body
         else:
-            return _msgpack_copy(content, value, redaction)
-    if (copy := _json_copy(content, content_type, redaction)) is not None:
+            return _msgpack_copy(content, value, redaction, sent)
+    if (copy := _json_copy(content, content_type, redaction, sent)) is not None:
         return copy
     if len(content) <= _MAX_UNNAMED_TEXT and b"eyJ" in content and is_jwt(text := content.decode(errors="replace")):
         return BodyCopy(REDACTED.encode(), ((text.strip(), REDACTED),))
     if content_type.partition(";")[0].strip().lower() == "application/x-www-form-urlencoded":
-        return _form_copy(content, redaction)
+        return _form_copy(content, redaction, sent)
     if (multipart := split_multipart(content, content_type, redaction)) is not None:
         return _multipart_copy(multipart)
-    return BodyCopy(content)
+    return _text_copy(content, sent)
+
+
+def copy_response(response: httpx.Response, redaction: Redaction, codec: ResponseCodec = "auto") -> BodyCopy:
+    """The body of ``response`` as it may be shown (`copy_body`), what its
+    request hides hidden too where it quotes that."""
+    if not response.content or not redaction.message_keys:
+        return BodyCopy(response.content)
+    return copy_body(response.content, response.headers.get("content-type", ""), redaction, codec, sent=sent_secrets(response, redaction))
+
+
+def sent_secrets(response: httpx.Response, redaction: Redaction) -> set[str]:
+    """What the report hides of the request that ``response`` answers, and of
+    those that were redirected to it, as text: values of the body, and what a
+    text may quote of the headers and the URL.
+
+    Not what the same request shows elsewhere, as a user name that is the
+    password too, or a field's: whoever reads the report has it before them,
+    and a sentence that quotes it is most likely about that."""
+    secrets: set[str] = set()
+    for answer in (*response.history, response):
+        try:
+            request = answer.request
+        except RuntimeError:
+            continue  # built by hand: it answers none
+        hidden, shown = _request_texts(request, redaction)
+        if hidden:
+            secrets |= hidden.difference(shown, _AROUND_VALUES.split(redaction.url(request.url)))
+    return secrets
+
+
+def _request_texts(request: httpx.Request, redaction: Redaction) -> tuple[set[str], Iterable[str]]:
+    """What is hidden of a request, and what its body shows."""
+    hidden = {value for name, value in request.url.params.multi_items() if redaction.query_param(name, value) != value}
+    for name, value in request.headers.multi_items():
+        if redaction.header(name, value) == REDACTED:
+            hidden.add(value)
+        hidden.update(header_secrets(name, value, redaction))
+    content, content_type = request_content(request), request.headers.get("content-type", "")
+    if not content:
+        return hidden, ()
+    if (multipart := split_multipart(content, content_type, redaction)) is None:
+        copy = copy_body(content, content_type, redaction)
+        hidden.update(text_of(real) for real, shown in copy.changes if shown == REDACTED)
+        return hidden, _AROUND_VALUES.split(copy.content.decode(errors="replace")) if hidden else ()
+    # Not copied, for the short fields beside a large upload.
+    plain: set[str] = set()
+    for part in multipart.parts:
+        if part.end - part.start <= _MAX_LABEL:
+            (plain if multipart.shown(part) is None else hidden).add(content[part.start : part.end].decode(errors="replace"))
+        plain.add(multipart.name(part) or "")
+    return hidden, plain
+
+
+def header_secrets(name: str, value: str, redaction: Redaction) -> list[str]:
+    """What a text may quote of a header's ``value`` without the rest of it,
+    where `Redaction.header` hides that: a cookie of some length, a login's
+    credentials without the word before them (``Bearer``), and the password
+    in a Basic one's."""
+    if redaction.header(name, value) == value or (lowered := name.lower()) in URL_HEADERS:
+        return []
+    if lowered in ("cookie", "set-cookie"):
+        pairs = value.split(";") if lowered == "cookie" else [value.partition(";")[0]]
+        return [cookie for pair in pairs if len(cookie := pair.partition("=")[2].strip()) >= _MIN_COOKIE]
+    scheme, _, credentials = value.partition(" ")
+    secrets = [credentials] if credentials else []
+    if scheme.lower() == "basic":
+        try:
+            user, _, password = base64.b64decode(credentials).decode().partition(":")
+        except ValueError:
+            return secrets
+        # A name that is the password too, as `sent_secrets` has it.
+        secrets += [password] if password and password != user else []
+    return secrets
+
+
+def _text_copy(content: bytes, sent: Collection[str]) -> BodyCopy:
+    """The copy of a body that is none of the kinds, as HTML or plain text:
+    what its request hides is hidden where it quotes that. Bytes that are not
+    UTF-8 are carried through as they are, and a body with a NUL is no text."""
+    if not (repeated := Repeated(sent)) or b"\0" in content:
+        return BodyCopy(content)
+    text = content.decode(errors="surrogateescape")
+    shown = repeated.hidden_in(text)
+    return BodyCopy(content) if shown == text else BodyCopy(shown.encode(errors="surrogateescape"), ((text, shown),))
 
 
 def redacted_value(value: Any, redaction: Redaction) -> Any:
@@ -186,17 +282,18 @@ def _named(name: str, redaction: Redaction) -> _Name:
     )
 
 
-def _changes(holder: list[Any], redaction: Redaction, *, shared: bool = False) -> list[_Change]:
+def _changes(holder: list[Any], redaction: Redaction, *, shared: bool = False, sent: Collection[str] = ()) -> list[_Change]:
     """What is hidden in ``holder``'s one item, a body's value, in order. The
     holder gives the value a place to be replaced in, as any value inside it
     has. ``shared`` is for a value that is no body's: a container met again in
     it, or one holding itself, is walked once by each name it is met under.
 
-    A second walk where the first hid a value that took its name from what is
-    around it, for the sentences that quote one."""
+    The sentences that quote one of ``sent`` are hidden in part. A second walk
+    where the first hid a value that took its name from what is around it, for
+    those that quote one of these."""
     borrowed: set[str] = set()
-    changes = _walked(holder, redaction, shared, borrowed)
-    return _walked(holder, redaction, shared, set(), repeated) if (repeated := Repeated(borrowed)) else changes
+    changes = _walked(holder, redaction, shared, borrowed, Repeated(sent))
+    return _walked(holder, redaction, shared, set(), Repeated(borrowed.union(sent))) if Repeated(borrowed) else changes
 
 
 class ByStart:
@@ -311,7 +408,7 @@ def text_of(value: Any) -> str:
         return ""
 
 
-def _walked(holder: list[Any], redaction: Redaction, shared: bool, borrowed: set[str], repeated: Repeated | None = None) -> list[_Change]:
+def _walked(holder: list[Any], redaction: Redaction, shared: bool, borrowed: set[str], repeated: Repeated) -> list[_Change]:
     """One walk of `_changes`, from the top down, since a label can stand
     after the value it names. It adds what it hid that took its name to
     ``borrowed``, as text, and hides what is ``repeated`` in quotes too."""
@@ -350,7 +447,7 @@ def _walked(holder: list[Any], redaction: Redaction, shared: bool, borrowed: set
                 if shown is REDACTED:
                     if name.borrowed:
                         borrowed.add(text_of(member))
-                elif repeated is not None and not name.shown and isinstance(shown, str) and (hidden := repeated.hidden_in(shown)) != shown:
+                elif repeated and not name.shown and isinstance(shown, str) and (hidden := repeated.hidden_in(shown)) != shown:
                     shown = hidden
                 if shown is not member:
                     changes.append(_Change(container, slot, member, shown))
@@ -482,12 +579,12 @@ def _json_text(content: bytes, content_type: str) -> _JsonText | None:
     return _JsonText(content[len(mark) :].decode(encoding, "surrogateescape"), mark, encoding, "surrogateescape")
 
 
-def _json_copy(content: bytes, content_type: str, redaction: Redaction) -> BodyCopy | None:
+def _json_copy(content: bytes, content_type: str, redaction: Redaction, sent: Collection[str]) -> BodyCopy | None:
     """The copy of a JSON body, or None for a body that is none."""
     decoded = _json_text(content, content_type)
     if decoded is None or (tree := _scan(decoded.text)) is None:
         return None
-    changes = _changes(tree, redaction)
+    changes = _changes(tree, redaction, sent=sent)
     if not changes:
         return BodyCopy(content)
     pieces: list[str] = []
@@ -668,16 +765,16 @@ def _number(text: str) -> int | float | str:
 # --- the other kinds ---
 
 
-def _msgpack_copy(content: bytes, value: Any, redaction: Redaction) -> BodyCopy:
+def _msgpack_copy(content: bytes, value: Any, redaction: Redaction, sent: Collection[str]) -> BodyCopy:
     holder = [value]
-    changes = _changes(holder, redaction)
+    changes = _changes(holder, redaction, sent=sent)
     if not changes:
         return BodyCopy(content)
     _apply(changes)
     return BodyCopy(pack_msgpack(holder[0]), tuple((change.real, change.shown) for change in changes))
 
 
-def _form_copy(content: bytes, redaction: Redaction) -> BodyCopy:
+def _form_copy(content: bytes, redaction: Redaction, sent: Collection[str]) -> BodyCopy:
     """The copy of a form: its fields judged as the members of one object, a
     text ``true`` or ``false`` shown as JSON's own are. Bytes that are not
     UTF-8 are carried through as they are."""
@@ -686,7 +783,7 @@ def _form_copy(content: bytes, redaction: Redaction) -> BodyCopy:
     for piece in pieces:
         name, _, value = piece.partition("=")
         fields.append((unquote_plus(name, errors="surrogateescape"), unquote_plus(value, errors="surrogateescape")))
-    changes = [change for change in _changes([fields], redaction) if not is_boolean_text(change.real)]
+    changes = [change for change in _changes([fields], redaction, sent=sent) if not is_boolean_text(change.real)]
     if not changes:
         return BodyCopy(content)
     written: list[tuple[str, str]] = []
@@ -732,7 +829,7 @@ class Multipart:
         size, redaction = part.end - part.start, self._redaction
         if not size or not redaction.message_keys:
             return None
-        name = self._name(part)
+        name = self.name(part)
         if redaction.names_nothing(name):
             name = self._label
         if redaction.shows_message_key(name):
@@ -749,7 +846,7 @@ class Multipart:
         shown = redaction.string(text)
         return None if shown == text else shown
 
-    def _name(self, part: MultipartPart) -> str | None:
+    def name(self, part: MultipartPart) -> str | None:
         """The field a part's ``Content-Disposition`` names."""
         headers = self.content[part.headers : part.headers_end].decode(errors="replace")
         name = email.message_from_string(headers).get_param("name", header="content-disposition")
@@ -763,7 +860,7 @@ class Multipart:
         """The secret name a ``value`` and the like take from the parts
         beside them, wherever these stand, as an object's members do
         (`Redaction.label`). Read once, and only for a body that has one."""
-        return self._redaction.label((self._name(part), self._text(part)) for part in self.parts if part.end - part.start <= _MAX_LABEL)
+        return self._redaction.label((self.name(part), self._text(part)) for part in self.parts if part.end - part.start <= _MAX_LABEL)
 
 
 def split_multipart(content: bytes, content_type: str, redaction: Redaction) -> Multipart | None:

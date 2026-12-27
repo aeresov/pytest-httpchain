@@ -19,6 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A response that quotes a secret of its own request no longer shows it. Django REST framework answers
+  `{"password": ["\"p1-x\" is not a valid choice."]}` and GraphQL servers do much the same: no name in the
+  body says that this is the password, so the report showed it. Now what the report hides of a request is
+  hidden in its response too, where that has it in quotes or brackets, HTML and plain text included. A value
+  the request shows elsewhere stays, such as a user name that is also the password. It holds for the report,
+  failure messages and, with `httpchain_har_redact`, HAR files:
+  [Secrets in Reports](https://aeresov.github.io/pytest-httpchain/getting-started/#secrets-in-reports).
+- The password of a Basic login is hidden where an exception from a user function quotes it.
 - Clearer messages where `client`, `auth` or a connection's `params` read a name that a `parametrize` sets for
   one stage at a time. Values from a `pytest_generate_tests` hook are said to be the hook's, not a
   function-scoped fixture's. A mark's in place of a fixture that is function-scoped as well are told so at

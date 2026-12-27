@@ -978,6 +978,20 @@ def test_body_text_checks_hide_secrets(matcher, redaction, message):
     assert str(failure.value) == message
 
 
+@pytest.mark.parametrize(
+    ("verify", "message"),
+    [
+        pytest.param({"body": {"not_contains": ["'s3cret' is"]}}, "Body contains '[REDACTED]' (not_contains[0]) while it shouldn't", id="not-contains"),
+        pytest.param({"jmespath": {"detail": "OK"}}, """JMESPath 'detail' doesn't match: expected "OK", got "'[REDACTED]' is too short\"""", id="jmespath"),
+    ],
+)
+def test_checks_of_a_response_that_quotes_what_the_request_hides(verify, message):
+    request = httpx.Request("POST", "https://x.test/", json={"password": "s3cret"})
+    with pytest.raises(VerificationError) as failure:
+        process_verify(Verify.model_validate(verify), httpx.Response(400, json={"detail": "'s3cret' is too short"}, request=request))
+    assert str(failure.value) == message
+
+
 def test_place_counts_operands_that_did_not_render():
     """A hidden operand is named by its place in the scenario's list."""
     verify = Verify.model_validate({"body": {"not_contains": ["{{ missing }}", "s3cret"]}})

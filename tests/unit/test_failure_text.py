@@ -358,6 +358,24 @@ def test_expected_of_a_sentence_that_quotes_a_common_word(password, expected, sh
     assert view.expected("message", expected, message, view.found("message", message)) == shown
 
 
+def test_sentence_that_quotes_what_the_request_hides():
+    """Found, and wanted, as the report shows it."""
+    request = httpx.Request("POST", "https://x.test/", json={"password": "p1-x"})
+    body = {"errors": [{"message": "'p1-x' is not valid"}], "code": "BAD"}
+    view = BodyView.of_response(httpx.Response(400, json=body, request=request), DEFAULT_REDACTION)
+    found = view.found("errors[0].message", body["errors"][0]["message"])
+    assert found == Shown(f"'{R}' is not valid", True)
+    assert view.expected("errors[0].message", "'p1-x' is too short", "'p1-x' is not valid", found) == f"'{R}' is too short"
+    assert view.found("code", "BAD") == Shown("BAD", False)
+    assert view.text() == json.dumps(body, separators=(",", ":")).replace("p1-x", R)
+    assert _exception_text(f"got {body}", httpx.Response(400, json=body, request=request)) == f"got {body}".replace("p1-x", R)
+
+
+def test_exception_text_that_quotes_the_password_of_a_basic_login():
+    request = httpx.Request("GET", "https://x.test/", headers={"Authorization": httpx.BasicAuth("ann", "p1-x")._auth_header})
+    assert _exception_text("'p1-x' of 'ann' is wrong", httpx.Response(401, request=request)) == f"'{R}' of 'ann' is wrong"
+
+
 def test_expected_of_a_sentence_that_quotes_secrets_that_are_quotes():
     """Where one ends and the next starts is not told, but both are hidden."""
     body = [{"field": "password", "value": "''ab", "message": "bad: '''ab''p2-y'"}, {"field": "password", "value": "p2-y"}]
