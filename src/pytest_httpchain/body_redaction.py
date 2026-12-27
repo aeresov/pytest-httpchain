@@ -178,12 +178,8 @@ def _request_texts(request: httpx.Request, redaction: Redaction) -> tuple[dict[s
             for start, end in zip(cuts[1:-1:2], cuts[2:-1:2], strict=True):
                 hidden.update(dict.fromkeys((real[start:end], unquote_plus(real[start:end])), REDACTED))
 
-    # What a server has of it goes without the login and the fragment, and some
-    # quote it read. It is hidden in part, which keeps the rest of a sentence.
-    for url in (str(request.url), str(request.url.copy_with(userinfo=b"", fragment=None)), request.url.raw_path.decode("ascii", "replace")):
-        if (as_shown := redaction.url(url)) != url:
-            hidden.setdefault(unquote(url), unquote(as_shown))
-            hide(url, as_shown)
+    for url, as_shown in url_forms(request.url, redaction):
+        hide(url, as_shown)
     texts = [unquote_plus(piece) for piece in _AROUND_FIELDS.split(redaction.url(request.url))]
     for name, value in request.headers.multi_items():
         as_shown = redaction.header(name, value)
@@ -208,6 +204,19 @@ def _request_texts(request: httpx.Request, redaction: Redaction) -> tuple[dict[s
         elif part.end - part.start <= _MAX_LABEL:
             texts.append(content[part.start : part.end].decode(errors="replace"))
     return hidden, texts
+
+
+def url_forms(url: httpx.URL, redaction: Redaction) -> Iterator[tuple[str, str]]:
+    """How a text may write a request's ``url``, with what each form shows as,
+    where that hides something: as it is, as the server has it, without the
+    login and the fragment, its path and query alone, and each of these read."""
+    path = url.raw_path.decode("ascii")
+    # Not by `copy_with`, which refuses a long one.
+    for form in dict.fromkeys((str(url), f"{url.scheme}://{url.netloc.decode('ascii')}{path}", path)):
+        if (shown := redaction.url(form)) != form:
+            yield form, shown
+            if (read := unquote(form)) != form:
+                yield read, unquote(shown)
 
 
 def _body_texts(content: bytes, content_type: str) -> Iterator[str]:
@@ -241,9 +250,9 @@ def header_secrets(name: str, value: str, redaction: Redaction) -> list[str]:
         return []
     if lowered in ("cookie", "set-cookie"):
         pairs = value.split(";") if lowered == "cookie" else [value.partition(";")[0]]
-        cookies = [cookie for pair in pairs if len(cookie := pair.partition("=")[2].strip()) >= _MIN_COOKIE]
+        cookies = [pair.partition("=")[2].strip() for pair in pairs]
         # As the server reads it too: one that is signed is often escaped.
-        return cookies + [read for cookie in cookies if (read := unquote(cookie)) != cookie]
+        return [cookie for cookie in dict.fromkeys((*cookies, *map(unquote, cookies))) if len(cookie) >= _MIN_COOKIE]
     scheme, _, credentials = value.partition(" ")
     secrets = [credentials] if (credentials := credentials.strip()) else []
     if scheme.lower() == "basic":
@@ -885,21 +894,27 @@ def _text_copy(content: bytes, content_type: str, repeated: Repeated) -> BodyCop
     """The copy of a body that is none of the kinds, as HTML or plain text:
     what its request hides (``repeated``) is hidden where it quotes that. It is
     searched as it reads in UTF-8, in which many a page is that says otherwise,
-    and by the charset its Content-Type names, as the report shows it. The
-    bytes that are no text in either are carried through as they are. One with
-    a NUL is no text, but at its end, where C has one."""
+    and by the charset its Content-Type names, as the report shows it; one that
+    is not UTF-8 as browsers read it, too. The bytes that are no text are
+    carried through as they are. One with a NUL is no text, but at its end,
+    where C has one."""
     if not repeated:
         return BodyCopy(content)
     changes: list[tuple[Any, Any]] = []
     charset, read = _content_type(content_type).get_content_charset() or "utf-8", set[str]()
-    for encoding, errors in (("utf-8", "strict"), (charset, "surrogateescape"), ("utf-8", "surrogateescape")):
+    try:
+        content.decode()
+        encodings = ("utf-8", charset)
+    except UnicodeDecodeError:
+        encodings = (charset, "utf-8", "cp1252")
+    for encoding in encodings:
         # A charset Python does not know, or whose text it cannot write again.
         with contextlib.suppress(LookupError, ValueError):
-            text = content.decode(encoding, errors)
+            text = content.decode(encoding, "surrogateescape")
             if text in read or "\0" in text.rstrip("\0"):
                 continue
             if (shown := repeated.hidden_in(text)) != text:
-                content = shown.encode(encoding, errors)
+                content = shown.encode(encoding, "surrogateescape")
                 changes.append((text, shown))
             read |= {text, shown}
     return BodyCopy(content, tuple(changes))

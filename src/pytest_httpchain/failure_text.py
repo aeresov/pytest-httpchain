@@ -41,6 +41,7 @@ from pytest_httpchain.body_redaction import (
     split_multipart,
     text_of,
     unquoted,
+    url_forms,
     writings,
 )
 from pytest_httpchain.redaction import REDACTED, SHOWN_BYTES, URL_HEADERS, Redaction, cut, shown_bytes
@@ -493,8 +494,9 @@ class BodyView:
             self._search_headers(request.headers, search.others)
             self._search_request(request, search)
             # Its `repr()` has no password: httpx writes ``[secure]``.
-            for url in (str(request.url), repr(request.url)[len("URL('") : -len("')")]):
-                if (shown := self._redaction.url(url)) != url:
+            printed = repr(request.url)[len("URL('") : -len("')")]
+            for url, shown in (*url_forms(request.url, self._redaction), (printed, self._redaction.url(printed))):
+                if shown != url:
                     search.others.form(url, shown)
         search.body(self._body_copy, self._response.content, self._response.encoding or "utf-8")
         return search.shown()

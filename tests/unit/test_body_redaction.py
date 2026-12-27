@@ -562,12 +562,15 @@ def test_sentence_in_the_charset_of_a_page(charset, secret, sentence):
         ("shift_jis", "\u300c{}\u300d \u2460".encode("cp932")),
         ("gb2312", "\u201c{}\u201d \u9555".encode("gbk")),
         ("windows-1252", b"\x93{}\x94 \x81"),
+        # What browsers take each of these for.
+        ("iso-8859-1", b"\x93{}\x94 is bad"),
+        ("utf-8", b"\x91{}\x92 is bad"),
         # Python reads this charset's text, and cannot write it again.
         ("iso-2022-jp", "\x1b[31m'{}' caf\u00e9".encode()),
         # It is all ASCII, to a reader that does not know better.
         ("iso-2022-jp", "\u300c{}\u300d".encode("iso-2022-jp")),
     ],
-    ids=["utf-8-as-latin-1", "utf-8-as-cp1252", "cp932", "gbk", "cp1252", "colour", "iso-2022-jp"],
+    ids=["utf-8-as-latin-1", "utf-8-as-cp1252", "cp932", "gbk", "cp1252", "cp1252-as-latin-1", "cp1252-as-utf-8", "colour", "iso-2022-jp"],
 )
 def test_sentence_in_a_page_not_quite_in_its_charset(charset, sentence):
     request = httpx.Request("POST", "https://a.test/", json=_LOGIN)
@@ -684,6 +687,12 @@ def test_sentence_that_quotes_a_long_part(size):
     assert answered({"detail": f"'{key}' is no key"}, files={"private_key": (None, key), "photo": ("a.png", b"\x01" * 9000)}) == {"detail": f"'{REDACTED}' is no key"}
 
 
+def test_a_url_too_long_for_httpx_to_read_again():
+    """It measures one as written, and escaped this is six times as long."""
+    url = "https://a.test/?token=" + "\u0436" * 12_000
+    assert answered({"detail": f"'{url}' is too long"}, url=url) == {"detail": f"'https://a.test/?token={REDACTED}' is too long"}
+
+
 def test_sentence_that_quotes_the_path_of_the_request():
     assert answered({"detail": "No page '/in?token=t-secret&page=2'"}, url="https://b.test/in?token=t-secret&page=2") == {"detail": f"No page '/in?token={REDACTED}&page=2'"}
 
@@ -695,6 +704,9 @@ def test_sentence_that_quotes_a_token_a_url_escapes():
 def test_sentence_that_quotes_a_long_cookie():
     session = "s1-0123456789"
     assert answered({"detail": f"Session '{session}' has expired"}, headers={"Cookie": f"a=b; sid={session}"}) == {"detail": f"Session '{REDACTED}' has expired"}
+    # One that is long only as it is sent is as likely a plain word.
+    words = {"detail": "Unknown time zone 'Asia/Tokyo'"}
+    assert answered(words, headers={"Cookie": "tz=Asia%2FTokyo"}) == words
     # As the server reads it, too.
     signed = {"Cookie": "sid=s%3A0123456789.xx%2B9"}
     assert answered({"detail": "'s:0123456789.xx+9' or 's%3A0123456789.xx%2B9'"}, headers=signed) == {"detail": f"'{REDACTED}' or '{REDACTED}'"}
