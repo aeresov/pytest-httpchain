@@ -387,7 +387,8 @@ def test_a_mark_in_place_of_a_fixture_too_narrow(run_scenario, own_fixtures):
         """
     result = run_scenario(a_key_as_the_login("parametrize('key', ['a', 'b'])"), args=own_fixtures(key.format(scope="")))
     assert (
-        "or give its parameter another name. The fixture 'key' is function-scoped too: a stage that gets its value from it needs it class-scoped or wider"
+        "or give its parameter another name. "
+        "The fixture 'key' is function-scoped too: to use its own value there, where a stage has no such parameter, give it class scope or wider"
     ) in result.stdout.str()
 
     both = a_key_as_the_login("parametrize('letter', ['a', 'b'])")
@@ -407,7 +408,7 @@ def test_a_mark_on_one_stage_in_place_of_a_fixture_too_narrow(run_scenario, own_
     scenario = a_key_as_the_login()
     scenario["stages"][0]["marks"] = [f"parametrize('key', ['a', 'b'], indirect={indirect})"]
     result = run_scenario(scenario, args=own_fixtures(key.format(scope="")))
-    assert "The fixture 'key' is function-scoped too: a stage that gets its value from it needs it class-scoped or wider" in result.stdout.str()
+    assert "The fixture 'key' is function-scoped too: to use its own value there, where a stage has no such parameter, give it class scope or wider" in result.stdout.str()
 
     scenario["stages"][0]["marks"] = [f"parametrize('key', ['a', 'b'], indirect={indirect}, scope='class')"]
     run_scenario(scenario, args=own_fixtures(key.format(scope="(scope='class')"))).assert_outcomes(passed=3)

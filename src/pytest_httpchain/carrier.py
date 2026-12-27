@@ -1324,7 +1324,7 @@ class Carrier:
             if given.fixture_scope is not None and not given.indirect:
                 remedy += ", or give its parameter another name"
             if given.fixture_scope == "function":
-                remedy += f". The fixture '{name}' is function-scoped too: a stage that gets its value from it needs it class-scoped or wider"
+                remedy += f". The fixture '{name}' is function-scoped too: to use its own value there, where a stage has no such parameter, give it class scope or wider"
             raise StageExecutionError(f"{reader} '{name}', which {giver} sets for one stage at a time, while {outlives}. {remedy}")
         raise StageExecutionError(f"{reader} fixture '{name}', which is function-scoped: {outlives}, {widen}")
 

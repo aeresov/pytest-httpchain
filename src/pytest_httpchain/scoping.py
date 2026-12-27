@@ -439,17 +439,19 @@ def shared_reads(scenario: Scenario, field: SharedField) -> frozenset[str]:
 
 
 def own_variables_of_auth(scenario: Scenario) -> frozenset[str]:
-    """The variables of the scenario's substitutions that its ``auth`` reads.
-    A stage that saves one changes nothing of the login, while the templates of
-    the stages after it read what it saved. A function is none: what a stage
-    saves is data, which no call in ``auth`` can mean."""
-    variables = substitution_names([substitution for substitution in scenario.substitutions if isinstance(substitution, VarsSubstitution)])
-    return frozenset((_shared_names(scenario, "auth") & variables).difference(scenario.fixtures))
+    """The names the scenario's ``auth`` reads from the scenario's
+    substitutions, where a stage that saves one changes nothing of the login,
+    while the templates of the stages after it read what it saved. A function
+    counts only where a stage saves one under its name: a call in ``auth`` does
+    not mean data."""
+    functions = _function_substitution_names(scenario.substitutions).difference(*(_saved_functions(stage) for stage in scenario.stages))
+    return frozenset((_shared_names(scenario, "auth") & substitution_names(scenario.substitutions)).difference(functions, scenario.fixtures))
 
 
 def never_runs(scenario: Scenario, stage: Stage) -> bool:
     """Whether a mark, or a ``skip_if`` that is true as it stands, always
-    keeps ``stage`` from running."""
+    keeps ``stage`` from running, but for an ``xfail`` with ``run=False`` under
+    ``--runxfail`` (`SkipCause.never_called`)."""
     cause = marks_skip_cause([*stage.marks, *scenario.marks])
     return stage.skip_if is True or (cause is not None and cause.never_called)
 
@@ -583,6 +585,12 @@ def _function_substitution_names(substitutions: Substitutions) -> set[str]:
     return {name for sub in substitutions if isinstance(sub, FunctionsSubstitution) for name in sub.functions}
 
 
+def _saved_functions(stage: Stage) -> set[str]:
+    """Names under which one stage's response steps save a function."""
+    saves = (step.save for step in stage.response if isinstance(step, SaveStep))
+    return {name for save in saves if isinstance(save, SubstitutionsSave) for name in _function_substitution_names(save.substitutions)}
+
+
 def fixture_names(scenario: Scenario) -> set[str]:
     """Every fixture name the scenario or any stage requests."""
     return {*scenario.fixtures, *(name for stage in scenario.stages for name in stage.fixtures)}
@@ -595,10 +603,7 @@ def defined_names(scenario: Scenario) -> DefinedNames:
     fixtures = fixture_names(scenario)
     functions = _function_substitution_names(scenario.substitutions)
     for stage in scenario.stages:
-        functions |= _function_substitution_names(stage.substitutions)
-        for step in stage.response:
-            if isinstance(step, SaveStep) and isinstance(step.save, SubstitutionsSave):
-                functions |= _function_substitution_names(step.save.substitutions)
+        functions |= _function_substitution_names(stage.substitutions) | _saved_functions(stage)
     return DefinedNames(
         names=frozenset(extract_defined_variables(scenario) | extract_saved_variables(scenario) | fixtures),
         callables=frozenset(fixtures | functions),

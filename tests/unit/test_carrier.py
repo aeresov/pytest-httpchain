@@ -4425,7 +4425,7 @@ class TestConnectionStages:
                 GivenParameter(by_mark=True, fixture_scope="function"),
                 "a parametrize mark",
                 "Give the mark scope='class' to use its values there, or give its parameter another name. "
-                "The fixture 'token' is function-scoped too: a stage that gets its value from it needs it class-scoped or wider",
+                "The fixture 'token' is function-scoped too: to use its own value there, where a stage has no such parameter, give it class scope or wider",
                 id="mark-in-place-of-a-narrow-fixture",
             ),
             pytest.param(
@@ -4445,7 +4445,7 @@ class TestConnectionStages:
                 GivenParameter(by_mark=True, indirect=True, fixture_scope="function"),
                 "a parametrize mark",
                 "Give the mark scope='class' to use its values there. "
-                "The fixture 'token' is function-scoped too: a stage that gets its value from it needs it class-scoped or wider",
+                "The fixture 'token' is function-scoped too: to use its own value there, where a stage has no such parameter, give it class scope or wider",
                 id="indirect-mark-for-a-narrow-fixture",
             ),
             pytest.param(

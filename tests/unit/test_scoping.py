@@ -997,11 +997,20 @@ def test_own_variables_of_auth(auth, fixtures, expected):
     assert own_variables_of_auth(scenario) == expected
 
 
-def test_a_function_is_no_own_variable_of_auth():
-    """What a stage saves is data, which cannot stand in for a call."""
-    functions = [{"functions": {"token": "auth:get_token"}}, {"vars": {"other": 1}}]
-    scenario = Scenario.model_validate({"stages": [LOGIN], "substitutions": functions, "auth": {"bearer": "{{ token() }}"}})
-    assert own_variables_of_auth(scenario) == set()
+@pytest.mark.parametrize(
+    ("saved", "expected"),
+    [
+        ({"vars": {"token": "new"}}, set()),
+        ({"functions": {"other": "auth:get_token"}}, set()),
+        ({"functions": {"token": "auth:refreshed"}}, {"token"}),
+    ],
+    ids=["data", "another", "function"],
+)
+def test_a_function_of_the_scenario_that_auth_calls(saved, expected):
+    """Data under its name, as most saves are, is not meant to be called."""
+    stages = [LOGIN, {"name": "again", "request": {"url": "/ok"}, "response": [{"save": {"substitutions": [saved]}}]}]
+    scenario = Scenario.model_validate({"stages": stages, "substitutions": [{"functions": {"token": "auth:get_token"}}], "auth": {"bearer": "{{ token() }}"}})
+    assert own_variables_of_auth(scenario) == expected
 
 
 def test_shared_context_holds_the_names_read_and_the_scenario_substitutions():
