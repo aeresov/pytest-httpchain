@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+
 from pytest_httpchain.scenario_files import DiscoveryError, find_scenario_files
 
 symlinks = pytest.mark.skipif(sys.platform == "win32", reason="creating a symlink takes a privilege a Windows runner may not have")
