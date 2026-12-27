@@ -38,7 +38,6 @@ import email
 import email.message
 import email.utils
 import html
-import html.entities
 import json
 import re
 from collections.abc import Collection, Iterable, Iterator, Mapping
@@ -46,7 +45,7 @@ from functools import cached_property
 from itertools import chain, repeat
 from types import MappingProxyType
 from typing import Any, NamedTuple
-from urllib.parse import unquote_plus
+from urllib.parse import unquote, unquote_plus
 
 import httpx
 
@@ -70,10 +69,15 @@ _NOTHING_SENT: Mapping[str, str] = MappingProxyType({})
 # What stands around the names and values of a form or a URL's query, and what
 # around those that any text of a request holds: a path's, a quoted one.
 _AROUND_FIELDS = re.compile(r"[?#&=]")
-_AROUND_VALUES = re.compile(r"""["'\\/?#&=:@\r\n]""")
-# How HTML writes a character that means something in it, or that its charset
-# lacks: by name or by number.
-_REFERENCE = re.compile(rf"&(?:#[0-9]{{1,7}}|#[xX][0-9A-Fa-f]{{1,6}}|{'|'.join(('apos', *html.entities.name2codepoint))});")
+_AROUND_VALUES = re.compile(r"""["'\\/?#&=:@,;<>(){}\[\]\r\n]""")
+# How a text writes one character by others, with what starts each: HTML by a
+# reference, by name or by number, and JSON that is part of a longer text by an
+# escape. The quotes of JSON are `_closing`'s, and what else `json.dumps`
+# escapes is `writings`'.
+_SPELLINGS = (
+    ("&", re.compile(r"&(?:#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});")),
+    ("\\", re.compile(r"\\u[dD][89abAB][0-9A-Fa-f]{2}\\u[dD][c-fC-F][0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|\\/")),
+)
 # The quotes and brackets a sentence puts a value in, and what closes each:
 # also those of other languages, one of which opens with what another closes with.
 _QUOTES: dict[str, tuple[str, ...]] = {
@@ -128,7 +132,7 @@ def copy_body(content: bytes, content_type: str, redaction: Redaction, codec: Re
         return _form_copy(content, redaction, sent)
     if (multipart := split_multipart(content, content_type, redaction)) is not None:
         return _multipart_copy(multipart, sent)
-    return _text_copy(content, content_type, sent)
+    return _text_copy(content, content_type, Repeated(sent))
 
 
 def copy_response(response: httpx.Response, redaction: Redaction, codec: ResponseCodec = "auto") -> BodyCopy:
@@ -155,7 +159,8 @@ def sent_secrets(response: httpx.Response, redaction: Redaction) -> dict[str, st
             continue  # built by hand: it answers none
         hidden, texts = _request_texts(request, redaction)
         if hidden:
-            shown = {piece for text in texts for piece in (text, *_AROUND_VALUES.split(text))}
+            # At each "/" alone as well, for an email address in a path.
+            shown = {piece.strip() for text in texts for piece in (text, *text.split("/"), *_AROUND_VALUES.split(text))}
             secrets |= {text: as_shown for text, as_shown in hidden.items() if text not in shown}
     return secrets
 
@@ -173,8 +178,11 @@ def _request_texts(request: httpx.Request, redaction: Redaction) -> tuple[dict[s
             for start, end in zip(cuts[1:-1:2], cuts[2:-1:2], strict=True):
                 hidden.update(dict.fromkeys((real[start:end], unquote_plus(real[start:end])), REDACTED))
 
-    for url in (str(request.url), request.url.raw_path.decode("ascii", "replace")):
+    # What a server has of it goes without the login and the fragment, and some
+    # quote it read. It is hidden in part, which keeps the rest of a sentence.
+    for url in (str(request.url), str(request.url.copy_with(userinfo=b"", fragment=None)), request.url.raw_path.decode("ascii", "replace")):
         if (as_shown := redaction.url(url)) != url:
+            hidden.setdefault(unquote(url), unquote(as_shown))
             hide(url, as_shown)
     texts = [unquote_plus(piece) for piece in _AROUND_FIELDS.split(redaction.url(request.url))]
     for name, value in request.headers.multi_items():
@@ -192,15 +200,13 @@ def _request_texts(request: httpx.Request, redaction: Redaction) -> tuple[dict[s
         for real, as_shown in copy.changes:
             hide(text_of(real), as_shown)
         return hidden, chain(texts, _body_texts(copy.content, content_type))
-    # Not copied, for the short fields beside a large upload.
+    # Not copied, for the fields beside a large upload.
     for part in multipart.parts:
         texts.append(multipart.name(part) or "")
-        if part.end - part.start <= _MAX_LABEL:
-            text, shown = content[part.start : part.end].decode(errors="replace"), multipart.shown(part)
-            if shown is None:
-                texts.append(text)
-            else:
-                hide(text, shown)
+        if (shown := multipart.shown(part)) is not None:
+            hide(content[part.start : part.end].decode(errors="replace"), shown)
+        elif part.end - part.start <= _MAX_LABEL:
+            texts.append(content[part.start : part.end].decode(errors="replace"))
     return hidden, texts
 
 
@@ -235,37 +241,18 @@ def header_secrets(name: str, value: str, redaction: Redaction) -> list[str]:
         return []
     if lowered in ("cookie", "set-cookie"):
         pairs = value.split(";") if lowered == "cookie" else [value.partition(";")[0]]
-        return [cookie for pair in pairs if len(cookie := pair.partition("=")[2].strip()) >= _MIN_COOKIE]
+        cookies = [cookie for pair in pairs if len(cookie := pair.partition("=")[2].strip()) >= _MIN_COOKIE]
+        # As the server reads it too: one that is signed is often escaped.
+        return cookies + [read for cookie in cookies if (read := unquote(cookie)) != cookie]
     scheme, _, credentials = value.partition(" ")
-    secrets = [credentials] if credentials else []
+    secrets = [credentials] if (credentials := credentials.strip()) else []
     if scheme.lower() == "basic":
         try:
             user, _, password = base64.b64decode(credentials).decode().partition(":")
         except ValueError:
             return secrets
-        # Not a name that is the password too, which a sentence is most likely
-        # about, as `sent_secrets` has it.
-        secrets += [password or user] if password != user else []
+        secrets += [secret] if (secret := password or user) else []
     return secrets
-
-
-def _text_copy(content: bytes, content_type: str, sent: Mapping[str, str]) -> BodyCopy:
-    """The copy of a body that is none of the kinds, as HTML or plain text:
-    what its request hides is hidden where it quotes that. It is read by the
-    charset its Content-Type names, as the report shows it, or else as UTF-8
-    with the bytes that are none carried through as they are. One with a NUL
-    is no text."""
-    if not (repeated := Repeated(sent)):
-        return BodyCopy(content)
-    encoding, errors = _content_type(content_type).get_content_charset() or "utf-8", "strict"
-    try:
-        text = content.decode(encoding)
-    except (LookupError, ValueError):
-        encoding, errors = "utf-8", "surrogateescape"
-        text = content.decode(encoding, errors)
-    if "\0" in text or (shown := repeated.hidden_in(text)) == text:
-        return BodyCopy(content)
-    return BodyCopy(shown.encode(encoding, errors), ((text, shown),))
 
 
 def redacted_value(value: Any, redaction: Redaction) -> Any:
@@ -412,8 +399,8 @@ class Repeated:
     """Hidden ``values``, as text, with what each shows as, looked for where a
     sentence quotes one, or with ``quoted``, what quotes such a sentence. Not
     where it stands without quotes: it is as likely a word of its own, or
-    another field's equal value. HTML writes the quotes, and what of the value
-    means something in it, by `_REFERENCE`."""
+    another field's equal value. The quotes and the value may be written by
+    `_SPELLINGS`."""
 
     def __init__(self, values: Mapping[str, str], *, quoted: bool = False) -> None:
         self._written = {value: shown for value, shown in values.items() if shown != REDACTED and len(value) >= _MIN_REPEATED}
@@ -428,11 +415,19 @@ class Repeated:
     def hidden_in(self, text: str) -> str:
         """``text`` with each value it quotes hidden, the rest as it is
         written."""
+        return self._read(text, _SPELLINGS)
+
+    def _read(self, text: str, spellings: tuple[tuple[str, re.Pattern[str]], ...]) -> str:
+        """`hidden_in`, for a text that may use ``spellings``: it is searched
+        as it is and as each has it, with the others inside that. All at once
+        would misread a value that has an escape of its own."""
         shown = self._searched(text)
-        if "&" not in shown or (read := _REFERENCE.sub(_character, shown)) == shown:
-            return shown
-        searched = self._searched(read)
-        return shown if searched == read else _spelled(shown, _REFERENCE, read, searched)
+        for start, spelling in spellings:
+            if start in shown and (read := spelling.sub(_character, shown)) != shown:
+                hidden = self._read(read, tuple(other for other in spellings if other[0] != start))
+                if hidden != read:
+                    shown = _spelled(shown, spelling, read, hidden)
+        return shown
 
     def _searched(self, text: str) -> str:
         """In one pass: a body can have refused thousands."""
@@ -452,9 +447,12 @@ class Repeated:
         return "".join(pieces) + text[last:]
 
 
-def _character(reference: re.Match[str]) -> str:
-    """What a `_REFERENCE` stands for, one character always."""
-    character = html.unescape(reference[0])
+def _character(spelled: re.Match[str]) -> str:
+    """What a match of `_SPELLINGS` stands for, one character always."""
+    written = spelled[0]
+    if written[0] == "\\":
+        return json.loads(f'"{written}"')
+    character = html.unescape(written)
     return character if len(character) == 1 else "\ufffd"
 
 
@@ -883,6 +881,30 @@ def _form_spelled(written: str, real: str, shown: str) -> str:
     return _spelled(by_byte[0], _FORM_ESCAPE, *by_byte[1:]).encode("latin-1").decode("utf-8", "surrogateescape")
 
 
+def _text_copy(content: bytes, content_type: str, repeated: Repeated) -> BodyCopy:
+    """The copy of a body that is none of the kinds, as HTML or plain text:
+    what its request hides (``repeated``) is hidden where it quotes that. It is
+    searched as it reads in UTF-8, in which many a page is that says otherwise,
+    and by the charset its Content-Type names, as the report shows it. The
+    bytes that are no text in either are carried through as they are. One with
+    a NUL is no text, but at its end, where C has one."""
+    if not repeated:
+        return BodyCopy(content)
+    changes: list[tuple[Any, Any]] = []
+    charset, read = _content_type(content_type).get_content_charset() or "utf-8", set[str]()
+    for encoding, errors in (("utf-8", "strict"), (charset, "surrogateescape"), ("utf-8", "surrogateescape")):
+        # A charset Python does not know, or whose text it cannot write again.
+        with contextlib.suppress(LookupError, ValueError):
+            text = content.decode(encoding, errors)
+            if text in read or "\0" in text.rstrip("\0"):
+                continue
+            if (shown := repeated.hidden_in(text)) != text:
+                content = shown.encode(encoding, errors)
+                changes.append((text, shown))
+            read |= {text, shown}
+    return BodyCopy(content, tuple(changes))
+
+
 class MultipartPart(NamedTuple):
     """Where one part of a multipart body stands in it: its headers, and its
     content after the empty line that ends them."""
@@ -977,7 +999,7 @@ def split_multipart(content: bytes, content_type: str, redaction: Redaction) -> 
 
 
 def _multipart_copy(multipart: Multipart, sent: Mapping[str, str]) -> BodyCopy:
-    content = multipart.content
+    content, repeated = multipart.content, Repeated(sent)
     pieces: list[bytes] = []
     changes: list[tuple[Any, Any]] = []
     end = 0
@@ -985,7 +1007,7 @@ def _multipart_copy(multipart: Multipart, sent: Mapping[str, str]) -> BodyCopy:
         shown = multipart.shown(part)
         if shown is None:
             # A part of a response, which a batch's answer has one of for each request.
-            if sent and not multipart.opened(part) and (copy := _text_copy(content[part.start : part.end], "", sent)).changes:
+            if repeated and not multipart.opened(part) and (copy := _text_copy(content[part.start : part.end], "", repeated)).changes:
                 pieces += [content[end : part.start], copy.content]
                 changes += copy.changes
                 end = part.end
