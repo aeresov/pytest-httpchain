@@ -182,7 +182,9 @@ If several files need it, give them a shared file too.
 -   `get()` and `exists()` need the name written out, as in `get('token')`. They look up a name put
     together at run time among the scenario's variables only.
 -   Where `auth` finds a name twice, a fixture or the scenario's variable comes before the saved
-    value. A stage's templates read the saved value before the variable.
+    value. A stage's templates read the saved value before the variable, so a file with a variable
+    named like the token its login saves sends that variable. `validate` and the run warn of it
+    (`HTTPCHAIN047`): give the variable another name.
 -   A login that reads a fixture or a saved value is built by the first stage that sends it, and
     kept until a stage saves one of the values it reads, or pytest sets one of the fixtures up again.
     So a function runs once per token, and a digest login keeps the server's nonce.

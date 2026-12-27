@@ -360,7 +360,26 @@ DIAGNOSED = [
     ("scenario_auth_stage_fixture.json", [(C.FIXTURE_IN_SCENARIO_TEMPLATE, "auth", r"'auth' templates: \['token'\].*list it in the scenario's fixtures")]),
     # And what stages save, judged for each stage that sends it.
     ("scenario_auth_saved_value.json", []),
-    ("scenario_auth_variable_and_save.json", []),
+    (
+        "scenario_auth_variable_and_save.json",
+        [
+            (
+                C.AUTH_IGNORES_SAVE,
+                "auth",
+                r"^Scenario-level 'auth' reads 'token', which the scenario's substitutions define and stage 'login' saves too: "
+                r"'auth' takes the scenario's own, so stage 'me' sends that, not the saved value\. "
+                r"Give the one 'auth' is not meant to read another name\.$",
+            )
+        ],
+    ),
+    # No stage sends the auth once the value is saved, so none sends the wrong one.
+    ("scenario_auth_variable_saved_last.json", []),
+    # Nor where a mark keeps the stage that saves it from ever running.
+    ("scenario_auth_variable_never_saved.json", []),
+    (
+        "scenario_auth_variable_saved_twice.json",
+        [(C.AUTH_IGNORES_SAVE, "auth", r"and stages 'login', 'again' save too: 'auth' takes the scenario's own, so stages 'me', 'you' send that, not the saved value\.")],
+    ),
     (
         "scenario_auth_login_inherits.json",
         [(C.FORWARD_REF, "auth", r"stage 'login' sends it before 'token' is saved \(saved in stage 'login'\), and so fails unless .* exists\('token'\) first: .*\"auth\": false")],

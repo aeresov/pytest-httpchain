@@ -53,6 +53,7 @@ from pytest_httpchain.scoping import (
     extract_template_variables,
     extract_uncalled_builtins,
     fixture_names,
+    own_variables_of_auth,
     raw_connections,
     rendered_response_steps,
     saved_in_response,
@@ -340,14 +341,16 @@ def _scenario_template_diagnostics(
 def _shared_template_diagnostics(
     scenario: Scenario, field: SharedField, templates: Any, fixtures: set[str], scenario_sub_names: set[str], defined: DefinedNames, scopes: list[StageScopes]
 ) -> Iterator[Diagnostic]:
-    """HTTPCHAIN003/004/016/017/036 for the scenario's ``client`` or ``auth``:
+    """HTTPCHAIN003/004/016/017/036/047 for the scenario's ``client`` or ``auth``:
     the names it reads, looked up as it resolves (`scoping.shared_reads`).
 
     Both see the scenario's substitutions and its own fixtures: a fixture only
     some stages request is out of their reach (016), and so is any other name
     (017). ``auth`` sees what stages save besides, as each stage that sends it
-    starts (`_auth_save_diagnostics`), and what a user function saves is not
-    known here (003). In ``client`` a saved name is undefined.
+    starts (`_auth_save_diagnostics`), but for one the scenario's
+    substitutions define too (`_auth_variable_diagnostics`), and what a user
+    function saves is not known here (003). In ``client`` a saved name is
+    undefined.
 
     A function used under a built-in's name is the built-in (036), whatever
     fixture or save has the name too: only the names the field reads are taken
@@ -359,6 +362,8 @@ def _shared_template_diagnostics(
     saved = extract_saved_variables(scenario)
     known = f"'{field}' reads the scenario's substitutions and the fixtures its \"fixtures\" list names"
     if field == "auth":
+        for name in sorted(own_variables_of_auth(scenario) & saved):
+            yield from _auth_variable_diagnostics(scenario, scopes, name)
         for name in sorted(refs & saved):
             yield from _auth_save_diagnostics(scenario, scopes, name)
         refs -= saved
@@ -395,27 +400,57 @@ def _shared_template_diagnostics(
         yield _stand_in_diagnostic(f"Scenario-level '{field}'", stand_ins, field, scope_note=note)
 
 
+def _running(scenario: Scenario, scopes: list[StageScopes]) -> Iterator[int]:
+    """The stages, by index, but those a mark or a true ``skip_if`` always
+    keeps from running, which send and save nothing."""
+    return (i for i, stage in enumerate(scenario.stages) if not scopes[i].never_called and stage.skip_if is not True)
+
+
+def _auth_senders(scenario: Scenario, scopes: list[StageScopes]) -> list[int]:
+    """The stages that send the scenario's ``auth`` (`scoping.sends_scenario_auth`), by index."""
+    return [i for i in _running(scenario, scopes) if sends_scenario_auth(scenario, scenario.stages[i])]
+
+
+def _listed(scenario: Scenario, stages: list[int]) -> str:
+    return f"stage{'s' if len(stages) > 1 else ''} {', '.join(repr(scenario.stages[i].name) for i in stages)}"
+
+
+def _auth_variable_diagnostics(scenario: Scenario, scopes: list[StageScopes], name: str) -> Iterator[Diagnostic]:
+    """HTTPCHAIN047 for ``name``, which the scenario's ``auth`` reads, its
+    substitutions define and stages save: ``auth`` takes the scenario's own,
+    where a stage's templates read the save, so a stage that sends the auth
+    after one saved the name goes out with another login than it seems to. The
+    carrier warns the same where this cannot see the name: a user function's
+    save returns any."""
+    savers = [i for i in _running(scenario, scopes) if name in scopes[i].saves]
+    if senders := [i for i in _auth_senders(scenario, scopes) if any(saver < i for saver in savers)]:
+        savers = [i for i in savers if i < senders[-1]]
+        save, send = "saves" if len(savers) == 1 else "save", "sends" if len(senders) == 1 else "send"
+        yield diag(
+            DiagnosticCode.AUTH_IGNORES_SAVE,
+            f"Scenario-level 'auth' reads '{name}', which the scenario's substitutions define and {_listed(scenario, savers)} {save} too: "
+            f"'auth' takes the scenario's own, so {_listed(scenario, senders)} {send} that, not the saved value. "
+            f"Give the one 'auth' is not meant to read another name.",
+            location="auth",
+        )
+
+
 def _auth_save_diagnostics(scenario: Scenario, scopes: list[StageScopes], name: str) -> Iterator[Diagnostic]:
     """HTTPCHAIN003/004 for ``name``, which the scenario's ``auth`` reads and
-    stages save: a stage that sends the auth (`scoping.sends_scenario_auth`)
-    before one has (004), most often the login itself, or after only stages
-    that may skip (003). One finding each, however many stages send it. A stage
-    that a mark or its ``skip_if`` always keeps from running sends nothing."""
-    senders = [i for i, stage in enumerate(scenario.stages) if sends_scenario_auth(scenario, stage) and not scopes[i].never_called and stage.skip_if is not True]
+    stages save: a stage that sends the auth (`_auth_senders`) before one has
+    (004), most often the login itself, or after only stages that may skip
+    (003). One finding each, however many stages send it."""
+    senders = _auth_senders(scenario, scopes)
     early = [i for i in senders if name not in scopes[i].scenario_auth]
     unsure = [i for i in senders if name in scopes[i].skippable_saves]
     fallback = _builtin_fallback({name}, fails=_FAILS_SCENARIO_INIT)
     guard = f"unless the template checks exists('{name}') first"
-
-    def listed(stages: list[int]) -> str:
-        return f"stage{'s' if len(stages) > 1 else ''} {', '.join(repr(scenario.stages[i].name) for i in stages)}"
-
     if early:
         saver = next(stage.name for stage, scope in zip(scenario.stages, scopes, strict=True) if name in scope.saves)
         send, fail = ("sends", "fails") if len(early) == 1 else ("send", "fail")
         yield diag(
             DiagnosticCode.FORWARD_REF,
-            f"Scenario-level 'auth' references '{name}', but {listed(early)} {send} it before '{name}' is saved (saved in stage '{saver}'), and so {fail} {guard}: "
+            f"Scenario-level 'auth' references '{name}', but {_listed(scenario, early)} {send} it before '{name}' is saved (saved in stage '{saver}'), and so {fail} {guard}: "
             f'a stage that needs no login, such as the one that logs in, sets "auth": false in its request{fallback}',
             location="auth",
         )
@@ -424,7 +459,7 @@ def _auth_save_diagnostics(scenario: Scenario, scopes: list[StageScopes], name: 
         yield diag(
             DiagnosticCode.UNDEFINED_VAR,
             f"Scenario-level 'auth' references '{name}', {_skippable_savers(scenario, scopes, unsure[-1], name)}, '{name}' is undefined, "
-            f"and {listed(unsure)}, which {send} the auth, {fail} {guard}{fallback}",
+            f"and {_listed(scenario, unsure)}, which {send} the auth, {fail} {guard}{fallback}",
             location="auth",
         )
 

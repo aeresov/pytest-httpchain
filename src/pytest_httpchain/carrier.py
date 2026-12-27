@@ -985,6 +985,9 @@ class Carrier:
     # Its fixtures and the saved names its `auth` reads: one that reads any is
     # built by the first stage of a chain that sends it (`_shared_auth`).
     _auth_reads: ClassVar[frozenset[str]] = frozenset()
+    # And the variables of the scenario it reads, which it takes before a
+    # saved value of the same name (`scoping.own_variables_of_auth`).
+    _auth_variables: ClassVar[frozenset[str]] = frozenset()
     _shared_auth: ClassVar[_SharedAuth | None] = None
     _client_kwargs: ClassVar[dict[str, Any] | None] = None
     # The resolved `client` block, for what each request applies itself (params, the base_url check).
@@ -1457,6 +1460,7 @@ class Carrier:
                 run = _ParallelRun(stage.name, len(plan.iterations), tolerate=plan.limits.get("min_success_ratio", 1) < 1)
             results, first_error = cls._run_iterations(stage, local_context, plan, iteration_exit_errors, secondary_exchanges, run)
             saves = cls._settle_iterations(stage, plan, run, results, first_error, secondary_exchanges)
+            cls._warn_of_ignored_saves(stage, saves)
 
         except _STAGE_OUTCOMES as e:
             # Held back, a skip or an xfail too: exiting the context managers may fail the stage.
@@ -1626,6 +1630,34 @@ class Carrier:
         if plan.parallel is not None:
             raise StageExecutionError(_parallel_failure(idx, exc, run.failures() if run is not None else ())) from exc
         raise exc
+
+    @classmethod
+    def _warn_of_ignored_saves(cls, stage: Stage, saves: Mapping[str, Any]) -> None:
+        """Warn of a value ``stage`` saved for a login that is not sent: the
+        scenario's ``auth`` reads a variable of the scenario by that name
+        (`_auth_variables`), which it takes before a saved value. The validator
+        reports that as HTTPCHAIN047 where a step declares the name; this warns
+        the same of one only a user function's save returned."""
+        names = sorted(cls._auth_variables & (saves.keys() - saved_in_stage(stage)))
+        scenario = cls.scenario
+        if not names or scenario is None:
+            return
+        _, *later = itertools.dropwhile(lambda other: other is not stage, scenario.stages)
+        if not any(sends_scenario_auth(scenario, other) for other in later):
+            return
+        try:
+            warnings.warn(
+                ScenarioValidationWarning(
+                    f"Stage '{stage.name}' saved '{names[0]}', which the scenario's auth reads and the scenario's substitutions define: "
+                    f"the stages after it send the scenario's own, not the saved value (HTTPCHAIN047)"
+                ),
+                # The frame that called `execute_stage`, which calls this.
+                stacklevel=3,
+            )
+        except ScenarioValidationWarning as promoted:
+            # Promoted by filterwarnings=error: a stage failure, so that
+            # reporting and the abort engage.
+            raise StageExecutionError(str(promoted)) from None
 
     @classmethod
     def _finish_connection_stage(cls, stage: Stage, outcome: BaseException | None, closing: str | None, exit_errors: list[str]) -> None:

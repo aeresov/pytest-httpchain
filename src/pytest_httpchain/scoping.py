@@ -404,31 +404,45 @@ def _looked_up_names(obj: Any) -> set[str]:
     return names
 
 
+def _shared_names(scenario: Scenario, field: SharedField) -> set[str]:
+    """The names the scenario's ``client`` or ``auth`` reads, defined or not,
+    and those ``get()`` and ``exists()`` look up. A function called under a
+    built-in's name is none of them: it is the built-in, whatever has the name
+    (`extract_builtin_stand_ins`)."""
+    declared = getattr(scenario, field)
+    if declared is None:
+        return set()
+    templates = declared.model_dump(exclude_unset=True)
+    variables, stand_ins = template_references(templates, defined=defined_names(scenario))
+    return (variables - stand_ins) | _looked_up_names(templates)
+
+
 def shared_reads(scenario: Scenario, field: SharedField) -> frozenset[str]:
-    """The names the scenario's ``client`` or ``auth`` reads that it can get
-    from one of the scenario's fixtures or, for ``auth``, from a stage's save.
+    """The names the scenario's ``client`` or ``auth`` reads (`_shared_names`)
+    that it can get from one of the scenario's fixtures or, for ``auth``, from
+    a stage's save.
 
     A field that has none resolves once per scenario, before any stage runs. A
     name a scenario substitution defines is not among them: there it wins over
-    a save. Nor is a function called under a built-in's name, which is the
-    built-in whatever has the name (`extract_builtin_stand_ins`). What
-    ``get()`` and ``exists()`` look up is, though nothing need define it.
+    a save (`own_variables_of_auth`).
 
     Where a save does not give its names (`saves_unnamed`), any name may be
     one of them, so for ``auth`` each counts.
     """
-    declared = getattr(scenario, field)
-    if declared is None:
-        return frozenset()
-    templates = declared.model_dump(exclude_unset=True)
-    variables, stand_ins = template_references(templates, defined=defined_names(scenario))
-    reads = (variables - stand_ins) | _looked_up_names(templates)
+    reads = _shared_names(scenario, field)
     if field == "client" or not any(saves_unnamed(step) for stage in scenario.stages for step in stage.response):
         supplied = set(scenario.fixtures)
         if field == "auth":
             supplied |= extract_saved_variables(scenario)
         reads &= supplied
     return frozenset(reads - substitution_names(scenario.substitutions))
+
+
+def own_variables_of_auth(scenario: Scenario) -> frozenset[str]:
+    """The names the scenario's ``auth`` reads from the scenario's
+    substitutions. A stage that saves one changes nothing of the login, while
+    the templates of the stages after it read what it saved."""
+    return frozenset((_shared_names(scenario, "auth") & substitution_names(scenario.substitutions)).difference(scenario.fixtures))
 
 
 def sends_scenario_auth(scenario: Scenario, stage: Stage) -> bool:

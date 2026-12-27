@@ -435,6 +435,39 @@ def test_the_auth_follows_the_newest_save(run_scenario):
     result.assert_outcomes(passed=5)
 
 
+@pytest.mark.parametrize("saved", ["token", "other"])
+def test_the_auth_keeps_a_variable_of_the_scenario(pytester, run_scenario, saved):
+    """The stages' own templates read the newer save, so the login they send is
+    easily taken for that. What a function saves, only the run knows."""
+    pytester.makepyfile(sessions=f"def log_in(response):\n    return {{'{saved}': 'new'}}")
+    login = saving("login", "") | {"response": [{"verify": {"status": 200}}, {"save": {"user_functions": ["sessions:log_in"]}}]}
+    result = run_scenario(sharing_a_login(login, sends("first", "Bearer old"), substitutions=[{"vars": {"token": "old"}}]))
+    result.assert_outcomes(passed=2, warnings=1 if saved == "token" else 0)
+    warned = (
+        "Stage 'login' saved 'token', which the scenario's auth reads and the scenario's substitutions define: "
+        "the stages after it send the scenario's own, not the saved value (HTTPCHAIN047)"
+    )
+    assert (warned in result.stdout.str()) == (saved == "token")
+
+
+def test_the_auth_keeps_a_variable_nobody_sends(pytester, run_scenario):
+    """No login goes out once the value is saved: nothing to warn of."""
+    pytester.makepyfile(sessions="def log_in(response):\n    return {'token': 'new'}")
+    last = at("last", "/headers", response=[*received(Authorization="Bearer old"), {"save": {"user_functions": ["sessions:log_in"]}}])
+    public = at("public", request={"url": "/ok", "auth": False})
+    run_scenario(sharing_a_login(last, public, substitutions=[{"vars": {"token": "old"}}])).assert_outcomes(passed=2, warnings=0)
+
+
+def test_a_variable_the_auth_keeps_under_an_error_filter(pytester, run_scenario):
+    """The warning is the stage's failure then, and its values are not saved."""
+    pytester.makepyfile(sessions="def log_in(response):\n    return {'token': 'new'}")
+    login = saving("login", "") | {"response": [{"verify": {"status": 200}}, {"save": {"user_functions": ["sessions:log_in"]}}]}
+    scenario = sharing_a_login(login, sends("first", "Bearer old"), substitutions=[{"vars": {"token": "old"}}])
+    result = run_scenario(scenario, args=("-W", "error::pytest_httpchain.ScenarioValidationWarning"))
+    result.assert_outcomes(failed=1, skipped=1)
+    result.stdout.fnmatch_lines(["Stage 'login' saved 'token'*(HTTPCHAIN047)"])
+
+
 def test_the_auth_follows_an_object_saved_again(pytester, run_scenario):
     """The same object, with new contents: no comparison of values tells."""
     pytester.makepyfile(

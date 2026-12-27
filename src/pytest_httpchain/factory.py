@@ -21,7 +21,7 @@ from pytest_httpchain.models import (
     validate_rendered,
 )
 from pytest_httpchain.redaction import DEFAULT_REDACTION, Redaction
-from pytest_httpchain.scoping import base_global_context, shared_reads
+from pytest_httpchain.scoping import base_global_context, own_variables_of_auth, shared_reads
 from pytest_httpchain.templates import walk
 from pytest_httpchain.utils import make_marker, process_substitutions
 
@@ -91,6 +91,7 @@ def create_test_class(
             "max_parallel_iterations": max_parallel_iterations,
             "_client_reads": shared_reads(scenario, "client"),
             "_auth_reads": shared_reads(scenario, "auth"),
+            "_auth_variables": own_variables_of_auth(scenario),
             # Mutable per-run state (client, abort flag, exchange bookkeeping):
             # owned per scenario, defined once in carrier.
             **fresh_scenario_state(),

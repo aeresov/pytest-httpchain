@@ -62,6 +62,7 @@ class DiagnosticCode(StrEnum):
     CONNECTION_NOT_OPEN = "HTTPCHAIN044"
     RESERVED_MESSAGE_NAME = "HTTPCHAIN045"
     ADAPTER_INVALID = "HTTPCHAIN046"
+    AUTH_IGNORES_SAVE = "HTTPCHAIN047"
 
 
 # A code's severity is a property of the code, not of the site that raises it:
@@ -118,6 +119,7 @@ SEVERITY: dict[DiagnosticCode, Severity] = {
     DiagnosticCode.CONNECTION_NOT_OPEN: "error",
     DiagnosticCode.RESERVED_MESSAGE_NAME: "warning",
     DiagnosticCode.ADAPTER_INVALID: "warning",
+    DiagnosticCode.AUTH_IGNORES_SAVE: "warning",
 }
 
 

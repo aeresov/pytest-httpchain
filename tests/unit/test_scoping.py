@@ -35,6 +35,7 @@ from pytest_httpchain.scoping import (
     saved_in_response,
     saved_in_stage,
     shared_context,
+    own_variables_of_auth,
     shared_reads,
     stage_scopes,
     stage_start_context,
@@ -974,6 +975,26 @@ def test_shared_reads(top, expected):
     scenario = Scenario.model_validate({"stages": [], **top})
     field = next(iter(top))
     assert shared_reads(scenario, "auth" if field == "stages" else field) == expected
+
+
+@pytest.mark.parametrize(
+    ("auth", "fixtures", "expected"),
+    [
+        ({"bearer": "{{ token }}"}, [], {"token"}),
+        ({"bearer": "{{ get('token', 'anon') }}"}, [], {"token"}),
+        ({"bearer": "{{ other }}"}, [], set()),
+        # A call is the function's, whatever a stage saves under its name.
+        ({"bearer": "{{ env('TOKEN') }}"}, [], set()),
+        # The fixture wins over both (HTTPCHAIN002 has its say).
+        ({"bearer": "{{ token }}"}, ["token"], set()),
+        (None, [], set()),
+    ],
+)
+def test_own_variables_of_auth(auth, fixtures, expected):
+    """Those a save of the same name never reaches."""
+    variables = {"token": "t", "env": "e"}
+    scenario = Scenario.model_validate({"stages": [LOGIN], "substitutions": [{"vars": variables}], "fixtures": fixtures} | ({"auth": auth} if auth else {}))
+    assert own_variables_of_auth(scenario) == expected
 
 
 def test_shared_context_holds_the_names_read_and_the_scenario_substitutions():
