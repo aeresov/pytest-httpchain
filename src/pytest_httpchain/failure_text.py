@@ -32,11 +32,11 @@ from pytest_httpchain.body_redaction import (
     ByStart,
     Repeated,
     copy_body,
-    copy_response,
     header_secrets,
     in_quotes,
     redacted_value,
     represented,
+    sent_secrets,
     shown_parts,
     split_multipart,
     text_of,
@@ -261,7 +261,7 @@ class _Values:
 
     @functools.cached_property
     def _quoted(self) -> Repeated:
-        return Repeated(self._secrets, quoted=True)
+        return Repeated(dict.fromkeys(self._secrets, REDACTED), quoted=True)
 
     def _numbers_hidden(self, text: str) -> str:
         return _NUMBER.sub(lambda found: REDACTED if found[0] in self._numbers else found[0], text) if self._numbers else text
@@ -359,7 +359,14 @@ class BodyView:
     @functools.cached_property
     def _body_copy(self) -> BodyCopy:
         assert self._response is not None
-        return copy_response(self._response, self._redaction, self._codec)
+        return copy_body(self._response.content, self._content_type, self._redaction, self._codec, sent=self._sent)
+
+    @functools.cached_property
+    def _sent(self) -> Mapping[str, str]:
+        """What the response's request hides, which a sentence of the body may
+        quote."""
+        assert self._response is not None
+        return sent_secrets(self._response, self._redaction)
 
     @property
     def _content_type(self) -> str:
@@ -428,6 +435,8 @@ class BodyView:
                 values.value(secret)
         else:
             values.body(self._body_copy)
+            for secret, shown in self._sent.items():
+                values.value(secret, shown)
         return values
 
     def schema_violation(self, error: jsonschema.ValidationError) -> str | None:
@@ -600,7 +609,7 @@ class _Sentences:
             if value.startswith(start) and (quoted := _quoted_between(value, len(start), quotes)) is not None:
                 values, end = quoted
                 same = start + "".join((text and REDACTED) + piece for text, (_, piece) in zip(values, quotes, strict=True))
-                return same + Repeated(values).hidden_in(self._without_words(hidden_in(value[end:])))
+                return same + Repeated(dict.fromkeys(values, REDACTED)).hidden_in(self._without_words(hidden_in(value[end:])))
         return self._without_words(hidden_in(value))
 
     def _without_words(self, text: str) -> str:

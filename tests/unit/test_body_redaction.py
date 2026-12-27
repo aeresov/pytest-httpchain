@@ -500,6 +500,14 @@ _LOGIN = {"username": "ann", "password": _REFUSED}
         pytest.param({"headers": {"X-Api-Key": _REFUSED}}, id="header"),
         pytest.param({"headers": {"Authorization": f"Bearer {_REFUSED}"}}, id="bearer"),
         pytest.param({"headers": {"Authorization": httpx.BasicAuth("ann", _REFUSED)._auth_header}}, id="basic"),
+        # The whole credential, as an API key often is.
+        pytest.param({"headers": {"Authorization": httpx.BasicAuth(_REFUSED, "")._auth_header}}, id="basic-user-alone"),
+        pytest.param({"url": f"https://{_REFUSED}@a.test/"}, id="url-user-alone"),
+        pytest.param({"url": f"https://ann:{_REFUSED}@a.test/"}, id="url-password"),
+        # Hidden in part of a value.
+        pytest.param({"json": {"callback": f"https://b.test/in?token={_REFUSED}&page=2"}}, id="url-in-a-body"),
+        pytest.param({"files": {"callback": (None, f"https://b.test/in?token={_REFUSED}&page=2")}}, id="url-in-a-part"),
+        pytest.param({"headers": {"Referer": f"https://b.test/in?token={_REFUSED}&page=2"}}, id="url-in-a-header"),
         pytest.param({"headers": {"Cookie": "theme=dark; sid=hunter2xx"}, "answers": False}, id="cookie-that-may-be-a-word"),
         pytest.param({"url": "https://a.test/", "params": {"api_key": _REFUSED, "page": 2}}, id="url"),
     ],
@@ -512,6 +520,73 @@ def test_sentence_that_quotes_what_the_request_hides(request_):
         assert answered(body, **request_) == {"password": [sentence.format(hidden)], "errors": [{"message": sentence.format(hidden), "code": 7}]}
         page = f"<p>caf\u00e9: {sentence.format(_REFUSED)}</p>"
         assert answered(page, **request_) == page.replace(_REFUSED, hidden)
+
+
+@pytest.mark.parametrize("quote", ["&quot;", "&#34;", "&#x27;", "&#39;", "&#039;", "&#X27;", "&apos;", '"'])
+@pytest.mark.parametrize("secret", [_REFUSED, "p&a<s>s", """p"a's""", "caf\u00e9-x", "a&amp;b"])
+def test_sentence_that_a_page_escapes(secret, quote):
+    """As every template engine writes one, each in a way of its own. What is
+    not hidden keeps its spelling."""
+    escaped = secret.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&#62;").replace('"', "&#34;").replace("'", "&#x27;").replace("\u00e9", "&eacute;")
+    sentence = "<li class='e'>&#8220;Name&#8221; &amp; password&nbsp;{0}{1}{0} don&#39;t match&hellip; &nosuch; &#0; &#x110000;</li>"
+    login = {"username": "ann", "password": secret}
+    page = sentence.format(quote, escaped)
+    assert answered(page, json=login) == sentence.format(quote, REDACTED)
+    assert answered({"html": page}, json=login) == {"html": sentence.format(quote, REDACTED)}
+
+
+@pytest.mark.parametrize(
+    ("charset", "secret", "sentence"),
+    [("utf-16", _REFUSED, "'{}' bad"), ("latin-1", "p\u00e4ssw\u00f6rt", "'{}' b\u00e4d"), ("cp1252", _REFUSED, "\u201c{}\u201d bad")],
+    ids=["utf-16", "latin-1", "cp1252"],
+)
+def test_sentence_in_the_charset_of_a_page(charset, secret, sentence):
+    request = httpx.Request("POST", "https://a.test/", json={"password": secret})
+    response = httpx.Response(400, request=request, content=sentence.format(secret).encode(charset), headers={"content-type": f"text/plain; charset={charset}"})
+    assert copy_response(response, DEFAULT_REDACTION) == (sentence.format(REDACTED).encode(charset), ((response.text, sentence.format(REDACTED)),), ())
+
+
+@pytest.mark.parametrize("charset", ["utf-8", "no-such-charset", "utf-16"])
+def test_sentence_among_bytes_that_are_no_text(charset):
+    request = httpx.Request("POST", "https://a.test/", json=_LOGIN)
+    response = httpx.Response(400, request=request, content=b"caf\xe9 'hunter2xx'!", headers={"content-type": f"text/plain; charset={charset}"})
+    assert copy_response(response, DEFAULT_REDACTION).content == b"caf\xe9 '[REDACTED]'!"
+
+
+def test_sentence_in_a_part():
+    """A batch's answer: one part per request, none a field."""
+    parts = [b'{"detail": "\\"hunter2xx\\" is wrong"}', b"no 'hunter2xx' \xff", b"\x00'hunter2xx'", b"fine"]
+    body = b"".join(b"--XX\r\nContent-Type: application/json\r\n\r\n" + part + b"\r\n" for part in parts) + b"--XX--\r\n"
+    response = httpx.Response(200, request=httpx.Request("POST", "https://a.test/", json=_LOGIN), content=body, headers={"content-type": "multipart/mixed; boundary=XX"})
+    copy = copy_response(response, DEFAULT_REDACTION)
+    assert copy.content == body.replace(b'"hunter2xx\\"', b'"[REDACTED]\\"').replace(b"no 'hunter2xx'", b"no '[REDACTED]'")
+    assert len(copy.changes) == 2
+    shown = httpx.Response(200, request=response.request, content=multipart(('name="note"', b"'hunter2xx'")), headers={"content-type": MULTIPART})
+    assert copy_response(shown, Redaction(message_keys=["!note"])).content == shown.content
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        pytest.param({"json": {"callback": "https://b.test/in?token=t-secret&page=2"}}, id="in-a-body"),
+        pytest.param({"data": {"callback": "https://b.test/in?token=t-secret&page=2"}}, id="in-a-form"),
+        pytest.param({"url": "https://b.test/in?token=t-secret&page=2"}, id="its-own"),
+    ],
+)
+def test_sentence_that_quotes_a_url_of_the_request(request_):
+    """It says which one, as the request does."""
+    page = "<a href=\"https://b.test/in?token=t-secret&amp;page=2\">'t-secret'</a>"
+    assert answered(page, **request_) == page.replace("t-secret", REDACTED)
+    answer = {"detail": "'https://b.test/in?token=t-secret&page=2' is not reachable"}
+    assert answered(answer, **request_) == {"detail": f"'https://b.test/in?token={REDACTED}&page=2' is not reachable"}
+
+
+def test_sentence_that_quotes_the_path_of_the_request():
+    assert answered({"detail": "No page '/in?token=t-secret&page=2'"}, url="https://b.test/in?token=t-secret&page=2") == {"detail": f"No page '/in?token={REDACTED}&page=2'"}
+
+
+def test_sentence_that_quotes_a_token_a_url_escapes():
+    assert answered({"detail": "'t/secret' or 't%2Fsecret'"}, url="https://b.test/?token=t%2Fsecret") == {"detail": f"'{REDACTED}' or '{REDACTED}'"}
 
 
 def test_sentence_that_quotes_a_long_cookie():
@@ -537,6 +612,21 @@ def test_sentence_that_quotes_what_a_redirected_request_hides():
         pytest.param({"files": {"username": (None, "admin"), "password": (None, "admin")}}, "User 'admin' is locked", id="a-part-as-well"),
         pytest.param({"headers": {"Authorization": httpx.BasicAuth("admin", "admin")._auth_header}}, "User 'admin' is locked", id="a-basic-user-as-well"),
         pytest.param({"url": "https://a.test/admin?api_key=admin"}, "No page 'admin'", id="a-path-beside-a-parameter"),
+        # However the request spells it.
+        pytest.param({"data": {"email": "ann@b.test", "password": "ann@b.test"}}, "User 'ann@b.test' is locked", id="a-form-field-that-is-escaped"),
+        pytest.param({"data": {"name": "Ann Lee", "password": "Ann Lee"}}, "User 'Ann Lee' is locked", id="a-form-field-with-a-space"),
+        pytest.param({"params": {"email": "ann@b.test", "token": "ann@b.test"}}, "User 'ann@b.test' is locked", id="a-parameter-that-is-escaped"),
+        pytest.param({"url": "https://a.test/ann%20lee?token=ann%20lee"}, "No page 'ann lee'", id="a-path-that-is-escaped"),
+        pytest.param({"json": {"username": "CORP/ann", "password": "CORP/ann"}}, "User 'CORP/ann' is locked", id="with-a-slash"),
+        pytest.param({"json": {"username": "CORP\\ann", "password": "CORP\\ann"}}, "User 'CORP\\ann' is locked", id="with-a-backslash"),
+        pytest.param({"json": {"order": 73519, "passcode": "73519"}}, "No order '73519'", id="a-number-as-well"),
+        pytest.param({"json": {"orders": [1, [73519]], "passcode": "73519"}}, "No order '73519'", id="a-number-in-a-list"),
+        pytest.param({"json": {"query": '{ user(name: "test") { id } }'}, "headers": {"X-Api-Key": "test"}}, "No user 'test'", id="in-a-query"),
+        pytest.param({"json": {"password": "admin"}, "headers": {"X-User": "admin"}}, "User 'admin' is locked", id="a-header-as-well"),
+        pytest.param({"url": "https://admin:admin@a.test/"}, "User 'admin' is locked", id="a-url-user-as-well"),
+        pytest.param(
+            {"content": pack_msgpack({"user": ["admin"], "password": "admin"}), "headers": {"content-type": "application/msgpack"}}, "User 'admin' is locked", id="in-msgpack"
+        ),
         pytest.param({"json": {"password": "password"}}, "Field 'password' is too short", id="the-name-of-its-field"),
         pytest.param({"data": {"password": "password"}}, "Field 'password' is too short", id="the-name-of-its-form-field"),
         # As a sentence that quotes a value the response names.
@@ -594,7 +684,7 @@ def test_text_of_another_charset_keeps_its_bytes():
     response = httpx.Response(400, request=request, content=b"caf\xe9 'hunter2xx'", headers={"content-type": "text/plain; charset=latin-1"})
     copy = copy_response(response, DEFAULT_REDACTION)
     assert copy.content == b"caf\xe9 '[REDACTED]'"
-    assert copy.changes == (("caf\udce9 'hunter2xx'", "caf\udce9 '[REDACTED]'"),)
+    assert copy.changes == (("caf\u00e9 'hunter2xx'", "caf\u00e9 '[REDACTED]'"),)
 
 
 @pytest.mark.parametrize(

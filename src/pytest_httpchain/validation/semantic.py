@@ -53,6 +53,7 @@ from pytest_httpchain.scoping import (
     extract_template_variables,
     extract_uncalled_builtins,
     fixture_names,
+    never_runs,
     own_variables_of_auth,
     raw_connections,
     rendered_response_steps,
@@ -400,15 +401,15 @@ def _shared_template_diagnostics(
         yield _stand_in_diagnostic(f"Scenario-level '{field}'", stand_ins, field, scope_note=note)
 
 
-def _running(scenario: Scenario, scopes: list[StageScopes]) -> Iterator[int]:
-    """The stages, by index, but those a mark or a true ``skip_if`` always
-    keeps from running, which send and save nothing."""
-    return (i for i, stage in enumerate(scenario.stages) if not scopes[i].never_called and stage.skip_if is not True)
+def _running(scenario: Scenario) -> Iterator[int]:
+    """The stages, by index, but those that never run, which send and save
+    nothing."""
+    return (i for i, stage in enumerate(scenario.stages) if not never_runs(scenario, stage))
 
 
-def _auth_senders(scenario: Scenario, scopes: list[StageScopes]) -> list[int]:
+def _auth_senders(scenario: Scenario) -> list[int]:
     """The stages that send the scenario's ``auth`` (`scoping.sends_scenario_auth`), by index."""
-    return [i for i in _running(scenario, scopes) if sends_scenario_auth(scenario, scenario.stages[i])]
+    return [i for i in _running(scenario) if sends_scenario_auth(scenario, scenario.stages[i])]
 
 
 def _listed(scenario: Scenario, stages: list[int]) -> str:
@@ -422,8 +423,8 @@ def _auth_variable_diagnostics(scenario: Scenario, scopes: list[StageScopes], na
     after one saved the name goes out with another login than it seems to. The
     carrier warns the same where this cannot see the name: a user function's
     save returns any."""
-    savers = [i for i in _running(scenario, scopes) if name in scopes[i].saves]
-    if senders := [i for i in _auth_senders(scenario, scopes) if any(saver < i for saver in savers)]:
+    savers = [i for i in _running(scenario) if name in scopes[i].saves]
+    if senders := [i for i in _auth_senders(scenario) if any(saver < i for saver in savers)]:
         savers = [i for i in savers if i < senders[-1]]
         save, send = "saves" if len(savers) == 1 else "save", "sends" if len(senders) == 1 else "send"
         yield diag(
@@ -440,7 +441,7 @@ def _auth_save_diagnostics(scenario: Scenario, scopes: list[StageScopes], name: 
     stages save: a stage that sends the auth (`_auth_senders`) before one has
     (004), most often the login itself, or after only stages that may skip
     (003). One finding each, however many stages send it."""
-    senders = _auth_senders(scenario, scopes)
+    senders = _auth_senders(scenario)
     early = [i for i in senders if name not in scopes[i].scenario_auth]
     unsure = [i for i in senders if name in scopes[i].skippable_saves]
     fallback = _builtin_fallback({name}, fails=_FAILS_SCENARIO_INIT)

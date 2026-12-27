@@ -367,6 +367,7 @@ def test_sentence_that_quotes_what_the_request_hides():
     assert found == Shown(f"'{R}' is not valid", True)
     assert view.expected("errors[0].message", "'p1-x' is too short", "'p1-x' is not valid", found) == f"'{R}' is too short"
     assert view.found("code", "BAD") == Shown("BAD", False)
+    assert view.expected("code", "Password 'p1-x' refused", "BAD", Shown("BAD", False)) == f"Password '{R}' refused"
     assert view.text() == json.dumps(body, separators=(",", ":")).replace("p1-x", R)
     assert _exception_text(f"got {body}", httpx.Response(400, json=body, request=request)) == f"got {body}".replace("p1-x", R)
 
@@ -374,6 +375,8 @@ def test_sentence_that_quotes_what_the_request_hides():
 def test_exception_text_that_quotes_the_password_of_a_basic_login():
     request = httpx.Request("GET", "https://x.test/", headers={"Authorization": httpx.BasicAuth("ann", "p1-x")._auth_header})
     assert _exception_text("'p1-x' of 'ann' is wrong", httpx.Response(401, request=request)) == f"'{R}' of 'ann' is wrong"
+    key = httpx.Request("GET", "https://x.test/", headers={"Authorization": httpx.BasicAuth("p1-x", "")._auth_header})
+    assert _exception_text("key &#39;p1-x&#39; is wrong", httpx.Response(401, request=key)) == f"key &#39;{R}&#39; is wrong"
 
 
 def test_expected_of_a_sentence_that_quotes_secrets_that_are_quotes():

@@ -1,4 +1,5 @@
 import base64
+import html
 import json
 import os
 import secrets
@@ -285,7 +286,7 @@ def refuse(kind: str):
     page (`page`) does."""
     sentence = f'"{(request.get_json(silent=True) or request.form)["password"]}" is not a valid choice.'
     if kind == "page":
-        return Response(f"<h1>Not saved</h1>\n<p>{sentence}</p>\n", content_type="text/html", status=HTTPStatus.BAD_REQUEST)
+        return Response(f"<h1>Not saved</h1>\n<p>{html.escape(sentence)}</p>\n", content_type="text/html", status=HTTPStatus.BAD_REQUEST)
     return {"password": [sentence]} if kind == "fields" else {"data": None, "errors": [{"message": sentence}]}, HTTPStatus.BAD_REQUEST
 
 

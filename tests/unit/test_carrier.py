@@ -4414,30 +4414,44 @@ class TestConnectionStages:
         ("given", "giver", "remedy"),
         [
             pytest.param(
+                # The name needs a fixture without it, and there is none.
                 GivenParameter(by_mark=True),
                 "a parametrize mark",
-                "Give the mark scope='class' to use its values there, or give its parameter another name",
+                "Give the mark scope='class' to use its values there",
                 id="mark",
             ),
-            # The fixture would be refused next, were only the name changed.
+            # The fixture would be refused next, were only the mark changed.
             pytest.param(
-                GivenParameter(by_mark=True, stands_for="function"),
+                GivenParameter(by_mark=True, fixture_scope="function"),
                 "a parametrize mark",
-                "Give the mark scope='class' to use its values there, or give its parameter another name and the fixture 'token' class scope or wider",
+                "Give the mark scope='class' to use its values there, or give its parameter another name. "
+                "The fixture 'token' is function-scoped too: a stage that gets its value from it needs it class-scoped or wider",
                 id="mark-in-place-of-a-narrow-fixture",
             ),
             pytest.param(
-                GivenParameter(by_mark=True, stands_for="session"),
+                GivenParameter(by_mark=True, fixture_scope="session"),
                 "a parametrize mark",
                 "Give the mark scope='class' to use its values there, or give its parameter another name",
                 id="mark-in-place-of-a-wide-fixture",
             ),
             # The parameter is the fixture's, under its name.
-            pytest.param(GivenParameter(by_mark=True, indirect=True), "a parametrize mark", "Give the mark scope='class' to use its values there", id="indirect-mark"),
+            pytest.param(
+                GivenParameter(by_mark=True, indirect=True, fixture_scope="session"),
+                "a parametrize mark",
+                "Give the mark scope='class' to use its values there",
+                id="indirect-mark",
+            ),
+            pytest.param(
+                GivenParameter(by_mark=True, indirect=True, fixture_scope="function"),
+                "a parametrize mark",
+                "Give the mark scope='class' to use its values there. "
+                "The fixture 'token' is function-scoped too: a stage that gets its value from it needs it class-scoped or wider",
+                id="indirect-mark-for-a-narrow-fixture",
+            ),
             pytest.param(
                 GivenParameter(by_mark=False),
                 "a pytest_generate_tests hook",
-                "Give its metafunc.parametrize() call scope='class' to use its values there, or give its parameter another name",
+                "Give its metafunc.parametrize() call scope='class' to use its values there",
                 id="hook",
             ),
         ],

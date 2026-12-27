@@ -24,14 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   body says that this is the password, so the report showed it. Now what the report hides of a request is
   hidden in its response too, where that has it in quotes or brackets, HTML and plain text included. A value
   the request shows elsewhere stays, such as a user name that is also the password. It holds for the report,
-  failure messages and, with `httpchain_har_redact`, HAR files:
+  the messages of failed checks and, with `httpchain_har_redact`, HAR files:
   [Secrets in Reports](https://aeresov.github.io/pytest-httpchain/getting-started/#secrets-in-reports).
-- The password of a Basic login is hidden where an exception from a user function quotes it.
+- The password of a Basic login, or its user name where it has no password, is hidden where an exception from
+  a user function quotes it.
 - Clearer messages where `client`, `auth` or a connection's `params` read a name that a `parametrize` sets for
   one stage at a time. Values from a `pytest_generate_tests` hook are said to be the hook's, not a
-  function-scoped fixture's. A mark's in place of a fixture that is function-scoped as well are told so at
-  once, where a second message said it after the first was dealt with. For an `indirect` mark the message no
-  longer suggests another name.
+  function-scoped fixture's. Where the name is a function-scoped fixture's as well, the message says so at
+  once: a second one did, after the first was dealt with. It suggests another name for the parameter only
+  where there is a fixture to take its place.
 
 ## [0.26.0] - 2026-12-27
 
