@@ -243,6 +243,17 @@ def test_pytester_where_the_libraries_cannot_be_imported(pytester):
     pytester.runpytest_subprocess().assert_outcomes(passed=1)
 
 
+@pytest.mark.parametrize("args", [(), ("-n", "1")], ids=["one-process", "xdist"])
+@pytest.mark.usefixtures("in_no_worker")
+def test_a_scenario_where_a_library_cannot_be_imported(pytester, project, args):
+    """An error of the file, which every report of the run has: were it one of
+    the start, xdist would replace its workers until none is left to say why."""
+    project(**{"jmespath.py": "raise ImportError('not to be had')"})
+    result = pytester.runpytest_subprocess(*args)
+    result.assert_outcomes(errors=1)
+    result.stdout.fnmatch_lines(["ERROR tests/test_inline.http.json - ImportError: not to be had"])
+
+
 def test_a_library_that_warns_as_it_is_imported(pytester, run_scenario):
     """``-W error`` is about the project's own code, and no reason to stop at
     what the plugin imports."""

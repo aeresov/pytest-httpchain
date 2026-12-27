@@ -95,6 +95,29 @@ def test_a_conftest_may_set_what_the_search_read(pytester, setting, kind, value)
     assert pytester.parseconfig().getini(setting) == value
 
 
+def test_a_plugin_may_set_what_the_search_read(pytester):
+    class Plugin:
+        def pytest_load_initial_conftests(self, parser):
+            parser.addini("testpaths", "a project default", type="args", default=["api"])
+
+    pytester.plugins.append(Plugin())
+    assert pytester.parseconfig().getini("testpaths") == ["api"]
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        pytest.param("pyproject.toml", '[tool.pytest]\nnorecursedirs = "build"', id="wrong-type"),
+        pytest.param("pytest.ini", "[pytest]\nnorecursedirs = john's", id="unpaired-quote"),
+    ],
+)
+def test_a_setting_the_search_cannot_read(pytester, name, text):
+    """pytest says so where it reads it: for a run that enters a directory."""
+    pytester.path.joinpath(name).write_text(text)
+    pytester.makepyfile("def test_a(): pass")
+    pytester.inline_run("test_a_setting_the_search_cannot_read.py").assertoutcome(passed=1)
+
+
 def test_the_arguments_count_once(pytester):
     """The search parses them too."""
     assert pytester.parseconfig("-v").get_verbosity() == 1
