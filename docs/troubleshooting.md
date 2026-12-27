@@ -387,7 +387,7 @@ such as its timeout (see [Writing an adapter](usage/connections.md#writing-an-ad
 ### Import Failures
 
 -   Verify the module path uses dot notation: `mypackage.module:function`
--   Ensure the module is importable (in `PYTHONPATH` or installed)
+-   `No module named ...` for a module that is there: name its directory in pytest's `pythonpath` setting. pytest does not add a scenario file's own directory, and `validate --deep` may find a module that `pytest` does not (see [Where the Module Is Found](usage/substitutions.md#where-the-module-is-found))
 -   Check for syntax errors in the module
 
 ### Function Signature Errors

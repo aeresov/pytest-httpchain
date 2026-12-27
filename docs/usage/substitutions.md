@@ -232,6 +232,34 @@ value; referencing it bare renders the function object itself:
 Each call is re-evaluated per use (a fresh `uuid()` every time). A function that
 returns a dict is accessed with subscript (`config()['environment']`).
 
+### Where the Module Is Found
+
+A `module:function`, here or anywhere else in a scenario, and the `adapter` of a
+[connection](connections.md) are imported as Python imports any module. pytest
+does not add a scenario file's directory to the places Python looks in, so name
+the directories your modules are in with pytest's
+[`pythonpath`](https://docs.pytest.org/en/stable/reference/reference.html#confval-pythonpath)
+setting, relative to the rootdir:
+
+```toml
+# pyproject.toml
+[tool.pytest.ini_options]
+pythonpath = ["tests"]
+```
+
+`"mymodule:next_sequence"` then finds `tests/mymodule.py`. Without the setting, it
+may be found in one run and not in another:
+
+-   `python -m pytest` looks in the current directory, `pytest` does not;
+-   by default, pytest adds the directory of each `conftest.py` and test module it
+    imports, so a module beside one is found until you delete that file, or make
+    the directory a package with an `__init__.py`.
+
+`validate --deep` looks in the current directory too, and does not read
+`pythonpath`. Give it the same directories with
+[`--syspath`](../cli.md#validate), else it may pass where `pytest` fails to
+import a module, or the other way round.
+
 ## Template Expressions
 
 Use `{{ expression }}` syntax in any request value. Expressions support Python syntax via simpleeval.
