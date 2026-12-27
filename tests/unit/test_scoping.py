@@ -1013,6 +1013,14 @@ def test_a_function_of_the_scenario_that_auth_calls(saved, expected):
     assert own_variables_of_auth(scenario) == expected
 
 
+@pytest.mark.parametrize(("last", "expected"), [({"vars": {"token": "dev"}}, {"token"}), ({"functions": {"token": "auth:get_token"}}, set())], ids=["variable", "function"])
+def test_the_last_substitution_of_a_name_that_auth_reads(last, expected):
+    """As one of a file that includes a shared one overrides that's."""
+    both = [{"functions": {"token": "auth:get_token"}}, {"vars": {"token": "shared"}}, last]
+    scenario = Scenario.model_validate({"stages": [LOGIN], "substitutions": both, "auth": {"bearer": "{{ token }}"}})
+    assert own_variables_of_auth(scenario) == expected
+
+
 def test_shared_context_holds_the_names_read_and_the_scenario_substitutions():
     """A fixture wins over a save, the latest save over an earlier one, and a
     name the field does not read is not there: called, it is the built-in."""

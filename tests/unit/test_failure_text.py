@@ -372,6 +372,19 @@ def test_sentence_that_quotes_what_the_request_hides():
     assert _exception_text(f"got {body}", httpx.Response(400, json=body, request=request)) == f"got {body}".replace("p1-x", R)
 
 
+@pytest.mark.parametrize(
+    "quoted",
+    ["https://b.test/in?a[b]=\u00e9&token={}", "https://b.test/in?a[b]=%C3%A9&token={}", "/in?a[b]=\u00e9&token={}", "https://ann:{}@b.test/in?a[b]=\u00e9&token={}#top"],
+    ids=["read", "without-login-and-fragment", "path", "as-written"],
+)
+def test_exception_text_that_quotes_the_url_of_the_request(quoted):
+    """As the server has it, or as the scenario does."""
+    request = httpx.Request("GET", "https://ann:p1-x@b.test/in?a[b]=\u00e9&token=t-1#top")
+    text = f"no page {quoted} here"
+    values = ("p1-x", "t-1") if quoted.count("{}") == 2 else ("t-1",)
+    assert _exception_text(text.format(*values), httpx.Response(404, request=request)) == text.format(*[R] * len(values))
+
+
 def test_exception_text_that_quotes_the_password_of_a_basic_login():
     request = httpx.Request("GET", "https://x.test/", headers={"Authorization": httpx.BasicAuth("ann", "p1-x")._auth_header})
     assert _exception_text("'p1-x' of 'ann' is wrong", httpx.Response(401, request=request)) == f"'{R}' of 'ann' is wrong"

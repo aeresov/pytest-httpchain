@@ -444,7 +444,10 @@ def own_variables_of_auth(scenario: Scenario) -> frozenset[str]:
     while the templates of the stages after it read what it saved. A function
     counts only where a stage saves one under its name: a call in ``auth`` does
     not mean data."""
-    functions = _function_substitution_names(scenario.substitutions).difference(*(_saved_functions(stage) for stage in scenario.stages))
+    functions: set[str] = set()
+    for substitution in scenario.substitutions:  # the last one of a name wins
+        functions = (functions - substitution_names([substitution])) | _function_substitution_names([substitution])
+    functions = functions.difference(*(_saved_functions(stage) for stage in scenario.stages))
     return frozenset((_shared_names(scenario, "auth") & substitution_names(scenario.substitutions)).difference(functions, scenario.fixtures))
 
 
