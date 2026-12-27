@@ -439,10 +439,19 @@ def shared_reads(scenario: Scenario, field: SharedField) -> frozenset[str]:
 
 
 def own_variables_of_auth(scenario: Scenario) -> frozenset[str]:
-    """The names the scenario's ``auth`` reads from the scenario's
-    substitutions. A stage that saves one changes nothing of the login, while
-    the templates of the stages after it read what it saved."""
-    return frozenset((_shared_names(scenario, "auth") & substitution_names(scenario.substitutions)).difference(scenario.fixtures))
+    """The variables of the scenario's substitutions that its ``auth`` reads.
+    A stage that saves one changes nothing of the login, while the templates of
+    the stages after it read what it saved. A function is none: what a stage
+    saves is data, which no call in ``auth`` can mean."""
+    variables = substitution_names([substitution for substitution in scenario.substitutions if isinstance(substitution, VarsSubstitution)])
+    return frozenset((_shared_names(scenario, "auth") & variables).difference(scenario.fixtures))
+
+
+def never_runs(scenario: Scenario, stage: Stage) -> bool:
+    """Whether a mark, or a ``skip_if`` that is true as it stands, always
+    keeps ``stage`` from running."""
+    cause = marks_skip_cause([*stage.marks, *scenario.marks])
+    return stage.skip_if is True or (cause is not None and cause.never_called)
 
 
 def sends_scenario_auth(scenario: Scenario, stage: Stage) -> bool:

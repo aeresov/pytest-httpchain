@@ -347,14 +347,15 @@ def a_key_as_the_login(*marks: str) -> dict[str, Any]:
 
 
 def test_a_login_with_the_values_of_a_mark(run_scenario):
-    """There may be no fixture of that name, so none to widen: the message says
-    what the mark needs, and that does it."""
+    """There may be no fixture of that name, so none to widen, nor to take its
+    place: the message says what the mark needs, and that does it."""
     result = run_scenario(a_key_as_the_login("parametrize('key', ['a', 'b'])"))
     assert (
         "'auth' reads 'key', which a parametrize mark sets for one stage at a time, while 'auth' is resolved once for all the scenario's stages. "
-        "Give the mark scope='class' to use its values there, or give its parameter another name"
+        "Give the mark scope='class' to use its values there"
     ) in result.stdout.str()
     assert "function-scoped" not in result.stdout.str()
+    assert "another name" not in result.stdout.str()
 
     run_scenario(a_key_as_the_login("parametrize('key', ['a', 'b'], scope='class')")).assert_outcomes(passed=4)
 
@@ -369,8 +370,9 @@ def test_a_login_with_the_values_of_a_hook(run_scenario, own_fixtures):
     result = run_scenario(a_key_as_the_login(), args=own_fixtures(hook.format(scope="")))
     assert (
         "'auth' reads 'key', which a pytest_generate_tests hook sets for one stage at a time, while 'auth' is resolved once for all the scenario's stages. "
-        "Give its metafunc.parametrize() call scope='class' to use its values there, or give its parameter another name"
+        "Give its metafunc.parametrize() call scope='class' to use its values there"
     ) in result.stdout.str()
+    assert "another name" not in result.stdout.str()
 
     run_scenario(a_key_as_the_login(), args=own_fixtures(hook.format(scope=", scope='class'"))).assert_outcomes(passed=4)
 
@@ -384,12 +386,31 @@ def test_a_mark_in_place_of_a_fixture_too_narrow(run_scenario, own_fixtures):
             return "fixture's"
         """
     result = run_scenario(a_key_as_the_login("parametrize('key', ['a', 'b'])"), args=own_fixtures(key.format(scope="")))
-    assert "or give its parameter another name and the fixture 'key' class scope or wider" in result.stdout.str()
+    assert (
+        "or give its parameter another name. The fixture 'key' is function-scoped too: a stage that gets its value from it needs it class-scoped or wider"
+    ) in result.stdout.str()
 
     both = a_key_as_the_login("parametrize('letter', ['a', 'b'])")
     for each in both["stages"]:
         each["fixtures"].append("letter")
     run_scenario(both, args=own_fixtures(key.format(scope="(scope='session')"))).assert_outcomes(passed=4)
+
+
+@pytest.mark.parametrize("indirect", [False, True])
+def test_a_mark_on_one_stage_in_place_of_a_fixture_too_narrow(run_scenario, own_fixtures, indirect):
+    """The other stages have the fixture itself, whatever the mark's scope."""
+    key = """
+        @pytest.fixture{scope}
+        def key(request):
+            return getattr(request, "param", "fixture's")
+        """
+    scenario = a_key_as_the_login()
+    scenario["stages"][0]["marks"] = [f"parametrize('key', ['a', 'b'], indirect={indirect})"]
+    result = run_scenario(scenario, args=own_fixtures(key.format(scope="")))
+    assert "The fixture 'key' is function-scoped too: a stage that gets its value from it needs it class-scoped or wider" in result.stdout.str()
+
+    scenario["stages"][0]["marks"] = [f"parametrize('key', ['a', 'b'], indirect={indirect}, scope='class')"]
+    run_scenario(scenario, args=own_fixtures(key.format(scope="(scope='class')"))).assert_outcomes(passed=3)
 
 
 def test_the_values_of_a_mark_for_a_fixture(run_scenario, own_fixtures):
@@ -456,6 +477,9 @@ def test_the_auth_keeps_a_variable_nobody_sends(pytester, run_scenario):
     last = at("last", "/headers", response=[*received(Authorization="Bearer old"), {"save": {"user_functions": ["sessions:log_in"]}}])
     public = at("public", request={"url": "/ok", "auth": False})
     run_scenario(sharing_a_login(last, public, substitutions=[{"vars": {"token": "old"}}])).assert_outcomes(passed=2, warnings=0)
+    # Nor by a stage that never runs.
+    never = [sends("marked", "", marks=["skip(reason='later')"]), sends("switched-off", "", skip_if=True)]
+    run_scenario(sharing_a_login(last, *never, public, substitutions=[{"vars": {"token": "old"}}])).assert_outcomes(passed=2, skipped=2, warnings=0)
 
 
 def test_a_variable_the_auth_keeps_under_an_error_filter(pytester, run_scenario):

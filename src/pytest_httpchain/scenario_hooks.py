@@ -483,7 +483,7 @@ def _given_parameters(item: pytest.Item) -> dict[str, GivenParameter]:
     or the scenario's, or from a ``pytest_generate_tests`` hook. A fixture's
     own ``params`` are none of them, though pytest's callspec does not tell
     them apart. Nor is it public which fixture a name is: where pytest keeps
-    that elsewhere, `GivenParameter.stands_for` is not known."""
+    that elsewhere, `GivenParameter.fixture_scope` is not known."""
     marked: set[str] = set()
     for mark in item.iter_markers("parametrize"):
         argnames = mark.args[0] if mark.args else mark.kwargs["argnames"]
@@ -497,7 +497,7 @@ def _given_parameters(item: pytest.Item) -> dict[str, GivenParameter]:
         # Of a value given in its place pytest has a definition too.
         fixture = _visible_fixture(item, name)
         indirect = fixture is not None and any(definition is fixture for definition in definitions)
-        given[name] = GivenParameter(name in marked, indirect, None if fixture is None or indirect else str(fixture.scope))
+        given[name] = GivenParameter(name in marked, indirect, None if fixture is None else str(fixture.scope))
     return given
 
 

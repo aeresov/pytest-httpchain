@@ -85,6 +85,7 @@ from pytest_httpchain.scoping import (
     connection_step_context,
     extract_template_variables,
     iteration_context,
+    never_runs,
     response_step_context,
     saved_in_response,
     saved_in_stage,
@@ -603,8 +604,9 @@ class GivenParameter:
     by_mark: bool
     # The value goes to the fixture of that name, which makes its own of it.
     indirect: bool = False
-    # The scope of the fixture whose place it takes, if there is one.
-    stands_for: str | None = None
+    # The scope of the fixture of that name, whose place it takes or which it
+    # goes to, if there is one.
+    fixture_scope: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1317,10 +1319,13 @@ class Carrier:
             return
         if (given := cls.given_parameters.get(name)) is not None:
             giver, call = ("a parametrize mark", "the mark") if given.by_mark else ("a pytest_generate_tests hook", "its metafunc.parametrize() call")
-            rename = "" if given.indirect else ", or give its parameter another name"
-            if given.stands_for == "function":
-                rename += f" and the fixture '{name}' class scope or wider"
-            raise StageExecutionError(f"{reader} '{name}', which {giver} sets for one stage at a time, while {outlives}. Give {call} scope='class' to use its values there{rename}")
+            remedy = f"Give {call} scope='class' to use its values there"
+            # Without it, the name is the fixture's.
+            if given.fixture_scope is not None and not given.indirect:
+                remedy += ", or give its parameter another name"
+            if given.fixture_scope == "function":
+                remedy += f". The fixture '{name}' is function-scoped too: a stage that gets its value from it needs it class-scoped or wider"
+            raise StageExecutionError(f"{reader} '{name}', which {giver} sets for one stage at a time, while {outlives}. {remedy}")
         raise StageExecutionError(f"{reader} fixture '{name}', which is function-scoped: {outlives}, {widen}")
 
     @classmethod
@@ -1643,7 +1648,7 @@ class Carrier:
         if not names or scenario is None:
             return
         _, *later = itertools.dropwhile(lambda other: other is not stage, scenario.stages)
-        if not any(sends_scenario_auth(scenario, other) for other in later):
+        if not any(sends_scenario_auth(scenario, other) and not never_runs(scenario, other) for other in later):
             return
         try:
             warnings.warn(

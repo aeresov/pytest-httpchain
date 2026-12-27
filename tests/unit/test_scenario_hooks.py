@@ -82,8 +82,8 @@ class TestGivenParameters:
         definitions = {"a": [stand_in, real], "b": [], "c": None, "e": [real]}
         manager = SimpleNamespace(getfixturedefs=lambda name, node: definitions.get(name))
         given = _given_parameters(self._item({"a": stand_in, "e": real}, session=SimpleNamespace(_fixturemanager=manager)))
-        assert given["a"] == GivenParameter(by_mark=True, indirect=False, stands_for="function")
-        assert given["e"] == GivenParameter(by_mark=True, indirect=True)
+        assert given["a"] == GivenParameter(by_mark=True, indirect=False, fixture_scope="function")
+        assert given["e"] == GivenParameter(by_mark=True, indirect=True, fixture_scope="function")
         assert {given[name] for name in "bcd"} == {GivenParameter(by_mark=True)}
 
     @pytest.mark.parametrize(
