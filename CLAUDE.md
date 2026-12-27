@@ -22,9 +22,9 @@ uv run pytest tests/unit/test_foo.py::test_specific -v
 # share out what is left (`--dist=worksteal`).
 uv run pytest -n auto
 
-# Faster feedback loop while iterating. The unit suite alone is ~5,500 tests in
-# ~45 seconds; `-m "not slow"` then drops the subprocess-spawning and
-# sleep-bound integration tests (48 of the ~340).
+# Faster feedback loop while iterating. The unit suite alone is ~7,000 tests in
+# about a minute; `-m "not slow"` then drops the subprocess-spawning and
+# sleep-bound integration tests (~80 of the ~580).
 # Both are for iterating only — run the whole suite before pushing.
 uv run pytest tests/unit
 uv run pytest -m "not slow"
@@ -59,7 +59,7 @@ uv run pytest-httpchain validate --deep --syspath tests/integration/examples tes
 # Use `coverage run -m pytest` (NOT `pytest --cov`, which is not installed): the
 # plugin is imported via its pytest11 entry point before a pytest plugin could start
 # recording, so `--cov` would count as missed the module-level lines of what loads
-# as pytest starts (plugin.py, scenario_files.py, adapter.py, constants.py, errors.py). CI uses this form.
+# as pytest starts (plugin.py, scenario_files.py, redaction.py, adapter.py, constants.py, errors.py). CI uses this form.
 # `parallel` + `patch=subprocess` measure pytester subprocesses too and write
 # pid-suffixed data files — always `combine` before `report`.
 # Run the WHOLE suite: `fail_under = 96` applies to every `coverage report`, and

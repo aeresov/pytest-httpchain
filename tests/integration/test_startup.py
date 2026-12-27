@@ -40,6 +40,45 @@ def test_a_run_without_scenarios_loads_no_machinery(pytester, args):
     assert result.ret == pytest.ExitCode.OK
 
 
+def test_a_request_of_a_run_without_scenarios_imports_nothing(pytester):
+    """httpx logs it at INFO, and the plugin redacts what is logged: in the
+    middle of a test, which may have replaced ``open``."""
+    pytester.makeini("[pytest]\nlog_level = INFO")
+    pytester.makepyfile(
+        """
+        import httpx
+        from unittest import mock
+
+        def test_download(caplog):
+            client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200)))
+            with mock.patch("builtins.open", mock.mock_open()) as opened:
+                client.get("http://x.test/?token=hidden")
+            opened.assert_not_called()
+            assert "token=[REDACTED]" in caplog.text
+        """
+    )
+    pytester.runpytest_subprocess().assert_outcomes(passed=1)
+
+
+def test_the_libraries_are_loaded_ahead_of_other_plugins_start(pytester, monkeypatch):
+    """pytest-cov would measure the import, and take longer. Of two plugins
+    that want to be first, pytest calls the one registered last."""
+    write_scenario(pytester.path, {"stages": [SKIPPED]})
+    pytester.makepyfile(
+        eager=f"""
+        import pytest
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_load_initial_conftests():
+            {LOADED}
+            assert len(loaded) == {len(MACHINERY)}
+        """
+    )
+    pytester.syspathinsert()
+    monkeypatch.setenv("PYTEST_PLUGINS", "eager")
+    pytester.runpytest_subprocess().assert_outcomes(skipped=1)
+
+
 @pytest.fixture
 def in_no_worker(monkeypatch):
     """A controller started by a worker of this suite's own run would take

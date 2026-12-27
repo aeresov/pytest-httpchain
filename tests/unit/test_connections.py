@@ -19,7 +19,7 @@ from unittest.mock import Mock
 import pytest
 
 import pytest_httpchain.connections as connections_module
-from pytest_httpchain import ProtocolAdapter
+from pytest_httpchain import ProtocolAdapter, connections
 from pytest_httpchain.adapter import ADAPTER_METHODS
 from pytest_httpchain.connections import (
     DEBUG_INFO_LIMIT,
@@ -296,6 +296,7 @@ def test_adapter_methods_name_the_arguments_the_plugin_passes():
     assert ADAPTER_METHODS == {"connect": ("timeout",), "send": ("message",), "receive": ("timeout",), "close": ()}
     assert all(callable(getattr(ProtocolAdapter, name)) for name in ADAPTER_METHODS)
     assert not hasattr(ProtocolAdapter, "debug_info")
+    assert connections.ProtocolAdapter is ProtocolAdapter  # Where it was in 0.25.0.
 
 
 class TestOpen:

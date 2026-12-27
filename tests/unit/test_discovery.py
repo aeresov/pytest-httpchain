@@ -1,10 +1,9 @@
-"""Unit tests for validation/discovery.py: the files a directory given to
-`validate` stands for (`find_scenario_files`), the suffix they are named by
-when `--suffix` is not given (`configured_suffix`), and the depth references
-are held to when `--ref-parent-traversal-depth` is not (`configured_depth`),
-both read from the configuration files the installed pytest reads, as it reads
-them. That they agree with a real pytest run is pinned in
-tests/integration/test_validate_directories.py."""
+"""Unit tests for validation/discovery.py: the suffix scenario files are named
+by when `validate` gets no `--suffix` (`configured_suffix`), and the depth
+references are held to when it gets no `--ref-parent-traversal-depth`
+(`configured_depth`), both read from the configuration files the installed
+pytest reads, as it reads them. That they agree with a real pytest run is
+pinned in tests/integration/test_validate_directories.py."""
 
 import itertools
 import json
@@ -14,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from pytest_httpchain.validation import DiscoveryError, configured_depth, configured_suffix, discovery, find_scenario_files
+from pytest_httpchain.validation import DiscoveryError, configured_depth, configured_suffix, discovery
 from pytest_httpchain.validation.discovery import pytest_rootdir
 
 symlinks = pytest.mark.skipif(sys.platform == "win32", reason="creating a symlink takes a privilege a Windows runner may not have")
@@ -25,10 +24,6 @@ def _touch(root: Path, *names: str) -> None:
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("{}")
-
-
-def _found(directory: Path, suffix: str = "http") -> list[str]:
-    return [path.relative_to(directory).as_posix() for path in find_scenario_files(directory, suffix)]
 
 
 def _re(path: Path) -> str:

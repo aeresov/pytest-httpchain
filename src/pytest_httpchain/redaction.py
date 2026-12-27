@@ -32,6 +32,7 @@ from urllib.parse import unquote_plus
 from pytest_httpchain.constants import DEFAULT_REDACT_HEADERS, DEFAULT_REDACT_MESSAGE_KEYS, DEFAULT_REDACT_QUERY_PARAMS
 
 if TYPE_CHECKING:
+    # This module is imported as every pytest run starts (`plugin`).
     import httpx
 
 REDACTED = "[REDACTED]"
