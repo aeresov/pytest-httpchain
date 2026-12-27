@@ -64,12 +64,16 @@ _LEAKS = named(
     ("json_patch", "/echo/json", {"json": [{"op": "replace", "path": "/users/ann/password", "value": "s3cret-pass"}]}, _WRONG_STATUS),
     # A server's refusal, which repeats the password by a name of its own and in a sentence.
     ("rejected", "/echo/json", {"json": _REFUSAL}, [{"verify": {"jmespath": {"received.message": "Welcome"}}}]),
+    # One in a sentence alone: what it quotes, only the request tells.
+    ("refused_field", "/refuse/fields", {"json": _LOGIN}, [{"verify": {"jmespath": {"password[0]": "Welcome"}}}]),
+    ("refused_form", "/refuse/errors", {"form": _LOGIN}, [{"verify": {"jmespath": {"errors[0].message": "Welcome"}}}]),
+    ("refused_page", "/refuse/page", {"json": _LOGIN}, [{"verify": {"body": {"not_contains": ["s3cret-pass"]}}}]),
     ("graphql", "/graphql", {"graphql": _LOGIN_MUTATION}, _WRONG_STATUS),
     ("jmespath", "/echo/json", {"json": _LOGIN}, [{"verify": {"jmespath": {"received.access_token": "s3cret-expected"}}}]),
     ("not_contains", "/echo/json", {"json": _LOGIN}, [{"verify": {"body": {"not_contains": ["s3cret-token"]}}}]),
     ("schema", "/echo/json", {"json": _LOGIN}, [{"verify": {"body": {"schema": _WRONG_TYPE}}}]),
 )
-_QUOTED_BY_THE_CHECK = ("rejected", "jmespath", "not_contains", "schema")
+_QUOTED_BY_THE_CHECK = ("rejected", "refused_field", "refused_form", "refused_page", "jmespath", "not_contains", "schema")
 
 
 @pytest.mark.parametrize(("name", "path", "body", "response"), _LEAKS)

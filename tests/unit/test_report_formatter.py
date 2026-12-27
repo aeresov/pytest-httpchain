@@ -630,6 +630,21 @@ def test_bodies_hide_secrets(content_type, content):
             assert "s3cret" in section
 
 
+def test_response_that_quotes_what_the_request_hides():
+    """By no name of its own, which only the request can tell."""
+    request = httpx.Request("POST", "https://x.test/login", json=_LOGIN)
+    refusal = {"errors": [{"message": "Login failed: 's3cret' is not valid"}]}
+    for body in (
+        {"json": refusal},
+        {"text": json.dumps(refusal)},
+        {"html": "<p>'s3cret' is not valid</p>"},
+        {"content": pack_msgpack(refusal), "headers": {"content-type": "application/msgpack"}},
+    ):
+        response = httpx.Response(400, request=request, **body)
+        assert "'[REDACTED]' is not valid" in format_response(response)
+        assert "'s3cret' is not valid" in format_response(response, NO_REDACTION)
+
+
 def test_response_codec_decides_what_is_read():
     """A mislabelled body is read as the stage's checks read it."""
     response = httpx.Response(

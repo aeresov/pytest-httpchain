@@ -158,7 +158,9 @@ Each field of a body is judged by its own name, at any depth:
 | `{"access": "eyJ....eyJ....sig"}` | hidden: the whole string is a JWT |
 | `{"reset_url": "https://a.test/r?token=t&page=2"}` | `https://a.test/r?token=[REDACTED]&page=2` |
 
-That holds for JSON, whatever its `Content-Type`, a GraphQL request's `variables`, MessagePack, forms and multipart parts (but one part is not searched for the value of another). Any other body is shown as sent. Hiding a value changes nothing around it, and a body with nothing to hide prints as it would without these rules (an `application/json` one indented).
+That holds for JSON, whatever its `Content-Type`, a GraphQL request's `variables`, MessagePack, forms and multipart parts (but one part is not searched for the value of another). Any other body is shown as sent, but for what a response quotes of its request. Hiding a value changes nothing around it, and a body with nothing to hide prints as it would without these rules (an `application/json` one indented).
+
+Many servers name the value they refuse nowhere but in a sentence: Django REST framework answers `{"password": ["\"p1-x\" is not a valid choice."]}`, and a GraphQL server `{"errors": [{"message": "..."}]}`. So what the report hides of a request is hidden in its response too, where a string of a body, or the text of a page, has it in quotes or brackets: a value of the request's body or URL and a header, from 4 characters on, a token without the `Bearer` before it, the password of a Basic login, and a cookie's value from 12 characters on. For a followed redirect, that is each request that led to the response. A value the same request shows elsewhere is shown: to `{"username": "admin", "password": "admin"}`, the answer `User 'admin' is locked` keeps the name.
 
 A name says that its value is one, and no more, when it is `value`, `input`, `{{ value }}`, `{{ compared_value }}`, or `value` after one of these words: `attempted`, `attribute`, `bad`, `compared`, `comparison`, `current`, `dupe`, `field`, `invalid`, `new`, `old`, `original`, `param`, `parameter`, `previous`, `property`, `raw`, `rejected`, `string`, `submitted` (`old_value`, `old-value` and `oldValue` alike). Another name that holds a secret in your API goes into `httpchain_redact_message_keys`.
 
@@ -170,12 +172,12 @@ A [connection stage](usage/connections.md#reports)'s messages follow the same na
 
 A name that is too vague to guess is not hidden: `key`, `code`, `pin`, `tokens`, `session_id`, `cvv`, `SecretString`. Add those that are secret in your API to `httpchain_redact_message_keys`. These also show:
 
--   an XML or HTML body, JSON that is malformed or cut off, an event stream, and JSON sent line by line;
+-   an XML or HTML body, JSON that is malformed or cut off, an event stream, and JSON sent line by line, but for what one quotes of its request;
 -   a password typed into a GraphQL query (pass it in `variables`), and JSON held in a JSON string or in a multipart field;
 -   a secret one level below its name, under a name of its own: DynamoDB's `{"password": {"S": "p1"}}`;
 -   the `value` of a form's nested name, whatever the names beside it say: `variables[][key]=DB_PASSWORD&variables[][value]=p1`;
 -   the rejected value of a pydantic field that takes several types, whose `loc` ends in the type tried: `{"loc": ["body", "password", "int"], "input": "p1"}`;
--   a rejected value that only a sentence repeats, with no `value` beside it, as the errors of GraphQL servers and Django REST framework do: `{"password": ["\"p1\" is not a valid choice."]}`; and one that a sentence repeats without quotes, or that has fewer than 4 characters;
+-   a secret that a response repeats in a sentence without quotes or brackets, that has fewer than 4 characters, or that only an earlier stage sent; and one of the request's that the response has whole under a harmless name: `{"received": "p1-x"}`;
 -   one under a name that says nothing of a value: `data` in ajv's errors (with its `verbose` option), `received` in zod 3's, `instance` in Python jsonschema's;
 -   a `value` that no name says what it is, as in ASP.NET Core's `ModelState.Values` and the issues inside a Valibot union's, or that a member of another name describes (`columnName`, `label`);
 -   a token in a URL's path, in free text, or in a URL that any other header holds, such as `Link` or `X-Callback-Url`: add that header to `httpchain_redact_headers`, beside the default names;
@@ -191,7 +193,7 @@ Some harmless things are hidden:
 
 -   a reason that is plain text under a secret name outside `errors`, such as Spring's `{"password": "size must be between 8 and 64"}`;
 -   a count or a setting beside such a name, or the path of a page or an endpoint that ends in one: `{"field": "password", "rule": "min", "value": 8}`, `{"path": "/oauth/token", "value": 523}`;
--   a word in quotes or brackets that equals a value hidden this way. Where the password a server refuses is `password`, its `"password" is too short` reads `"[REDACTED]" is too short`.
+-   a word in quotes or brackets that equals a value hidden this way, or one the request hides. Where the body gives the password it refuses, and that is `password`, its `"password" is too short` reads `"[REDACTED]" is too short`.
 
 An entry with the whole name shows it (`!password`, `!token`, `!reset-password` for `/account/reset-password`), and every other value of that name with it. For a word in quotes, that is the name of the value it equals.
 

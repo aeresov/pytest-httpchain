@@ -32,6 +32,8 @@ from pytest_httpchain.body_redaction import (
     ByStart,
     Repeated,
     copy_body,
+    copy_response,
+    header_secrets,
     in_quotes,
     redacted_value,
     represented,
@@ -357,7 +359,7 @@ class BodyView:
     @functools.cached_property
     def _body_copy(self) -> BodyCopy:
         assert self._response is not None
-        return copy_body(self._response.content, self._content_type, self._redaction, self._codec)
+        return copy_response(self._response, self._redaction, self._codec)
 
     @property
     def _content_type(self) -> str:
@@ -496,15 +498,8 @@ class BodyView:
                 values.form(value, shown)
                 continue
             values.value(value, shown)
-            # And what a function takes out of it. A short cookie is left:
-            # many a one is a plain word (``theme=dark``), which hiding would
-            # take out of any text that quotes it.
-            if name in ("cookie", "set-cookie"):
-                for pair in value.split(";") if name == "cookie" else [value.partition(";")[0]]:
-                    if len(cookie := pair.partition("=")[2].strip()) >= _MIN_BARE:
-                        values.value(cookie)
-            else:
-                values.value(value.partition(" ")[2])  # after ``Bearer``
+            for secret in header_secrets(name, value, self._redaction):
+                values.value(secret)
 
     def _search_request(self, request: httpx.Request, search: _Search) -> None:
         content, content_type = request_content(request), request.headers.get("content-type", "")

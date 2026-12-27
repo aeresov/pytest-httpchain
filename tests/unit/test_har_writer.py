@@ -354,6 +354,13 @@ class TestRedaction:
             assert unpack_msgpack(base64.b64decode(shown["text"])) == {"access_token": "[REDACTED]"}
         assert (shown["size"], har_response["bodySize"]) == (len(content), len(content))
 
+    @pytest.mark.parametrize(("redaction", "shown"), [(DEFAULT_REDACTION, "[REDACTED]"), (NO_REDACTION, "s-secret")], ids=["redacted", "as-sent"])
+    def test_response_that_quotes_what_the_request_hides(self, redaction, shown):
+        request = httpx.Request("POST", "https://x.test/", json={"password": "s-secret"})
+        response = httpx.Response(400, json={"detail": "'s-secret' is too short"}, request=request)
+        content = request_response_to_har_entry(request, response, redaction=redaction)["response"]["content"]
+        assert (content["text"], content["size"]) == (f"""{{"detail":"'{shown}' is too short"}}""", len(response.content))
+
 
 _LONG_PREFIX = "tests/test_mod.http.json::mod::test_stage[" + "x" * 500
 

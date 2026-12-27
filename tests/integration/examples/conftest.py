@@ -278,6 +278,17 @@ def graphql():
         return {"data": None, "errors": [{"message": "Unknown query"}]}, HTTPStatus.OK
 
 
+@app.post("/refuse/<kind>")
+def refuse(kind: str):
+    """Refuse the password sent in a sentence alone, which names it nowhere:
+    as Django REST framework (`fields`), a GraphQL server (`errors`) or a web
+    page (`page`) does."""
+    sentence = f'"{(request.get_json(silent=True) or request.form)["password"]}" is not a valid choice.'
+    if kind == "page":
+        return Response(f"<h1>Not saved</h1>\n<p>{sentence}</p>\n", content_type="text/html", status=HTTPStatus.BAD_REQUEST)
+    return {"password": [sentence]} if kind == "fields" else {"data": None, "errors": [{"message": sentence}]}, HTTPStatus.BAD_REQUEST
+
+
 # ============ User Endpoints (for save/foreach tests) ============
 
 

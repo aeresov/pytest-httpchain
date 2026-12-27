@@ -3,8 +3,8 @@ connection stage's exchange (`format_connection_exchange`).
 
 Headers, URLs, bodies and a connection's messages are shown through a
 `Redaction`, which defaults to the ``httpchain_redact_*`` ini defaults: a body
-as its redacted copy (`body_redaction.copy_body`), which is the body itself
-where nothing is hidden, and a message as `Redaction.message` shows it. A size
+as its redacted copy (`body_redaction`), which is the body itself where nothing
+is hidden, and a message as `Redaction.message` shows it. A size
 is always that of what was sent.
 """
 
@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 
-from pytest_httpchain.body_redaction import Multipart, MultipartPart, copy_body, split_multipart
+from pytest_httpchain.body_redaction import Multipart, MultipartPart, copy_body, copy_response, split_multipart
 from pytest_httpchain.connections import LATE_WINDOW, Arrival, ConnectionExchange, count, dumped_match
 from pytest_httpchain.redaction import DEFAULT_REDACTION, REDACTED, Redaction
 from pytest_httpchain.utils import JSON_PARSE_ERRORS, request_content, response_text
@@ -153,7 +153,7 @@ def format_response(response: httpx.Response, redaction: Redaction = DEFAULT_RED
         if not is_msgpack and not _is_textual_content_type(content_type):
             body = _binary(len(response.content))
         else:
-            shown = copy_body(response.content, content_type, redaction, codec).content
+            shown = copy_response(response, redaction, codec).content
             if is_msgpack:
                 body = _msgpack_body(shown, len(response.content))
             else:
