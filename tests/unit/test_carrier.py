@@ -41,6 +41,7 @@ import pytest_httpchain.rendering as rendering_module
 import pytest_httpchain.templates.substitution as substitution_module
 from pytest_httpchain.carrier import (
     Carrier,
+    GivenParameter,
     IterationResult,
     StageEntry,
     _context_dump,
@@ -4406,16 +4407,52 @@ class TestConnectionStages:
             "the connection outlives the stage that opens it, so a fixture its params read must be class-scoped or wider"
         )
         carrier, scenario = self._carrier([{"name": "open", "connection": {"name": "dev", "open": True}}], fixtures=["token"], params={"peer": "carrier", "token": "{{ token }}"})
-        carrier.fixture_scopes, carrier.marked_parameters = {"token": "function"}, {"token"}
-        [outcome] = self._run(carrier, scenario, {"token": "t"})
-        assert outcome == (
-            "failed: Stage 'open': connection 'dev' params read 'token', which a parametrize mark sets for one stage at a time, "
-            "while the connection outlives the stage that opens it. "
-            "Give the mark scope='class' to use its values there, or give its parameter another name"
-        )
-        carrier, scenario = self._carrier([{"name": "open", "connection": {"name": "dev", "open": True}}], fixtures=["token"], params={"peer": "carrier", "token": "{{ token }}"})
         carrier.fixture_scopes = {"token": "class"}
         assert self._run(carrier, scenario, {"token": "t"}) == ["passed"]
+
+    @pytest.mark.parametrize(
+        ("given", "giver", "remedy"),
+        [
+            pytest.param(
+                GivenParameter(by_mark=True),
+                "a parametrize mark",
+                "Give the mark scope='class' to use its values there, or give its parameter another name",
+                id="mark",
+            ),
+            # The fixture would be refused next, were only the name changed.
+            pytest.param(
+                GivenParameter(by_mark=True, stands_for="function"),
+                "a parametrize mark",
+                "Give the mark scope='class' to use its values there, or give its parameter another name and the fixture 'token' class scope or wider",
+                id="mark-in-place-of-a-narrow-fixture",
+            ),
+            pytest.param(
+                GivenParameter(by_mark=True, stands_for="session"),
+                "a parametrize mark",
+                "Give the mark scope='class' to use its values there, or give its parameter another name",
+                id="mark-in-place-of-a-wide-fixture",
+            ),
+            # The parameter is the fixture's, under its name.
+            pytest.param(GivenParameter(by_mark=True, indirect=True), "a parametrize mark", "Give the mark scope='class' to use its values there", id="indirect-mark"),
+            pytest.param(
+                GivenParameter(by_mark=False),
+                "a pytest_generate_tests hook",
+                "Give its metafunc.parametrize() call scope='class' to use its values there, or give its parameter another name",
+                id="hook",
+            ),
+        ],
+    )
+    def test_params_refuse_a_parameter_for_one_stage(self, given, giver, remedy):
+        from tests.unit import connections_test_helpers as helpers
+
+        helpers.peer("carrier")
+        carrier, scenario = self._carrier([{"name": "open", "connection": {"name": "dev", "open": True}}], fixtures=["token"], params={"peer": "carrier", "token": "{{ token }}"})
+        carrier.fixture_scopes, carrier.given_parameters = {"token": "function"}, {"token": given}
+        [outcome] = self._run(carrier, scenario, {"token": "t"})
+        assert outcome == (
+            f"failed: Stage 'open': connection 'dev' params read 'token', which {giver} sets for one stage at a time, "
+            f"while the connection outlives the stage that opens it. {remedy}"
+        )
 
     def test_an_adapter_changing_its_message_changes_no_later_send(self, monkeypatch):
         """The adapter gets a copy: one that writes into the message it is
