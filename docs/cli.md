@@ -92,6 +92,10 @@ collection time:
 pytest-httpchain validate --deep --strict --syspath tests tests/
 ```
 
+`validate` does not read pytest's `pythonpath` setting, which says
+[where a run finds your modules](usage/substitutions.md#where-the-module-is-found):
+give the directories it names with `--syspath`.
+
 In the JSON payload, the top-level `valid` is the gate result — it matches the
 exit code and accounts for `--strict` — while each file's own `result.valid` is
 pure validity. The sibling `strict` key tells the two apart. `files` holds an

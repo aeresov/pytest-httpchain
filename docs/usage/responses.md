@@ -903,6 +903,9 @@ def check_with_args(response: httpx.Response, expected_value: str) -> bool:
     return response.json().get("value") == expected_value
 ```
 
+Where Python looks for the module is up to pytest's `pythonpath` setting: see
+[Where the Module Is Found](substitutions.md#where-the-module-is-found).
+
 A function returns `True` for a response that passes and `False` for one that
 does not; one that raises fails its check with its error. It runs whatever the
 checks before it in the step found, since a failed check no longer stops the

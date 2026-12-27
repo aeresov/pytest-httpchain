@@ -161,7 +161,7 @@ HTTP-only settings have nothing to work on here and are refused on a connection 
 
 ## Writing an adapter
 
-This adapter speaks newline-delimited JSON over TCP. It numbers the frames it sends, and the server it talks to answers each one with that number as `reply_to`:
+An adapter is a class of your own, in a module that Python [has to find](substitutions.md#where-the-module-is-found). This one speaks newline-delimited JSON over TCP. It numbers the frames it sends, and the server it talks to answers each one with that number as `reply_to`:
 
 ```python
 # adapters.py

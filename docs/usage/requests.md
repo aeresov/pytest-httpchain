@@ -584,7 +584,8 @@ belongs in a request; at scenario level, leave `auth` out.
 
 Any other scheme (OAuth2 client credentials, request signing, a token refreshed on expiry) is a
 Python function that returns an `httpx.Auth` (or anything else httpx takes as `auth`), named as
-`"module:function"`, or as an object with `name` and the `kwargs` to call it with:
+`"module:function"`, or as an object with `name` and the `kwargs` to call it with
+([where the module is found](substitutions.md#where-the-module-is-found)):
 
 ```json
 {

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `validate` and the run warn where a scenario's `auth` reads a name that is both a variable of the scenario
+  and a value a stage saves (`HTTPCHAIN047`). `auth` takes the variable, so a file with a `token` of its own
+  that also logs in and saves a `token` went out with the wrong login, and nothing said so. `validate --strict`
+  now fails on such a file: give one of the two another name.
+- The documentation says
+  [where the modules of your functions and adapters are found](https://aeresov.github.io/pytest-httpchain/usage/substitutions/#where-the-module-is-found):
+  pytest does not add a scenario file's own directory to Python's path, and its `pythonpath` setting does.
+
+### Changed
+
+- Clearer messages where `client`, `auth` or a connection's `params` read a name that a `parametrize` sets for
+  one stage at a time. Values from a `pytest_generate_tests` hook are said to be the hook's, not a
+  function-scoped fixture's. A mark's in place of a fixture that is function-scoped as well are told so at
+  once, where a second message said it after the first was dealt with. For an `indirect` mark the message no
+  longer suggests another name.
+
 ## [0.26.0] - 2026-12-27
 
 ### Added
