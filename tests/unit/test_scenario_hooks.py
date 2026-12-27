@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
-from pytest_httpchain.carrier import Carrier
+from pytest_httpchain.carrier import Carrier, GivenParameter
 from pytest_httpchain.models import Scenario
 from pytest_httpchain.parallel_stats import ParallelStats, parallel_stats
 from pytest_httpchain.plugin import _start_scenario_hooks
@@ -21,7 +21,7 @@ from pytest_httpchain.scenario_hooks import (
     _earlier_hops,
     _fixture_scopes,
     _format_section,
-    _marked_parameters,
+    _given_parameters,
     _passed_sections_shown,
     _register_connection_finalizers,
     _sections_will_be_shown,
@@ -51,12 +51,50 @@ class TestFixtureScopes:
         assert _fixture_scopes(SimpleNamespace()) == {}
 
 
-def test_marked_parameters_are_those_of_marks():
-    """Not a param of a fixture's own, which pytest keeps beside them."""
-    forms: tuple[Any, ...] = ("a, b", ["c", "d"])
-    marks = [*(pytest.mark.parametrize(names, [(1, 2)]).mark for names in forms), pytest.mark.parametrize(argnames="e", argvalues=[1], indirect=True).mark]
-    item: Any = SimpleNamespace(iter_markers=lambda name: marks if name == "parametrize" else [], callspec=SimpleNamespace(params={"a": 1, "own": 1}))
-    assert _marked_parameters(item) == {"a", "b", "c", "d", "e"}
+class TestGivenParameters:
+    """Who gives an item a name's values, and what the name is without them."""
+
+    NAMES: tuple[Any, ...] = ("a, b", ["c", "d"], "e")
+    MARKS = tuple(pytest.mark.parametrize(argnames=names, argvalues=[]).mark for names in NAMES[:1]) + tuple(pytest.mark.parametrize(names, []).mark for names in NAMES[1:])
+
+    @staticmethod
+    def _item(used: dict[str, Any], *, session: Any = None) -> Any:
+        """An item with the values of `MARKS`, one from elsewhere for each
+        other name ``used`` has a definition for, and ``used`` itself."""
+        return SimpleNamespace(
+            iter_markers=lambda name: TestGivenParameters.MARKS if name == "parametrize" else (),
+            callspec=SimpleNamespace(params=dict.fromkeys([*"abcde", *used], 1)),
+            _fixtureinfo=SimpleNamespace(name2fixturedefs={name: [definition] for name, definition in used.items()}),
+            session=session,
+        )
+
+    def test_a_param_of_a_fixtures_own_is_none(self):
+        """pytest keeps those beside the others."""
+        item = self._item({"own": SimpleNamespace(params=[1, 2], scope="function"), "hooked": SimpleNamespace(params=None, scope="function")})
+        given = _given_parameters(item)
+        assert {name: parameter.by_mark for name, parameter in given.items()} == dict.fromkeys("abcde", True) | {"hooked": False}
+
+    def test_the_fixture_a_name_is_without_them(self):
+        """``indirect`` hands the value to the fixture. Else the value stands
+        in its place, for which pytest makes a definition of its own."""
+        real = SimpleNamespace(params=None, scope="function")
+        stand_in = SimpleNamespace(params=None, scope="function")
+        definitions = {"a": [stand_in, real], "b": [], "c": None, "e": [real]}
+        manager = SimpleNamespace(getfixturedefs=lambda name, node: definitions.get(name))
+        given = _given_parameters(self._item({"a": stand_in, "e": real}, session=SimpleNamespace(_fixturemanager=manager)))
+        assert given["a"] == GivenParameter(by_mark=True, indirect=False, stands_for="function")
+        assert given["e"] == GivenParameter(by_mark=True, indirect=True)
+        assert {given[name] for name in "bcd"} == {GivenParameter(by_mark=True)}
+
+    @pytest.mark.parametrize(
+        "session", [None, SimpleNamespace(_fixturemanager=SimpleNamespace()), SimpleNamespace(_fixturemanager=SimpleNamespace(getfixturedefs=lambda name: ()))]
+    )
+    def test_without_pytests_own_records(self, session):
+        """They are not public API: who gives the values is still known."""
+        assert _given_parameters(self._item({}, session=session)) == dict.fromkeys("abcde", GivenParameter(by_mark=True))
+
+    def test_an_item_without_any(self):
+        assert _given_parameters(SimpleNamespace(iter_markers=lambda name: ())) == {}  # type: ignore[arg-type]
 
 
 @pytest.fixture

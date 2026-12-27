@@ -595,6 +595,19 @@ class StageEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class GivenParameter:
+    """A value a stage's item has from a `parametrize`, not from a fixture: who
+    must change it, for `Carrier._refuse_function_scoped` to say. A
+    ``parametrize`` mark does, or else a ``pytest_generate_tests`` hook."""
+
+    by_mark: bool
+    # The value goes to the fixture of that name, which makes its own of it.
+    indirect: bool = False
+    # The scope of the fixture whose place it takes, if there is one.
+    stands_for: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ItemStart:
     """What an item of a scenario starts from: the state its class has as it is
     first set up (`Carrier.start_item`), which every further attempt a rerun
@@ -891,7 +904,7 @@ class Carrier:
 
     # Placeholders only: create_test_class() overrides every one of these per
     # scenario (the mutable ones from `fresh_scenario_state`) but
-    # ``fixture_scopes``, ``marked_parameters``, ``entry`` and
+    # ``fixture_scopes``, ``given_parameters``, ``entry`` and
     # ``snapshot_passed_exchanges``, which the plugin sets for each item as it
     # is set up. This state must stay at class level — the stage methods are
     # classmethods sharing one running context via `cls`.
@@ -944,9 +957,9 @@ class Carrier:
     # scope, set by the plugin as the item is set up: a fixture a
     # connection's params read must outlive the stage that opens it.
     fixture_scopes: ClassVar[Mapping[str, str]] = {}
-    # Those of them whose value, and so whose scope, is that of a parametrize
-    # mark: it is the mark that must change, not the fixture.
-    marked_parameters: ClassVar[Collection[str]] = frozenset()
+    # Those of them whose value, and so whose scope, a `parametrize` gives: it
+    # is that which must change, not the fixture.
+    given_parameters: ClassVar[Mapping[str, GivenParameter]] = {}
     # And which set-up of it the item has, an object of its own for each: an
     # indirect parametrize on one stage has a fixture set up again within the
     # chain, and what the scenario's `client` and `auth` read of it is old.
@@ -1294,16 +1307,17 @@ class Carrier:
     def _refuse_function_scoped(cls, reads: Iterable[str], *, reader: str, outlives: str, widen: str) -> None:
         """Fail when a fixture among ``reads`` ends with the running stage, for
         what ``outlives`` it: ``widen`` says what the fixture needs. A value a
-        ``parametrize`` mark gives in its place ends with the stage whatever
+        ``parametrize`` gives (`GivenParameter`) ends with the stage whatever
         the fixture's scope is, if there is a fixture at all."""
         name = min((name for name in reads if cls.fixture_scopes.get(name) == "function"), default=None)
         if name is None:
             return
-        if name in cls.marked_parameters:
-            raise StageExecutionError(
-                f"{reader} '{name}', which a parametrize mark sets for one stage at a time, while {outlives}. "
-                f"Give the mark scope='class' to use its values there, or give its parameter another name"
-            )
+        if (given := cls.given_parameters.get(name)) is not None:
+            giver, call = ("a parametrize mark", "the mark") if given.by_mark else ("a pytest_generate_tests hook", "its metafunc.parametrize() call")
+            rename = "" if given.indirect else ", or give its parameter another name"
+            if given.stands_for == "function":
+                rename += f" and the fixture '{name}' class scope or wider"
+            raise StageExecutionError(f"{reader} '{name}', which {giver} sets for one stage at a time, while {outlives}. Give {call} scope='class' to use its values there{rename}")
         raise StageExecutionError(f"{reader} fixture '{name}', which is function-scoped: {outlives}, {widen}")
 
     @classmethod

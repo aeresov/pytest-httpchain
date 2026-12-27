@@ -23,7 +23,7 @@ import httpx
 import pytest
 
 from pytest_httpchain.body_schema import ReferenceBounds
-from pytest_httpchain.carrier import Carrier, ItemStart, StageEntry
+from pytest_httpchain.carrier import Carrier, GivenParameter, ItemStart, StageEntry
 from pytest_httpchain.chains import (
     CHAIN_KEY,
     apply_xdist_group_nodeids,
@@ -352,7 +352,7 @@ def pytest_runtest_setup(item: pytest.Item) -> Generator[None, Any, Any]:
         else:
             item.config.stash[_LAST_ITEM] = (item, cls.start_item())
         cls.fixture_scopes = _fixture_scopes(item)
-        cls.marked_parameters = _marked_parameters(item)
+        cls.given_parameters = _given_parameters(item)
         cls.entry = item.stash.get(ENTRY, StageEntry())
         # A stage marked xfail is reported failed when it passes (strict).
         cls.snapshot_passed_exchanges = _passed_sections_shown(item.config) or item.get_closest_marker("xfail") is not None
@@ -478,15 +478,36 @@ def _fixture_scopes(item: pytest.Item) -> dict[str, str]:
     return scopes
 
 
-def _marked_parameters(item: pytest.Item) -> frozenset[str]:
+def _given_parameters(item: pytest.Item) -> dict[str, GivenParameter]:
     """The names ``item`` has a value for from a ``parametrize`` mark, its own
-    or the scenario's. A fixture's own ``params`` are none of them, though
-    pytest's callspec does not tell the two apart."""
-    names: set[str] = set()
+    or the scenario's, or from a ``pytest_generate_tests`` hook. A fixture's
+    own ``params`` are none of them, though pytest's callspec does not tell
+    them apart. Nor is it public which fixture a name is: where pytest keeps
+    that elsewhere, `GivenParameter.stands_for` is not known."""
+    marked: set[str] = set()
     for mark in item.iter_markers("parametrize"):
         argnames = mark.args[0] if mark.args else mark.kwargs["argnames"]
-        names.update(name.strip() for name in argnames.split(",")) if isinstance(argnames, str) else names.update(argnames)
-    return frozenset(names)
+        marked.update(name.strip() for name in argnames.split(",")) if isinstance(argnames, str) else marked.update(argnames)
+    used = getattr(getattr(item, "_fixtureinfo", None), "name2fixturedefs", {})
+    given: dict[str, GivenParameter] = {}
+    for name in marked.union(getattr(getattr(item, "callspec", None), "params", ())):
+        definitions = used.get(name) or ()
+        if name not in marked and any(definition.params is not None for definition in definitions):
+            continue
+        # Of a value given in its place pytest has a definition too.
+        fixture = _visible_fixture(item, name)
+        indirect = fixture is not None and any(definition is fixture for definition in definitions)
+        given[name] = GivenParameter(name in marked, indirect, None if fixture is None or indirect else str(fixture.scope))
+    return given
+
+
+def _visible_fixture(item: pytest.Item, name: str) -> Any:
+    """The definition of the fixture ``item`` would get for ``name``, or None."""
+    try:
+        found = item.session._fixturemanager.getfixturedefs(name, item)
+    except (AttributeError, TypeError):
+        return None
+    return found[-1] if found else None
 
 
 def _sections_will_be_shown(config: pytest.Config, report: pytest.TestReport) -> bool:

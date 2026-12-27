@@ -339,23 +339,72 @@ def test_a_client_that_fails_for_one_stage(run_scenario, own_fixtures, mark, rea
     assert reason in result.stdout.str()
 
 
+def a_key_as_the_login(*marks: str) -> dict[str, Any]:
+    """A scenario whose ``auth`` sends what the name ``key`` stands for."""
+    checks = received(Authorization="Bearer {{ key }}")
+    stages = [at("one", "/headers", response=checks, fixtures=["key"]), at("two", "/headers", response=checks, fixtures=["key"])]
+    return {"marks": list(marks), "fixtures": ["api_root", "key"], "client": {"base_url": "{{ api_root }}"}, "auth": {"bearer": "{{ key }}"}, "stages": stages}
+
+
 def test_a_login_with_the_values_of_a_mark(run_scenario):
     """There may be no fixture of that name, so none to widen: the message says
     what the mark needs, and that does it."""
-
-    def with_mark(mark: str) -> dict[str, Any]:
-        checks = received(Authorization="Bearer {{ key }}")
-        stages = [at("one", "/headers", response=checks, fixtures=["key"]), at("two", "/headers", response=checks, fixtures=["key"])]
-        return {"marks": [mark], "fixtures": ["api_root", "key"], "client": {"base_url": "{{ api_root }}"}, "auth": {"bearer": "{{ key }}"}, "stages": stages}
-
-    result = run_scenario(with_mark("parametrize('key', ['a', 'b'])"))
+    result = run_scenario(a_key_as_the_login("parametrize('key', ['a', 'b'])"))
     assert (
         "'auth' reads 'key', which a parametrize mark sets for one stage at a time, while 'auth' is resolved once for all the scenario's stages. "
         "Give the mark scope='class' to use its values there, or give its parameter another name"
     ) in result.stdout.str()
     assert "function-scoped" not in result.stdout.str()
 
-    run_scenario(with_mark("parametrize('key', ['a', 'b'], scope='class')")).assert_outcomes(passed=4)
+    run_scenario(a_key_as_the_login("parametrize('key', ['a', 'b'], scope='class')")).assert_outcomes(passed=4)
+
+
+def test_a_login_with_the_values_of_a_hook(run_scenario, own_fixtures):
+    """No mark to change: the hook's own call takes the scope."""
+    hook = """
+        def pytest_generate_tests(metafunc):
+            if "key" in metafunc.fixturenames:
+                metafunc.parametrize("key", ["a", "b"]{scope})
+        """
+    result = run_scenario(a_key_as_the_login(), args=own_fixtures(hook.format(scope="")))
+    assert (
+        "'auth' reads 'key', which a pytest_generate_tests hook sets for one stage at a time, while 'auth' is resolved once for all the scenario's stages. "
+        "Give its metafunc.parametrize() call scope='class' to use its values there, or give its parameter another name"
+    ) in result.stdout.str()
+
+    run_scenario(a_key_as_the_login(), args=own_fixtures(hook.format(scope=", scope='class'"))).assert_outcomes(passed=4)
+
+
+def test_a_mark_in_place_of_a_fixture_too_narrow(run_scenario, own_fixtures):
+    """The message says what both need. One about the mark alone sent its
+    reader to the next, about the fixture."""
+    key = """
+        @pytest.fixture{scope}
+        def key():
+            return "fixture's"
+        """
+    result = run_scenario(a_key_as_the_login("parametrize('key', ['a', 'b'])"), args=own_fixtures(key.format(scope="")))
+    assert "or give its parameter another name and the fixture 'key' class scope or wider" in result.stdout.str()
+
+    both = a_key_as_the_login("parametrize('letter', ['a', 'b'])")
+    for each in both["stages"]:
+        each["fixtures"].append("letter")
+    run_scenario(both, args=own_fixtures(key.format(scope="(scope='session')"))).assert_outcomes(passed=4)
+
+
+def test_the_values_of_a_mark_for_a_fixture(run_scenario, own_fixtures):
+    """An indirect mark's parameter is the fixture's own: another name is none
+    of its remedies."""
+    key = """
+        @pytest.fixture
+        def key(request):
+            return request.param
+        """
+    result = run_scenario(a_key_as_the_login("parametrize('key', ['a', 'b'], indirect=True)"), args=own_fixtures(key))
+    assert "Give the mark scope='class' to use its values there" in result.stdout.str()
+    assert "another name" not in result.stdout.str()
+
+    run_scenario(a_key_as_the_login("parametrize('key', ['a', 'b'], indirect=True, scope='class')"), args=own_fixtures(key)).assert_outcomes(passed=4)
 
 
 def test_a_login_stage_in_a_shared_file(run_scenario):
