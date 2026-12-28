@@ -4424,14 +4424,14 @@ class TestConnectionStages:
             pytest.param(
                 GivenParameter(by_mark=True, fixture_scope="function"),
                 "a parametrize mark",
-                "Give the mark scope='class' to use its values there, or give its parameter another name. "
+                "Give the mark scope='class' to use its values there, or give its parameter another name and list that in the stage's fixtures. "
                 "The fixture 'token' is function-scoped too: to use its own value there, where a stage has no such parameter, give it class scope or wider",
                 id="mark-in-place-of-a-narrow-fixture",
             ),
             pytest.param(
                 GivenParameter(by_mark=True, fixture_scope="session"),
                 "a parametrize mark",
-                "Give the mark scope='class' to use its values there, or give its parameter another name",
+                "Give the mark scope='class' to use its values there, or give its parameter another name and list that in the stage's fixtures",
                 id="mark-in-place-of-a-wide-fixture",
             ),
             # The parameter is the fixture's, under its name.

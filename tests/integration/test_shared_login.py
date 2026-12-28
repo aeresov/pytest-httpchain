@@ -387,7 +387,7 @@ def test_a_mark_in_place_of_a_fixture_too_narrow(run_scenario, own_fixtures):
         """
     result = run_scenario(a_key_as_the_login("parametrize('key', ['a', 'b'])"), args=own_fixtures(key.format(scope="")))
     assert (
-        "or give its parameter another name. "
+        "or give its parameter another name and list that in the stage's fixtures. "
         "The fixture 'key' is function-scoped too: to use its own value there, where a stage has no such parameter, give it class scope or wider"
     ) in result.stdout.str()
 
@@ -470,6 +470,17 @@ def test_the_auth_keeps_a_variable_of_the_scenario(pytester, run_scenario, saved
         "the stages after it send the scenario's own, not the saved value (HTTPCHAIN047)"
     )
     assert (warned in result.stdout.str()) == (saved == "token")
+
+
+def test_the_auth_keeps_two_variables_of_the_scenario(pytester, run_scenario):
+    """Both are named: one renamed alone mixes the two logins."""
+    pytester.makepyfile(sessions="def log_in(response):\n    return {'user': 'new', 'password': 'new', 'token': 'new'}")
+    login = saving("login", "") | {"response": [{"verify": {"status": 200}}, {"save": {"user_functions": ["sessions:log_in"]}}]}
+    scenario = sharing_a_login(login, at("then"), substitutions=[{"vars": {"user": "ann", "password": "old"}}])
+    scenario["auth"] = {"basic": {"username": "{{ user }}", "password": "{{ password }}"}}
+    result = run_scenario(scenario)
+    result.assert_outcomes(passed=2, warnings=1)
+    result.stdout.fnmatch_lines(["*Stage 'login' saved 'password', 'user', which the scenario's auth reads*(HTTPCHAIN047)"])
 
 
 def test_the_auth_keeps_a_variable_nobody_sends(pytester, run_scenario):

@@ -220,7 +220,8 @@ def url_forms(url: httpx.URL, redaction: Redaction) -> Iterator[tuple[str, str]]
 
 
 def _body_texts(content: bytes, content_type: str) -> Iterator[str]:
-    """The names and the values of a request's body, or of its copy, as text."""
+    """The names and the values of a request's body, or of its copy, as text:
+    none of a binary one, which a report shows as its size."""
     value: Any = None
     if selected_codec("auto", content_type) == "msgpack":
         with contextlib.suppress(*MSGPACK_DECODE_ERRORS):
@@ -228,7 +229,8 @@ def _body_texts(content: bytes, content_type: str) -> Iterator[str]:
     elif (decoded := _json_text(content, content_type)) is not None:
         value = _scan(decoded.text)
     if value is None:  # a form, or a text
-        yield from (unquote_plus(piece) for piece in _AROUND_FIELDS.split(content.decode(errors="replace")))
+        with contextlib.suppress(UnicodeDecodeError):
+            yield from (unquote_plus(piece) for piece in _AROUND_FIELDS.split(content.decode()))
     pending = [value]
     while pending:
         value = pending.pop()
@@ -387,11 +389,11 @@ _PLAIN = re.compile(r"[ !#-&(-\[\]-~]*")
 
 
 def writings(text: str, *, quoted: bool = False) -> set[str]:
-    """How a sentence may write ``text``: as it is, or as JSON or `repr()`
-    does; and with ``quoted``, how what quotes the sentence writes that."""
+    """How a sentence may write ``text``: as it is, or as JSON, `repr()` or
+    SQL does; and with ``quoted``, how what quotes the sentence writes that."""
     if _PLAIN.fullmatch(text):
         return {text}
-    ways = {text, json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1], repr(text)[1:-1]}
+    ways = {text, json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1], repr(text)[1:-1], text.replace("'", r"\'"), text.replace("'", "''")}
     if quoted:
         ways |= {again for way in ways for again in (json.dumps(way)[1:-1], json.dumps(way, ensure_ascii=False)[1:-1], *represented(way))}
     return ways
@@ -902,11 +904,15 @@ def _text_copy(content: bytes, content_type: str, repeated: Repeated) -> BodyCop
         return BodyCopy(content)
     changes: list[tuple[Any, Any]] = []
     charset, read = _content_type(content_type).get_content_charset() or "utf-8", set[str]()
-    try:
-        content.decode()
-        encodings = ("utf-8", charset)
-    except UnicodeDecodeError:
-        encodings = (charset, "utf-8", "cp1252")
+    if b"\0" in content.rstrip(b"\0"):
+        # A binary body, not worth a decoding, unless its charset is UTF-16.
+        encodings = () if charset == "utf-8" else (charset,)
+    else:
+        try:
+            content.decode()
+            encodings = ("utf-8", charset)
+        except UnicodeDecodeError:
+            encodings = (charset, "utf-8", "cp1252")
     for encoding in encodings:
         # A charset Python does not know, or whose text it cannot write again.
         with contextlib.suppress(LookupError, ValueError):

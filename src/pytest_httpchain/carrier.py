@@ -1322,7 +1322,7 @@ class Carrier:
             remedy = f"Give {call} scope='class' to use its values there"
             # Without it, the name is the fixture's.
             if given.fixture_scope is not None and not given.indirect:
-                remedy += ", or give its parameter another name"
+                remedy += ", or give its parameter another name and list that in the stage's fixtures"
             if given.fixture_scope == "function":
                 remedy += f". The fixture '{name}' is function-scoped too: to use its own value there, where a stage has no such parameter, give it class scope or wider"
             raise StageExecutionError(f"{reader} '{name}', which {giver} sets for one stage at a time, while {outlives}. {remedy}")
@@ -1653,7 +1653,7 @@ class Carrier:
         try:
             warnings.warn(
                 ScenarioValidationWarning(
-                    f"Stage '{stage.name}' saved '{names[0]}', which the scenario's auth reads and the scenario's substitutions define: "
+                    f"Stage '{stage.name}' saved {', '.join(map(repr, names))}, which the scenario's auth reads and the scenario's substitutions define: "
                     f"the stages after it send the scenario's own, not the saved value (HTTPCHAIN047)"
                 ),
                 # The frame that called `execute_stage`, which calls this.

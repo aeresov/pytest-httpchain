@@ -14,22 +14,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `validate` and the run warn where a scenario's `auth` reads a name that is both a variable of the scenario
   and a value a stage saves (`HTTPCHAIN047`). `auth` takes the variable, so a file with a `token` of its own
   that also logs in and saves a `token` went out with the wrong login, and nothing said so. `validate --strict`
-  now fails on such a file: give one of the two another name.
+  now fails on such a file, and so does a run that turns warnings into errors: give one of the two another name.
 - The documentation says
   [where the modules of your functions and adapters are found](https://aeresov.github.io/pytest-httpchain/usage/substitutions/#where-the-module-is-found):
   pytest does not add a scenario file's own directory to Python's path, and its `pythonpath` setting does.
 
 ### Changed
 
-- A response that quotes a secret of its own request no longer shows it. Django REST framework answers
+- A response's body that quotes a secret of its own request no longer shows it. Django REST framework answers
   `{"password": ["\"p1-x\" is not a valid choice."]}` and GraphQL servers do much the same: no name in the
   body says that this is the password, so the report showed it. Now what the report hides of a request is
   hidden in its response too, where that has it in quotes or brackets, HTML and plain text included. A value
-  the request shows elsewhere stays, such as a user name that is also the password. It holds for the report,
-  the messages of failed checks and, with `httpchain_har_redact`, HAR files:
+  the request shows elsewhere stays, such as a user name in a JSON body that is also the password. A Basic
+  login `admin:admin` hides both, so there `'admin'` in the answer is hidden. This holds for the report, the
+  messages of failed checks and, with `httpchain_har_redact`, HAR files:
   [Secrets in Reports](https://aeresov.github.io/pytest-httpchain/getting-started/#secrets-in-reports).
-- The password of a Basic login, or its user name where it has no password, is hidden where an exception from
-  a user function quotes it.
+- Where an exception from a user function quotes them, these are hidden too: the password of a Basic login, or
+  its user name where it has no password; the token in a URL of the request that is quoted without its host, or
+  decoded; and a cookie's value without its escapes.
 - Clearer messages where `client`, `auth` or a connection's `params` read a name that a `parametrize` sets for
   one stage at a time. Values from a `pytest_generate_tests` hook are said to be the hook's, not a
   function-scoped fixture's. Where the name is a function-scoped fixture's as well, the message says so at
