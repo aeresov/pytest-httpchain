@@ -687,6 +687,20 @@ def test_sentence_that_quotes_a_long_part(size):
     assert answered({"detail": f"'{key}' is no key"}, files={"private_key": (None, key), "photo": ("a.png", b"\x01" * 9000)}) == {"detail": f"'{REDACTED}' is no key"}
 
 
+def test_sentence_that_quotes_what_a_file_happens_to_hold():
+    """A report shows a binary body as its size: none of it is before the
+    reader. Nor is it searched for texts, which takes a second for each 8 MB."""
+    key, answer = {"X-API-Key": "key-1"}, {"detail": "Unknown key 'key-1'"}
+    assert answered(answer, headers=key, content=b"k=key-1&") == answer
+    assert answered(answer, headers=key, content=b"\xff\x00k=key-1&") == {"detail": f"Unknown key '{REDACTED}'"}
+
+
+@pytest.mark.parametrize("written", [r"o\'neil-pw", "o''neil-pw"], ids=["backslash", "doubled"])
+def test_sentence_that_quotes_as_sql_does(written):
+    sentence = "Data too long: insert into users values ('ann@x.test', '{}')"
+    assert answered({"detail": sentence.format(written)}, json={"password": "o'neil-pw"}) == {"detail": sentence.format(REDACTED)}
+
+
 def test_a_url_too_long_for_httpx_to_read_again():
     """It measures one as written, and escaped this is six times as long."""
     url = "https://a.test/?token=" + "\u0436" * 12_000

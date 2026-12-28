@@ -554,10 +554,11 @@ def body_meta(response: httpx.Response) -> dict:
 }
 ```
 
-A failed `not_contains` or `not_matches` found its operand in the body. When it
-is in a value the report [hides](../getting-started.md#secrets-in-reports), the
-message names the operand by its place in the scenario, counted from 0, in
-place of its text:
+A failed `not_contains` or `not_matches` found its operand in the body. Where the
+report [hides](../getting-started.md#secrets-in-reports) something in the body,
+the message shows the operand only if its own text stands in the body as shown,
+as the text of a pattern seldom does. It names any other by its place in the
+scenario, counted from 0:
 
 ```
 Body contains '[REDACTED]' (not_contains[1]) while it shouldn't
