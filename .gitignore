@@ -14,8 +14,9 @@ __pycache__/
 coverage.xml
 htmlcov/
 
-# mkdocs
+# zensical
 /site/
+/.cache/
 
 # local dev notes / planning scratch (kept out of the docs/ tree and out of git)
 /superpowers/

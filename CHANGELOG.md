@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The [documentation site](https://aeresov.github.io/pytest-httpchain/) is built with Zensical 0.1.8, the
+  successor of Material for MkDocs, whose fixes end in May 2027. Its look stays, and links to its pages and
+  sections still work. Its search now finds misspelt words, and options such as `--strict`; it no longer
+  completes the word being typed.
+- The docs build still fails on a menu entry without a page and on a link to a missing file, such as a copy
+  of the JSON schema. `zensical build --strict` lets both through, so `scripts/check_site_links.py` looks for
+  them.
+
 ### Fixed
 
 - In the documentation: the labels of the diagram in

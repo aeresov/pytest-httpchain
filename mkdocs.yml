@@ -1,3 +1,5 @@
+# Read by Zensical, the successor of Material for MkDocs, which takes MkDocs'
+# file and its settings: `uv run zensical serve` previews the site.
 site_name: pytest-httpchain
 site_description: A pytest plugin for testing HTTP endpoints.
 site_author: Alexander Eresov
@@ -8,6 +10,8 @@ repo_url: https://github.com/aeresov/pytest-httpchain
 
 theme:
     name: material
+    # Material for MkDocs' look. Without it, Zensical's own.
+    variant: classic
     palette:
         - media: "(prefers-color-scheme: light)"
           scheme: default
@@ -29,7 +33,6 @@ theme:
         - navigation.expand
         - navigation.path
         - navigation.top
-        - search.suggest
         - search.highlight
         - content.tabs.link
         - content.code.copy
@@ -82,9 +85,13 @@ extra:
           link: https://pypi.org/project/pytest-httpchain/
 
 plugins:
-    - search
+    - search:
+          # Zensical's default without its `_`, which split `min_success_ratio` in
+          # three: a page opened from the search had each part marked wherever it
+          # stood, "ratio" in "iteration" too.
+          separator: '[\s\-,:!=\[\]()\\"`/]+|\.(?!\d)'
 
-# A link to an anchor its page does not have is logged at INFO by default,
-# which `mkdocs build --strict` lets through; as a warning it fails the build.
+# A link to an anchor its page does not have fails `zensical build --strict`:
+# Zensical's default too, stated here because the docs workflow counts on it.
 validation:
     anchors: warn
