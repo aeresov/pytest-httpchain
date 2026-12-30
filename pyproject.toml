@@ -101,8 +101,7 @@ dev = [
     "trustme>=1.1.0",
 ]
 docs = [
-    "mkdocs>=1.6.1",
-    "mkdocs-material>=9.6.16",
+    "zensical>=0.1.8",
 ]
 
 [tool.uv]

@@ -48,6 +48,14 @@ uv run python scripts/generate_schema.py --check
 # Format
 uv run ruff format .
 
+# The documentation site: Zensical, configured by mkdocs.yml. The docs workflow
+# runs both of these on a PR. The second reads the pages the first wrote to
+# site/, for what --strict lets through: a `nav` entry without a page, a link to
+# a missing file other than a .md page.
+uv run zensical build --strict
+uv run python scripts/check_site_links.py
+uv run zensical serve   # local preview
+
 # Validate scenario file(s), or every scenario under a directory (exits non-zero if invalid)
 uv run pytest-httpchain validate tests/integration/examples/save/test_save_jmespath.http.json
 uv run pytest-httpchain validate tests/integration/examples

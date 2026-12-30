@@ -49,7 +49,12 @@ jobs:
             # --strict: a warning, such as a link to a missing page or anchor,
             # fails the build, a PR's included.
             - name: Build documentation
-              run: uv run mkdocs build --strict
+              run: uv run zensical build --strict
+
+            # What --strict lets through: a nav entry whose page does not exist,
+            # and a link to a missing file other than a .md page.
+            - name: Check the site's links
+              run: uv run python scripts/check_site_links.py
 
             - name: Disable Jekyll
               run: touch ./site/.nojekyll
