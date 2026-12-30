@@ -110,6 +110,7 @@ Control request rate to avoid overwhelming the target server:
 ```
 
 This sends 1000 requests with:
+
 - Up to 50 concurrent connections
 - Maximum 100 requests per second
 
