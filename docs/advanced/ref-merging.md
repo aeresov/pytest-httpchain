@@ -415,11 +415,13 @@ httpchain_ref_parent_traversal_depth = 3
 ```
 
 With depth 3, these are valid:
+
 - `../file.json`
 - `../../file.json`
 - `../../../file.json`
 
 This would fail:
+
 - `../../../../file.json`
 
 The [command line](../cli.md#common-options)'s `validate`, `resolve`, `show`

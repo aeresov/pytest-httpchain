@@ -11,7 +11,7 @@ flowchart TB
     subgraph lookup["Variable Lookup Order"]
         direction TB
         saves["💾 Response Saves<br/><small>(current stage)</small>"]
-        iter["🔄 Iteration Variables<br/><small>(parallel execution)</small>"]
+        iter["🔄 Iteration Variables<br/><small>(parallel stage)</small>"]
         stage_sub["📝 Stage Substitutions"]
         fixtures["🔧 Fixtures<br/><small>(stage + scenario)</small>"]
         global["🌐 Global Context<br/><small>(previous saves)</small>"]
@@ -20,16 +20,16 @@ flowchart TB
         saves --> iter --> stage_sub --> fixtures --> global --> scenario
     end
 
-    style iter fill:#e1f5fe
-    style saves fill:#e8f5e9
-    style stage_sub fill:#fff3e0
-    style fixtures fill:#fce4ec
-    style global fill:#f3e5f5
-    style scenario fill:#eceff1
+    style iter fill:#e1f5fe,color:#212121
+    style saves fill:#e8f5e9,color:#212121
+    style stage_sub fill:#fff3e0,color:#212121
+    style fixtures fill:#fce4ec,color:#212121
+    style global fill:#f3e5f5,color:#212121
+    style scenario fill:#eceff1,color:#212121
 ```
 
-**Highest priority** → Response Saves (current stage, checked first)
-**Lowest priority** → Scenario Substitutions (checked last)
+- **Highest priority** → Response Saves (current stage, checked first)
+- **Lowest priority** → Scenario Substitutions (checked last)
 
 ## How ChainMap Works
 

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- In the documentation: the labels of the diagram in
+  [Context Layering](https://aeresov.github.io/pytest-httpchain/advanced/context-layering/) can be read in
+  dark mode, and three lists that showed as running text are lists.
+
 ## [0.27.0] - 2026-12-28
 
 ### Added
