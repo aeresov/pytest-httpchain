@@ -189,7 +189,7 @@ def test_unknown_key_fails_collection_with_code(pytester):
     result = pytester.runpytest("--collect-only")
 
     assert result.ret != 0
-    result.stdout.fnmatch_lines(["*HTTPCHAIN000*headerz*Extra inputs are not permitted*"])
+    result.stdout.fnmatch_lines(["*HTTPCHAIN000*headerz*Extra inputs are not permitted; did you mean 'headers'[?]*"])
 
 
 @pytest.mark.parametrize(

@@ -1,0 +1,9 @@
+{
+    "stages": [
+        {
+            "name": "unclosed_filter",
+            "request": { "url": "https://x.test/items" },
+            "response": [ { "save": { "jmespath": { "first": "items[?id==1" } } } ]
+        }
+    ]
+}

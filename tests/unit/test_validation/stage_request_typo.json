@@ -1,0 +1,9 @@
+{
+    "stages": [
+        {
+            "name": "typo_in_stage",
+            "requests": { "url": "https://x.test/ok" },
+            "response": [ { "verify": { "status": 200 } } ]
+        }
+    ]
+}

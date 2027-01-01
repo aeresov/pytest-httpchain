@@ -1,0 +1,9 @@
+{
+    "stages": [
+        {
+            "name": "step_written_as_the_response",
+            "request": { "url": "https://x.test/ok" },
+            "response": { "verify": { "status": 200 } }
+        }
+    ]
+}

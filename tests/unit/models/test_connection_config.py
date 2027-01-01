@@ -78,7 +78,7 @@ class TestConnectionExpect:
             # Never rendered: a template would be matched as text and never hold.
             pytest.param("id == '{{ id }}'", r"A match expression is never rendered, so it cannot hold '\{\{'", id="template"),
             pytest.param(r"id == '\{{ id }}'", r"cannot hold '\{\{'", id="escaped-template"),
-            pytest.param("id ==", r"Invalid JMESPath expression", id="not-jmespath"),
+            pytest.param("id ==", r"Value error, Invalid JMESPath expression: Incomplete expression \[", id="not-jmespath"),
             # An object is expectations: a literal object for equality goes under eq.
             pytest.param({"meta": {"page": 1}}, r"eq", id="literal-object"),
         ],

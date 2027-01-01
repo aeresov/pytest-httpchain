@@ -40,29 +40,47 @@ def _load_error_text(e: BaseException) -> str:
     return f"nested too deeply ({e})" if isinstance(e, RecursionError) else str(e)
 
 
-def _raise_on_conflict(config: Any, path: list[Any], base: Any, nxt: Any) -> Any:
-    """deepmerge strategy: keep equal values, raise on any real conflict.
+# A key that reads as one segment of a document position; any other is
+# bracketed and quoted. The form the plugin's diagnostics print a location in
+# (its ``utils.path_segment``, above this package in the layering).
+_PLAIN_KEY = re.compile(r"[\w-]+")
+
+
+def _position(path: tuple[str | int, ...]) -> str:
+    """A document position as a message names it: ``stages[2].request.timeout``,
+    ``verify.jmespath["data.id"]``."""
+    segments = (f"[{key}]" if isinstance(key, int) else f".{key}" if _PLAIN_KEY.fullmatch(key) else f"[{json.dumps(key)}]" for key in path)
+    return "".join(segments).removeprefix(".") or "root"
+
+
+def _raise_on_conflict(path: tuple[str | int, ...], reference: str, base: Any, nxt: Any) -> Any:
+    """Keep equal values, raise on any real conflict: at ``path``, the
+    position in the document, between ``reference`` and its siblings.
 
     Used as both the fallback and the type-conflict strategy, so no-last-wins
     holds for every combination, nulls included. Equality is judged in JSON
     terms (`json_equal`), where Python's ``True == 1`` must not pass as equal,
     at any depth: two lists or objects an atomic position keeps whole are equal
     only if every member is, so ``[true]`` and ``[1]`` conflict.
+
+    The message names the place and the two sides, never the two values:
+    either may be a credential, and the plugin's redaction rules are above
+    this package in the layering.
     """
     if json_equal(base, nxt):
         return base
-    location = ".".join(str(part) for part in path) or "root"
-    raise ReferenceResolverError(f"Merge conflict at {location}")
+    raise ReferenceResolverError(f"Merge conflict at {_position(path)} between {reference} and the keys beside it: a reference adds and never overrides")
 
 
-def _build_atomic_aware_merger(atomic: PositionPredicate, base_path: tuple[str | int, ...]) -> Merger:
+def _build_atomic_aware_merger(atomic: PositionPredicate, base_path: tuple[str | int, ...], reference: str) -> Merger:
     """The sibling-merge policy: dicts merge recursively, lists concatenate,
     and any other overlap must be equal. The ``atomic`` positions are treated
     like scalars: two lists or dicts there must be equal or conflict, never
     concatenate or blend.
 
     ``base_path`` is the reference site's position, since deepmerge's ``path`` is
-    relative to the merge root.
+    relative to the merge root, and ``reference`` the directive as written
+    (``$include 'common.json#/login'``), for a conflict to name.
 
     The merge root itself is exempt. A position is atomic because two whole
     values written for it, a fragment's and a sibling's of some enclosing
@@ -72,15 +90,18 @@ def _build_atomic_aware_merger(atomic: PositionPredicate, base_path: tuple[str |
     else, key by key.
     """
 
+    def raise_on_conflict(config: Any, path: list[Any], base: Any, nxt: Any) -> Any:
+        return _raise_on_conflict(base_path + tuple(path), reference, base, nxt)
+
     def keep_whole_at_atomic(config: Any, path: list[Any], base: Any, nxt: Any) -> Any:
         if path and atomic(base_path + tuple(path)):
-            return _raise_on_conflict(config, path, base, nxt)
+            return raise_on_conflict(config, path, base, nxt)
         return STRATEGY_END
 
     return Merger(
         [(list, [keep_whole_at_atomic, "append"]), (dict, [keep_whole_at_atomic, "merge"])],
-        [_raise_on_conflict],
-        [_raise_on_conflict],
+        [raise_on_conflict],
+        [raise_on_conflict],
     )
 
 
@@ -229,7 +250,7 @@ class ReferenceResolver:
         else:
             referenced_data = self._resolve_internal_ref(pointer, current_path, root_data, root_path, doc_path)
 
-        return self._merge_with_siblings(data, referenced_data, current_path, root_data, root_path, doc_path)
+        return self._merge_with_siblings(data, referenced_data, f"{ref_key} {ref_value!r}", current_path, root_data, root_path, doc_path)
 
     def _resolve_external_ref(
         self,
@@ -298,6 +319,7 @@ class ReferenceResolver:
         self,
         ref_dict: dict[str, Any],
         referenced_data: Any,
+        reference: str,
         current_path: Path,
         root_data: Any,
         root_path: Path,
@@ -313,7 +335,7 @@ class ReferenceResolver:
 
         resolved_siblings = self._resolve_refs(siblings, current_path, root_data, root_path, doc_path)
 
-        return _build_atomic_aware_merger(self._merges_atomically, doc_path).merge(referenced_data, resolved_siblings)
+        return _build_atomic_aware_merger(self._merges_atomically, doc_path, reference).merge(referenced_data, resolved_siblings)
 
     def _merges_atomically(self, path: tuple[str | int, ...]) -> bool:
         return (self.opaque is not None and self.opaque(path)) or (self.atomic is not None and self.atomic(path))

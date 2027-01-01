@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any
 
+import jmespath
 import jsonschema
 import pytest
 from pydantic import AfterValidator, TypeAdapter, ValidationError
@@ -102,6 +103,37 @@ class TestJMESPathExpression:
     def test_invalid(self, value):
         with pytest.raises(ValidationError, match="Invalid JMESPath expression"):
             validate(JMESPathExpression, value)
+
+    @pytest.mark.parametrize(
+        ("value", "reason"),
+        [
+            pytest.param("items[?id==1", 'invalid token: Parse error at column 11, token "1" (NUMBER)', id="parser"),
+            pytest.param("a b", 'Unexpected token: b: Parse error at column 2, token "b" (UNQUOTED_IDENTIFIER)', id="parser-unexpected-token"),
+            pytest.param("items[", "Incomplete expression", id="incomplete"),
+            pytest.param("'open", "Unclosed ' delimiter", id="lexer"),
+            pytest.param("", "cannot be empty.", id="empty"),
+        ],
+    )
+    def test_refusal_says_why(self, value, reason):
+        """The first line of jmespath's own message, which names the column:
+        the lines after it draw the expression with a caret under it, and
+        what it says before the reason repeats the message's own words."""
+        with pytest.raises(ValidationError) as exc_info:
+            validate(JMESPathExpression, value)
+        assert [error["msg"] for error in exc_info.value.errors()] == [f"Value error, Invalid JMESPath expression: {reason}"]
+
+    def test_an_exception_that_is_not_the_parsers_gives_no_reason(self, monkeypatch):
+        """Only jmespath's own parse errors are about the expression: its
+        1.0.0 cache raised a TypeError over nothing the expression said, and
+        that text read as the reason would blame the expression for it."""
+
+        def broken(self, expression):
+            raise TypeError("unhashable type: 'list'")
+
+        monkeypatch.setattr(jmespath.parser.Parser, "parse", broken)
+        with pytest.raises(ValidationError) as exc_info:
+            validate(JMESPathExpression, "data.value")
+        assert [error["msg"] for error in exc_info.value.errors()] == ["Value error, Invalid JMESPath expression"]
 
 
 class TestRegexPattern:

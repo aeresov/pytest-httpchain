@@ -889,8 +889,8 @@ def test_resolve_missing_ref_exits_one(include_scenario, tmp_path):
 @pytest.mark.parametrize(
     ("shared", "sibling", "where"),
     [
-        pytest.param({"status": ["2xx"]}, {"status": [404]}, "verify.status", id="status"),
-        pytest.param({"jmespath": {"tags": ["a"]}}, {"jmespath": {"tags": ["b"]}}, "verify.jmespath.tags", id="jmespath-expectation"),
+        pytest.param({"status": ["2xx"]}, {"status": [404]}, "stages[0].response[0].verify.status", id="status"),
+        pytest.param({"jmespath": {"tags": ["a"]}}, {"jmespath": {"tags": ["b"]}}, "stages[0].response[0].verify.jmespath.tags", id="jmespath-expectation"),
     ],
 )
 def test_resolve_merges_whole_values_as_collection_does(tmp_path, shared, sibling, where):
@@ -902,7 +902,7 @@ def test_resolve_merges_whole_values_as_collection_does(tmp_path, shared, siblin
     scenario = _write(tmp_path / "test_x.http.json", {"stages": [{**_stage("s", "https://x.test/a"), "response": [step]}]})
     result = runner.invoke(app, ["resolve", str(scenario)])
     assert result.exit_code == 1
-    assert result.stderr == f"error: Merge conflict at {where}\n"
+    assert result.stderr == f"error: Merge conflict at {where} between $merge 'common.json#/ok' and the keys beside it: a reference adds and never overrides\n"
 
 
 @pytest.mark.parametrize("command", ["resolve", "show", "graph"])

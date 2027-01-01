@@ -198,7 +198,7 @@ A `$ref` (or `$include`/`$merge`) and its sibling properties are combined by **a
 
 1. **Objects**: Recursively merged — sibling keys are added, and keys present in both are merged by these same rules.
 2. **Arrays**: Concatenated — referenced elements first, then sibling elements. Arrays are *not* replaced and *not* merged element-by-element. A `verify.status` list and a stage's `retry.on` are exceptions, [below](#status-lists-merge-whole).
-3. **Scalars**: A sibling must match the referenced value. Any **differing** scalar raises a merge conflict at load time (`Merge conflict at <path>`).
+3. **Scalars**: A sibling must match the referenced value. Any **differing** scalar raises a merge conflict at load time (`Merge conflict at <position> between <reference> and the keys beside it`). The position is the value's in the scenario, and neither value is printed.
 4. **Type mismatch**: Combining different JSON types at the same path (object vs array, scalar vs object, …) raises a merge conflict.
 
 `null` is not an exception: it is a value like any other, not an override or a hole. A `null` paired with a different value at the same path is a merge conflict; two `null`s merge fine.
@@ -228,8 +228,10 @@ merge conflict:
 {"$merge": "common.json#/ok", "verify": {"status": [404]}}
 ```
 
+As the first step of the first stage:
+
 ```
-Merge conflict at verify.status
+Merge conflict at stages[0].response[0].verify.status between $merge 'common.json#/ok' and the keys beside it: a reference adds and never overrides
 ```
 
 To accept more codes, list them all in one place. A reference *inside* `status`
@@ -238,7 +240,8 @@ To accept more codes, list them all in one place. A reference *inside* `status`
 A stage's [`retry.on`](retry.md#which-failures-are-retried) lists alternatives too: any one
 kind of failure it names makes another attempt. A sibling `["request"]` written
 beside a shared `{"on": ["verify"]}` to narrow it would retry both, resending a
-request that timed out, so `retry.on` merges whole as well (`Merge conflict at on`).
+request that timed out, so `retry.on` merges whole as well (a merge conflict at the
+stage's `retry.on`).
 
 ### JMESPath expectations merge whole
 
@@ -266,7 +269,7 @@ adds the `count` check to the fragment's three, while
 {"$merge": "common.json#/checks", "verify": {"jmespath": {"price": {"lt": 100}}}}
 ```
 
-fails with `Merge conflict at verify.jmespath.price`: write the whole matcher
+fails with a merge conflict at the step's `verify.jmespath.price`: write the whole matcher
 in one place, or build it from the shared one by writing the reference at the
 expectation itself. There its siblings are one value composed on purpose, not
 a second one written for the same expression, so they merge key by key:
@@ -282,7 +285,7 @@ still agree whole, an array or an object as much as a number:
 {"verify": {"jmespath": {"meta": {"$merge": "common.json#/checks/verify/jmespath/meta", "eq": {"size": 2}}}}}
 ```
 
-fails with `Merge conflict at eq` rather than checking `{"page": 1, "size": 2}`,
+fails with a merge conflict at the expectation's `eq` rather than checking `{"page": 1, "size": 2}`,
 which neither side wrote, and two `contains` arrays conflict rather than
 concatenate. To build an operand from a shared one, write the reference inside
 it:

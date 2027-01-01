@@ -60,13 +60,51 @@ class TestSiblingMergePolicy:
     )
     def test_differing_values_conflict(self, create_json_files, base, sibling):
         files = create_json_files({"base.json": {"value": base}, "main.json": {"data": {"$ref": "base.json", "value": sibling}}})
-        with pytest.raises(ReferenceResolverError, match="Merge conflict at value"):
+        with pytest.raises(ReferenceResolverError, match=r"^Merge conflict at data\.value between "):
             load_json(files["main.json"])
 
     @pytest.mark.parametrize("value", [42, None, True])
     def test_equal_values_merge(self, create_json_files, value):
         files = create_json_files({"base.json": {"value": value}, "main.json": {"data": {"$ref": "base.json", "value": value}}})
         assert load_json(files["main.json"])["data"] == {"value": value}
+
+    def test_conflict_names_its_place_in_the_document_and_the_reference(self, create_json_files):
+        """Four stages include one fragment and only the third writes a value
+        the fragment sets: the message names that stage, by the position in
+        the document and not in the merge, the reference the value came by,
+        and the rule, which is the first thing an override runs into."""
+        stage = {"$include": "frag.json#/login"}
+        files = create_json_files(
+            {
+                "frag.json": {"login": {"request": {"url": "/login", "timeout": 5}}},
+                "main.json": {"stages": [stage, stage, {**stage, "request": {"timeout": 10}}, stage]},
+            }
+        )
+        with pytest.raises(ReferenceResolverError) as excinfo:
+            load_json(files["main.json"])
+        assert str(excinfo.value) == "Merge conflict at stages[2].request.timeout between $include 'frag.json#/login' and the keys beside it: a reference adds and never overrides"
+
+    def test_conflict_prints_neither_value(self, create_json_files):
+        """Either side may be a credential, and the resolver knows no
+        redaction rules: the message names the place, never what is there."""
+        files = create_json_files(
+            {
+                "base.json": {"headers": {"Authorization": "Bearer from-the-fragment"}},
+                "main.json": {"request": {"$merge": "base.json", "headers": {"Authorization": "Bearer written-here"}}},
+            }
+        )
+        with pytest.raises(ReferenceResolverError) as excinfo:
+            load_json(files["main.json"])
+        message = str(excinfo.value)
+        assert message.startswith("Merge conflict at request.headers.Authorization between $merge 'base.json' and the keys beside it: ")
+        assert "Bearer" not in message
+
+    def test_conflict_quotes_a_key_that_is_not_one_path_segment(self, create_json_files):
+        """As the validator's locations do: a dotted key read as two segments
+        would name a position that does not exist."""
+        files = create_json_files({"base.json": {"data.id": 1}, "main.json": {"checks": [{"$ref": "base.json", "data.id": 3}]}})
+        with pytest.raises(ReferenceResolverError, match=r'^Merge conflict at checks\[0\]\["data\.id"\] between \$ref \'base\.json\' '):
+            load_json(files["main.json"])
 
 
 class TestSchemaKeyPassthrough:

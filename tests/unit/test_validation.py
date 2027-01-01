@@ -13,12 +13,13 @@ import sys
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 import pytest_httpchain.validation.deep as validation_deep
 import pytest_httpchain.validation.discovery as discovery
 import pytest_httpchain.validation.validate as validation_validate
 from pytest_httpchain.body_schema import BodySchema
-from pytest_httpchain.models import JMESPathMatcher
+from pytest_httpchain.models import JMESPathMatcher, Scenario
 from pytest_httpchain.validation import SEVERITY, DiagnosticCode, DiscoveryError, load_scenario, resolve_root_path, validate_paths, validate_scenario
 from pytest_httpchain.validation.deep import _method_problem
 from tests.unit.helpers import LOADABLE_BUT_DEEP, TOO_DEEP_TO_PARSE, TOO_DEEP_TO_WALK, nested, on_bounded_stack
@@ -54,6 +55,12 @@ def _connection_stage(name="c", response=None, **step):
 
 
 _DEV = {"connections": {"dev": {"adapter": "userfuncs:GoodAdapter"}}}
+
+
+def _merge_conflict(where, reference):
+    """The HTTPCHAIN012 message of a sibling that differs from what
+    ``reference`` brings at ``where``, a position in the document."""
+    return f"JSON reference resolution error: Merge conflict at {where} between {reference} and the keys beside it: a reference adds and never overrides"
 
 
 def _write(directory, stages, **top):
@@ -239,6 +246,12 @@ def test_clean_fixture_has_no_diagnostics(datadir, fixture):
 # (`tests.unit.models.helpers`).
 _GRAPHQL = "stages -> 0 -> request -> body -> graphql -> graphql"
 
+# What HTTPCHAIN000 says of an object told by its key, a body or a response
+# step, that holds none of the keys: the kinds, and for a step how `response`
+# holds its steps.
+_BODY_KINDS = "json, xml, form, text, base64, binary, bytes, msgpack, files, multipart, graphql"
+_STEPS_HINT = """"response" is a list of steps ([{"verify": {...}}]), and written as an object its keys are the steps' names ({"check": {"verify": {...}}})"""
+
 DIAGNOSED = [
     ("does_not_exist.json", [(C.FILE_NOT_FOUND, None, "File not found")]),
     # A directory holding no file pytest would collect: its one scenario is
@@ -261,9 +274,52 @@ DIAGNOSED = [
     ("jsonc_double_comma.json", [(C.INVALID_JSON, None, r"^Invalid JSON syntax: Expecting value: line 5 column 113 \(char \d+\)$")]),
     # A stage with neither a request nor a connection fails on the rule itself.
     ("schema_error.json", [(C.SCHEMA, "stages -> 0", "A stage sets exactly one of: request, connection")]),
-    # Models forbid extra keys: a typo fails naming the key and its location.
-    ("request_field_typo.json", [(C.SCHEMA, "stages -> 0 -> request -> headerz", "Extra inputs are not permitted")]),
-    ("toplevel_vars_unknown_key.json", [(C.SCHEMA, "vars", "Extra inputs are not permitted")]),
+    # Models forbid extra keys: a typo fails naming the key and its location,
+    # and the field of the model refusing it that the key is close to.
+    ("request_field_typo.json", [(C.SCHEMA, "stages -> 0 -> request -> headerz", r": Extra inputs are not permitted; did you mean 'headers'\?$")]),
+    # A stage's `request` misspelled is the unknown key alone: the rule that a
+    # stage sets one is not checked once a key is refused.
+    ("stage_request_typo.json", [(C.SCHEMA, "stages -> 0 -> requests", r": Extra inputs are not permitted; did you mean 'request'\?$")]),
+    # A key other HTTP clients take, close to no field of a request: where
+    # its value goes.
+    ("request_json_key.json", [(C.SCHEMA, "stages -> 0 -> request -> json", r': Extra inputs are not permitted; did you mean "body": \{"json": \.\.\.\}\?$')]),
+    # Close to no field: nothing is suggested ('marks' shares three letters).
+    ("toplevel_vars_unknown_key.json", [(C.SCHEMA, "vars", r": Extra inputs are not permitted$")]),
+    # A step written where the list of steps goes is read as steps by name,
+    # and its content as a step: the error says what a step is and how
+    # `response` holds them, not pydantic's "Input tag ... found using
+    # discriminator()".
+    (
+        "response_steps_as_object.json",
+        [
+            (
+                C.SCHEMA,
+                "stages -> 0 -> response -> 0",
+                rf": A response step is an object whose key names its kind \(save, verify\), and 'status' is not one: {re.escape(_STEPS_HINT)}$",
+            )
+        ],
+    ),
+    (
+        "body_kind_unknown.json",
+        [
+            (
+                C.SCHEMA,
+                "stages -> 0 -> request -> body",
+                rf": A body is an object whose key names its kind \({_BODY_KINDS}\), and 'jsn' is not one$",
+            )
+        ],
+    ),
+    # A JMESPath expression's refusal carries the parser's reason, its column.
+    (
+        "jmespath_syntax_error.json",
+        [
+            (
+                C.SCHEMA,
+                "stages -> 0 -> response -> 0 -> save -> save -> jmespath -> jmespath -> first -> function-after[validate_jmespath_expression(), str]",
+                r': Value error, Invalid JMESPath expression: invalid token: Parse error at column 11, token "1" \(NUMBER\)$',
+            )
+        ],
+    ),
     ("duplicate_stage_names.json", [(C.DUPLICATE_STAGE, "stages", r"\['dup'\]")]),
     ("fixture_var_conflict.json", [(C.FIXTURE_CONFLICT, None, r"\['token'\]")]),
     # M6: a malformed marker crashes collection, so the pre-flight gate errors too.
@@ -987,6 +1043,130 @@ def test_fixture_diagnostics(datadir, fixture, expected):
     assert result.valid is not any(SEVERITY[code] == "error" for code, _, _ in expected)
 
 
+def _schema_errors(tmp_path, scenario):
+    """The HTTPCHAIN000 findings of ``scenario``, each ``(location, message)``
+    less the words every one starts with."""
+    path = tmp_path / "test_x.http.json"
+    path.write_text(json.dumps(scenario))
+    result = validate_scenario(path)
+    assert _codes(result) == [C.SCHEMA] * len(result.diagnostics)
+    return [(d.location, d.message.removeprefix(f"Schema validation failed: {d.location}: ")) for d in result.diagnostics]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "where", "meant"),
+    [
+        pytest.param({"stages": [_stage(reponse=[])]}, "stages -> 0 -> reponse", "'response'", id="stage"),
+        pytest.param({"stages": [_stage(request={"url": "http://server/x", "methd": "GET"})]}, "stages -> 0 -> request -> methd", "'method'", id="request"),
+        pytest.param({"stages": {"s": _stage(request={"url": "http://server/x", "methd": "GET"})}}, "stages -> 0 -> request -> methd", "'method'", id="stages-keyed-by-name"),
+        # The two levels spell one setting differently: each names its own.
+        pytest.param(
+            {"stages": [_stage(request={"url": "http://server/x", "follow_redirects": False})]},
+            "stages -> 0 -> request -> follow_redirects",
+            "'allow_redirects'",
+            id="request-redirects",
+        ),
+        pytest.param({"client": {"allow_redirects": False}, "stages": [_stage()]}, "client -> allow_redirects", "'follow_redirects'", id="client-redirects"),
+        # Through a union's member tags, which are no keys of the document.
+        pytest.param({"stages": [_stage(response=[{"verify": {"staus": 200}}])]}, "stages -> 0 -> response -> 0 -> verify -> verify -> staus", "'status'", id="verify"),
+        pytest.param(
+            {"substitutions": [{"functions": {"f": {"name": "m:f", "kwarg": {}}}}], "stages": [_stage()]},
+            "substitutions -> 0 -> functions -> functions -> f -> UserFunctionKwargs -> kwarg",
+            "'kwargs'",
+            id="user-function",
+        ),
+        pytest.param({"stages": [_stage(request={"url": "http://server/x", "data": {"a": 1}})]}, "stages -> 0 -> request -> data", "'body'", id="data-key-of-another-client"),
+        # Field names are lower case: another case is the field all the same.
+        pytest.param({"stages": [_stage(request={"URL": "http://server/x"})]}, "stages -> 0 -> request -> URL", "'url'", id="another-case"),
+    ],
+)
+def test_unknown_key_names_the_field_meant(tmp_path, scenario, where, meant):
+    found = [error for error in _schema_errors(tmp_path, scenario) if error[0] == where]
+    assert found == [(where, f"Extra inputs are not permitted; did you mean {meant}?")]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "where"),
+    [
+        pytest.param({"stages": [_stage(notes="x")]}, "stages -> 0 -> notes", id="close-to-no-field"),
+        # Three letters of four in common is no misspelling: not 'auth'.
+        pytest.param({"stages": [_stage(request={"url": "http://server/x", "path": "/x"})]}, "stages -> 0 -> request -> path", id="short-key-alike-by-chance"),
+        # `json` goes in a request's body, and means nothing to a client.
+        pytest.param({"client": {"json": {}}, "stages": [_stage()]}, "client -> json", id="alias-of-another-model"),
+        # A built-in auth beside a user function's name: `basic` is the one key.
+        pytest.param({"auth": {"basic": {"username": "u", "password": "p"}, "name": "m:f"}, "stages": [_stage()]}, "auth -> basic -> name", id="one-field-model"),
+    ],
+)
+def test_unknown_key_close_to_no_field_suggests_none(tmp_path, scenario, where):
+    assert _schema_errors(tmp_path, scenario) == [(where, "Extra inputs are not permitted")]
+
+
+@pytest.mark.parametrize(
+    ("stage", "where", "message"),
+    [
+        pytest.param(
+            _stage(response={"verify": {"status": 200}, "save": {"jmespath": {"id": "id"}}}),
+            ["stages -> 0 -> response -> 0", "stages -> 0 -> response -> 1"],
+            [
+                f"A response step is an object whose key names its kind (save, verify), and 'status' is not one: {_STEPS_HINT}",
+                f"A response step is an object whose key names its kind (save, verify), and 'jmespath' is not one: {_STEPS_HINT}",
+            ],
+            id="steps-written-as-the-response",
+        ),
+        pytest.param(
+            _stage(response=[{"verfy": {"status": 200}}]),
+            ["stages -> 0 -> response -> 0"],
+            [f"A response step is an object whose key names its kind (save, verify), and 'verfy' is not one: {_STEPS_HINT}"],
+            id="step-kind-typo",
+        ),
+        pytest.param(
+            _stage(response=[{}]),
+            ["stages -> 0 -> response -> 0"],
+            [f"A response step is an object whose key names its kind (save, verify), and this one is empty: {_STEPS_HINT}"],
+            id="empty-step",
+        ),
+        # Not an object: how `response` holds its steps is not what went wrong.
+        pytest.param(
+            _stage(response=["verify"]),
+            ["stages -> 0 -> response -> 0"],
+            ["A response step is an object whose key names its kind (save, verify), got str"],
+            id="step-not-an-object",
+        ),
+        pytest.param(
+            _stage(response=[None]),
+            ["stages -> 0 -> response -> 0"],
+            ["A response step is an object whose key names its kind (save, verify), got null"],
+            id="null-step",
+        ),
+        pytest.param(
+            _stage(request={"url": "http://server/x", "body": {}}),
+            ["stages -> 0 -> request -> body"],
+            [f"A body is an object whose key names its kind ({_BODY_KINDS}), and this one is empty"],
+            id="empty-body",
+        ),
+        pytest.param(
+            _stage(request={"url": "http://server/x", "body": "text"}),
+            ["stages -> 0 -> request -> body"],
+            [f"A body is an object whose key names its kind ({_BODY_KINDS}), got str"],
+            id="body-not-an-object",
+        ),
+    ],
+)
+def test_step_and_body_told_by_their_key_say_so(tmp_path, stage, where, message):
+    assert _schema_errors(tmp_path, {"stages": [stage]}) == list(zip(where, message, strict=True))
+
+
+def test_other_unions_told_by_key_keep_pydantics_words(tmp_path):
+    """Only a response step's and a body's are reworded: a substitution step
+    written as the ``substitutions`` object reads as pydantic words it."""
+    scenario = {"substitutions": {"vars": {"base": "x"}}, "stages": [_stage()]}
+    with pytest.raises(ValidationError) as excinfo:
+        Scenario.model_validate(scenario)
+    [error] = excinfo.value.errors()
+    assert error["type"] == "union_tag_invalid"
+    assert _schema_errors(tmp_path, scenario) == [("substitutions -> 0", error["msg"])]
+
+
 def test_valid_scenario_info(datadir):
     info = validate_scenario(datadir / "valid_scenario.json").scenario_info
     assert info.num_stages == 2
@@ -1538,20 +1718,39 @@ class TestStatusListMerge:
         return lambda stages: _write(tmp_path, stages)
 
     @pytest.mark.parametrize(
-        ("stages", "where"),
+        ("stages", "where", "pointer"),
         [
-            pytest.param([_stage(response=[{"$merge": "common.json#/ok", "verify": {"status": [404]}}])], "verify.status", id="list-form-response"),
-            pytest.param([_stage(response={"checks": {"$merge": "common.json#/ok", "verify": {"status": [404]}}})], "verify.status", id="mapping-form-response"),
-            pytest.param([_stage(response={"checks": [{"$merge": "common.json#/ok", "verify": {"status": [404]}}]})], "verify.status", id="mapping-form-response-list"),
-            pytest.param([_stage(response=[{"verify": {"$merge": "common.json#/ok/verify", "status": [404]}}])], "status", id="merge-into-verify"),
-            pytest.param([{"$merge": "common.json#/stage", "response": {"checks": {"verify": {"status": [404]}}}}], "response.checks.verify.status", id="merge-into-stage"),
-            pytest.param({"s": _stage(response=[{"$merge": "common.json#/ok", "verify": {"status": [404]}}])}, "verify.status", id="mapping-form-stages"),
-            pytest.param([_stage(response=[{"$merge": "common.json#/ok", "verify": {"status": 404}}])], "verify.status", id="scalar-sibling"),
+            pytest.param([_stage(response=[{"$merge": "common.json#/ok", "verify": {"status": [404]}}])], "stages[0].response[0].verify.status", "/ok", id="list-form-response"),
+            pytest.param(
+                [_stage(response={"checks": {"$merge": "common.json#/ok", "verify": {"status": [404]}}})],
+                "stages[0].response.checks.verify.status",
+                "/ok",
+                id="mapping-form-response",
+            ),
+            pytest.param(
+                [_stage(response={"checks": [{"$merge": "common.json#/ok", "verify": {"status": [404]}}]})],
+                "stages[0].response.checks[0].verify.status",
+                "/ok",
+                id="mapping-form-response-list",
+            ),
+            pytest.param(
+                [_stage(response=[{"verify": {"$merge": "common.json#/ok/verify", "status": [404]}}])], "stages[0].response[0].verify.status", "/ok/verify", id="merge-into-verify"
+            ),
+            pytest.param(
+                [{"$merge": "common.json#/stage", "response": {"checks": {"verify": {"status": [404]}}}}],
+                "stages[0].response.checks.verify.status",
+                "/stage",
+                id="merge-into-stage",
+            ),
+            pytest.param(
+                {"s": _stage(response=[{"$merge": "common.json#/ok", "verify": {"status": [404]}}])}, "stages.s.response[0].verify.status", "/ok", id="mapping-form-stages"
+            ),
+            pytest.param([_stage(response=[{"$merge": "common.json#/ok", "verify": {"status": 404}}])], "stages[0].response[0].verify.status", "/ok", id="scalar-sibling"),
         ],
     )
-    def test_different_status_is_a_merge_conflict(self, write, stages, where):
+    def test_different_status_is_a_merge_conflict(self, write, stages, where, pointer):
         result = validate_scenario(write(stages))
-        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, f"JSON reference resolution error: Merge conflict at {where}")]
+        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, _merge_conflict(where, f"$merge 'common.json#{pointer}'"))]
 
     @pytest.mark.parametrize(
         ("step", "expected"),
@@ -1581,17 +1780,17 @@ class TestRetryOnMerge:
         return lambda stages: _write(tmp_path, stages)
 
     @pytest.mark.parametrize(
-        ("stages", "where"),
+        ("stages", "where", "pointer"),
         [
-            pytest.param([_stage(retry={"$merge": "common.json#/poll", "on": ["request"]})], "on", id="merge-into-retry"),
-            pytest.param([{"$merge": "common.json#/stage", "retry": {"on": ["request"]}}], "retry.on", id="merge-into-stage"),
-            pytest.param({"s": _stage(retry={"$merge": "common.json#/poll", "on": ["request"]})}, "on", id="mapping-form-stages"),
-            pytest.param([_stage(retry={"$merge": "common.json#/poll", "on": "request"})], "on", id="one-kind-sibling"),
+            pytest.param([_stage(retry={"$merge": "common.json#/poll", "on": ["request"]})], "stages[0].retry.on", "/poll", id="merge-into-retry"),
+            pytest.param([{"$merge": "common.json#/stage", "retry": {"on": ["request"]}}], "stages[0].retry.on", "/stage", id="merge-into-stage"),
+            pytest.param({"s": _stage(retry={"$merge": "common.json#/poll", "on": ["request"]})}, "stages.s.retry.on", "/poll", id="mapping-form-stages"),
+            pytest.param([_stage(retry={"$merge": "common.json#/poll", "on": "request"})], "stages[0].retry.on", "/poll", id="one-kind-sibling"),
         ],
     )
-    def test_different_on_is_a_merge_conflict(self, write, stages, where):
+    def test_different_on_is_a_merge_conflict(self, write, stages, where, pointer):
         result = validate_scenario(write(stages))
-        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, f"JSON reference resolution error: Merge conflict at {where}")]
+        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, _merge_conflict(where, f"$merge 'common.json#{pointer}'"))]
 
     def test_equal_on_keeps_and_other_keys_still_merge(self, write):
         scenario, raw = load_scenario(write([_stage(retry={"$merge": "common.json#/poll", "on": ["verify"], "backoff": 2})]))
@@ -1627,7 +1826,9 @@ class TestJmespathExpectationMerge:
     )
     def test_different_expectation_is_a_merge_conflict(self, write, jmespath, where):
         result = validate_scenario(write({"$merge": "common.json#/checks", "verify": {"jmespath": jmespath}}))
-        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, f"JSON reference resolution error: Merge conflict at verify.jmespath.{where}")]
+        assert [(d.code, d.message) for d in result.diagnostics] == [
+            (C.REF_ERROR, _merge_conflict(f"stages[0].response[0].verify.jmespath.{where}", "$merge 'common.json#/checks'"))
+        ]
 
     @pytest.mark.parametrize(
         ("jmespath", "where"),
@@ -1641,7 +1842,7 @@ class TestJmespathExpectationMerge:
     def test_true_is_not_one_when_merging(self, tmp_path, jmespath, where):
         (tmp_path / "flags.json").write_text(json.dumps({"verify": {"jmespath": {"flags": [True], "meta": {"eq": {"active": True}}}}}))
         result = validate_scenario(_write(tmp_path, [_stage(response=[{"$merge": "flags.json", "verify": {"jmespath": jmespath}}])]))
-        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, f"JSON reference resolution error: Merge conflict at verify.jmespath.{where}")]
+        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, _merge_conflict(f"stages[0].response[0].verify.jmespath.{where}", "$merge 'flags.json'"))]
 
     @pytest.mark.parametrize(
         ("expectation", "merged"),
@@ -1679,7 +1880,7 @@ class TestJmespathExpectationMerge:
         (tmp_path / "matcher.json").write_text(json.dumps(fragment))
         key = next(iter(sibling))
         result = validate_scenario(_write(tmp_path, [_stage(response=[{"verify": {"jmespath": {"x": {"$merge": "matcher.json", **sibling}}}}])]))
-        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, f"JSON reference resolution error: Merge conflict at {key}")]
+        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, _merge_conflict(f"stages[0].response[0].verify.jmespath.x.{key}", "$merge 'matcher.json'"))]
 
     @pytest.mark.parametrize(
         ("operand", "equal"),
@@ -1715,7 +1916,7 @@ class TestJmespathExpectationMerge:
         (tmp_path / "common.json").write_text(json.dumps({"expect": {"match": self.CHECKS["verify"]["jmespath"]}}))
         stage = _connection_stage(expect={"$merge": "common.json#/expect", "match": match})
         result = validate_scenario(_write(tmp_path, [stage], **_DEV))
-        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, f"JSON reference resolution error: Merge conflict at match.{where}")]
+        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, _merge_conflict(f"stages[0].connection.expect.match.{where}", "$merge 'common.json#/expect'"))]
 
     def test_connection_match_other_expressions_merge(self, tmp_path):
         (tmp_path / "common.json").write_text(json.dumps({"expect": {"match": {"tags": ["a"]}}}))

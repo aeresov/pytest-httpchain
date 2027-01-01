@@ -19,6 +19,7 @@ from urllib.parse import unquote
 import graphql
 import httpx
 import jmespath
+import jmespath.exceptions
 import jsonschema
 import pydantic_core
 from pydantic import (
@@ -61,9 +62,11 @@ def as_rendered(value: str, info: ValidationInfo) -> str:
     return value if info.context is RENDERED else unescape(value)
 
 
-def create_string_validator(validation_func: Callable[[str], Any], error_message: str, *, name: str) -> Callable[[str, ValidationInfo], str]:
+def create_string_validator(validation_func: Callable[[str], Any], error_message: str | Callable[[Exception], str], *, name: str) -> Callable[[str, ValidationInfo], str]:
     """Factory for a literal's validator: ``validation_func`` judges the text
     the literal is used as (`as_rendered`), and the value is kept as written.
+    A refusal reads ``error_message``, or what it makes of the exception
+    ``validation_func`` raised.
 
     The validator is called ``name``, the name it is bound to: pydantic tags
     a union's member by its validator's name in an error's location
@@ -73,7 +76,7 @@ def create_string_validator(validation_func: Callable[[str], Any], error_message
         try:
             validation_func(as_rendered(v, info))
         except Exception as e:
-            raise ValueError(error_message) from e
+            raise ValueError(error_message(e) if callable(error_message) else error_message) from e
         return v
 
     validator.__name__ = validator.__qualname__ = name
@@ -189,7 +192,27 @@ def validate_schema_file_ref(value: Any, handler: ValidatorFunctionWrapHandler) 
     return v
 
 
-validate_jmespath_expression = create_string_validator(jmespath.compile, "Invalid JMESPath expression", name="validate_jmespath_expression")
+# What some of jmespath's messages start with, before the reason: the
+# refusal's own words over again.
+_JMESPATH_LEAD_IN = re.compile(r"^(?:Invalid|Bad) jmespath expression: ", re.IGNORECASE)
+
+
+def _invalid_jmespath(e: Exception) -> str:
+    """What an expression `jmespath.compile` refused with ``e`` is told: with
+    the parser's reason where ``e`` is the parser's own, a syntax error or
+    an empty expression. The reason is the first line of its message, which
+    names the column; the lines after it draw the expression with a caret
+    under it. Any other exception says nothing of the expression (jmespath
+    1.0.0's cache raised a ``TypeError`` once it held 128), so its text is
+    no reason."""
+    message = "Invalid JMESPath expression"
+    if not isinstance(e, jmespath.exceptions.ParseError | jmespath.exceptions.EmptyExpressionError):
+        return message
+    reason = _JMESPATH_LEAD_IN.sub("", str(e).partition("\n")[0]).removesuffix(":").removesuffix(", for expression")
+    return f"{message}: {reason}" if reason else message
+
+
+validate_jmespath_expression = create_string_validator(jmespath.compile, _invalid_jmespath, name="validate_jmespath_expression")
 
 
 def validate_jmespath_key(v: str) -> str:
@@ -205,7 +228,7 @@ def validate_jmespath_key(v: str) -> str:
     except Exception as e:
         if contains_template(v):
             raise ValueError("Invalid JMESPath expression: a key is never rendered, only the value it maps to, so it cannot hold a template") from e
-        raise ValueError("Invalid JMESPath expression") from e
+        raise ValueError(_invalid_jmespath(e)) from e
     return v
 
 
@@ -689,7 +712,7 @@ def validate_match_expression(v: str) -> str:
     try:
         jmespath.compile(v)
     except Exception as e:
-        raise ValueError("Invalid JMESPath expression") from e
+        raise ValueError(_invalid_jmespath(e)) from e
     return v
 
 

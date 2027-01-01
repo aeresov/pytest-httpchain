@@ -1,15 +1,17 @@
 """The load + $ref-resolve + model-validate path shared by the CLI and pytest collection."""
 
+import difflib
 import json
 import warnings
 from pathlib import Path
 from typing import Any
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
+from pydantic_core import ErrorDetails
 
 from pytest_httpchain.constants import DEFAULT_REF_PARENT_TRAVERSAL_DEPTH
 from pytest_httpchain.jsonref import FileLoadError, InvalidJSONError, ReferenceResolverError, load_json
-from pytest_httpchain.models import Scenario, without_template_hints
+from pytest_httpchain.models import Request, Scenario, model_at, without_template_hints
 from pytest_httpchain.validation.diagnostics import Diagnostic, DiagnosticCode, diag
 from pytest_httpchain.validation.discovery import pytest_rootdir
 from pytest_httpchain.warnings import AmbiguousReferenceWarning
@@ -154,6 +156,77 @@ def load_scenario(path: Path, *, root_path: Path | None = None, ref_parent_trave
     return Scenario.model_validate(test_data), test_data
 
 
+# Keys other HTTP clients take for what a field here holds, and that read like
+# no field here: by the model refusing the key, what to write in its place, as
+# the message words it.
+_OTHER_CLIENTS_KEYS: dict[tuple[type[BaseModel], str], str] = {
+    (Request, "json"): '"body": {"json": ...}',
+    (Request, "data"): "'body'",
+}
+
+# How alike (difflib's ratio) a field's name is to an unknown key for the key
+# to be read as the field misspelled: one letter wrong in five, or one letter
+# more or less. difflib's own 0.6 reads 'vars' as 'marks', and 0.75 'path' as
+# 'auth'.
+_MISSPELLING = 0.8
+
+
+def _field_meant(loc: tuple[int | str, ...]) -> str | None:
+    """What the unknown key a model error's location ends in stands for, as
+    its message words it, or None: what another HTTP client's key is written
+    as here, else the field it misspells, of the model refusing it
+    (`model_at`)."""
+    model, key = model_at(Scenario, loc[:-1]), loc[-1]
+    if model is None or not isinstance(key, str):
+        return None
+    if (model, key) in _OTHER_CLIENTS_KEYS:
+        return _OTHER_CLIENTS_KEYS[model, key]
+    # Every field's name is lower case, so a key in another case is compared as one.
+    close = difflib.get_close_matches(key.lower(), model.model_fields, n=1, cutoff=_MISSPELLING)
+    return repr(close[0]) if close else None
+
+
+def _told_by_key(what: str, error: ErrorDetails) -> str:
+    """The message of an object told by its key (a body, a response step)
+    that holds none of the keys, or is no object: the keys, and what was
+    found in their place, by its key or its type, never its value."""
+    value, context = error["input"], error["ctx"]
+    if not isinstance(value, dict):
+        found = f"got {'null' if value is None else type(value).__name__}"
+    elif not value:
+        found = "and this one is empty"
+    else:
+        found = f"and {context['tag']!r} is not one"
+    kinds = context["expected_tags"].replace("'", "")
+    return f"{what} is an object whose key names its kind ({kinds}), {found}"
+
+
+def _model_error_text(error: ErrorDetails) -> str:
+    """One of the model's errors as HTTPCHAIN000 words it: pydantic's own
+    message, but for the two an author meets first.
+
+    An unknown key ("Extra inputs are not permitted") also names the field it
+    stands for, where one is found (`_field_meant`). A body or a response
+    step holding none of the keys that tell its kind says what one is, in
+    place of "Input tag 'status' found using discriminator() does not match
+    any of the expected tags". A step's also says how ``response`` holds its
+    steps, since ``"response": {"verify": {...}}`` ends here: an object there
+    is steps by name, so that one is a step named verify, and its content is
+    read as the step.
+    """
+    match error["type"], error["loc"]:
+        case "extra_forbidden", loc if (meant := _field_meant(loc)) is not None:
+            return f"{error['msg']}; did you mean {meant}?"
+        case "union_tag_invalid", ("stages", int(), "request", "body"):
+            return _told_by_key("A body", error)
+        case "union_tag_invalid", ("stages", int(), "response", int()):
+            text = _told_by_key("A response step", error)
+            if isinstance(error["input"], dict):
+                text += """: "response" is a list of steps ([{"verify": {...}}]), and written as an object its keys are the steps' names ({"check": {"verify": {...}}})"""
+            return text
+    return error["msg"]
+
+
 def load_with_diagnostics(
     path: Path,
     *,
@@ -206,7 +279,7 @@ def load_with_diagnostics(
             # templating it, which escapes the check it failed.
             for err in without_template_hints(e.errors()):
                 loc = " -> ".join(str(x) for x in err["loc"])
-                diagnostics.append(diag(DiagnosticCode.SCHEMA, f"Schema validation failed: {loc}: {err['msg']}", location=loc))
+                diagnostics.append(diag(DiagnosticCode.SCHEMA, f"Schema validation failed: {loc}: {_model_error_text(err)}", location=loc))
         except Exception as e:
             diagnostics.append(diag(DiagnosticCode.PARSE_ERROR, f"Failed to parse JSON file: {e}"))
 
