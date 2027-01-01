@@ -94,6 +94,28 @@ def test_messagepack_body_with_a_map_key_that_is_not_text_is_shown_by_its_size(c
 
 
 @pytest.mark.parametrize(
+    "extension",
+    [
+        # MessagePack keeps the types -128 to -2 for itself, and msgpack's own
+        # extension value takes none of them.
+        pytest.param(b"\xc7\x03\xfeabc", id="reserved-type"),
+        pytest.param(b"\xd4\x80a", id="lowest-reserved-type-in-a-fixed-length-form"),
+        # Type -1 is the timestamp, of 4, 8 or 12 bytes: no hook is asked.
+        pytest.param(b"\xc7\x03\xffabc", id="timestamp-of-no-length-one-has"),
+    ],
+)
+@pytest.mark.parametrize("held", ["as-a-member", "in-an-array"])
+def test_messagepack_body_with_an_extension_value_msgpack_refuses_is_shown_by_its_size(extension, held):
+    """None of it: the body's copy is made from a read that refuses it
+    (`copy_body`), and so hides nothing. Read with a hook that took any type,
+    the body was shown whole, the password in it."""
+    value = extension if held == "as-a-member" else b"\x91" + extension
+    content = b"\x82" + msgpack.packb("password") + msgpack.packb("s3cret") + msgpack.packb("kind") + value
+    for body in _messagepack_bodies(content):
+        assert body == f"<Binary content: {len(content)} bytes>"
+
+
+@pytest.mark.parametrize(
     ("request_", "expected"),
     [
         pytest.param(

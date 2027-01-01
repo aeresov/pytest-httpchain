@@ -38,10 +38,16 @@ class _Extension:
     """An application's MessagePack extension value, as `_msgpack_body` reads
     one. Not msgpack's own ``ExtType``, a tuple, which JSON writes as a list;
     and no text, which a map could be keyed by: a map keyed by an extension
-    value stays refused, as it is where the body's copy is made."""
+    value stays refused, as it is where the body's copy is made. One that
+    ``ExtType`` refuses, of a type MessagePack keeps for itself, is refused
+    here too: the copy is made from a read with ``ExtType``, and a body that
+    read refused comes back as sent, nothing in it hidden."""
 
     code: int
     data: bytes
+
+    def __post_init__(self) -> None:
+        msgpack.ExtType(self.code, self.data)
 
 
 # What a MessagePack timestamp counts its seconds from, in UTC.
