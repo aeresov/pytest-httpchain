@@ -676,6 +676,21 @@ class TestRenderedSaveValue:
         found, at, count = rendering_module._declared_at(declared, loc)
         assert (found, at if isinstance(at, str) else None, count) == (keys, template, read)
 
+    @pytest.mark.parametrize(
+        ("value", "loc", "keys"),
+        [
+            pytest.param({"dict": {"b": "x"}, "a": "{{ t }}"}, ("dict", "a", "dict", "b"), ("a",), id="beside-a-key-of-that-name"),
+            pytest.param({"dict": {"a": "{{ t }}"}, "a": "x"}, ("dict", "dict", "dict", "a", "dict", "a"), ("dict", "a"), id="within-a-key-of-that-name"),
+            pytest.param({"dict": "{{ t }}"}, ("dict", "dict", "dict", "a"), ("dict",), id="at-a-key-of-that-name"),
+        ],
+    )
+    def test_a_json_object_s_tag_is_not_read_as_a_key(self, value, loc, keys):
+        """Pydantic puts ``dict`` before each key of a JSON value's objects.
+        Read as a key, it led past the template, and the location showed what
+        was in the value the template rendered."""
+        found, at, _ = rendering_module._declared_at(value, loc)
+        assert (found, at) == (keys, "{{ t }}")
+
 
 CANARY = "s3cret-CANARY"
 
@@ -735,7 +750,7 @@ BLOCKS = [
     *(
         ("request", Request, {"url": "http://t/", "method": "POST", "params": {"a": [1]}, "headers": {"A": "b"}, "timeout": 1, "allow_redirects": True, "auth": auth, "body": body})
         for auth, body in [
-            ({"basic": {"username": "u", "password": "p"}}, {"json": {"json": "a", "a": [1, {"b": 1}]}}),
+            ({"basic": {"username": "u", "password": "p"}}, {"json": {"json": "a", "dict": {"c": 1}, "a": [1, {"b": 1}]}}),
             ({"digest": {"username": "u", "password": "p"}}, {"xml": "<a/>"}),
             ({"bearer": "t"}, {"form": {"a": [1]}}),
             ("m:f", {"text": "a"}),

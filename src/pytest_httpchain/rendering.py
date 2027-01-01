@@ -541,6 +541,10 @@ def _declared_at(declared: Any, loc: tuple[int | str, ...]) -> tuple[_Keys, Any,
             case BaseModel() if i == read + 1 and isinstance(declared, TOLD_BY_A_KEY):
                 # Its tag, which a field of it is named too.
                 continue
+            case dict() if i == read + 1 and key == "dict" and i < len(loc) and loc[i] in declared:
+                # The tag of an object within a JSON value, ahead of its key:
+                # no key, though the object may hold one of that name.
+                continue
             case BaseModel() if key in type(declared).model_fields:
                 declared = getattr(declared, str(key))
             case dict() if key in declared:
