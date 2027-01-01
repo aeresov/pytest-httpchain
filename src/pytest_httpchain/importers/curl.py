@@ -1092,9 +1092,9 @@ class _ContinuationError(ImportSourceError):
 
 
 # What curl refuses a URL for holding, anywhere in it: a control character,
-# a space. `urlsplit` reads a URL without its tabs and line breaks, and
-# without those and the spaces before it, so with one of them in a word its
-# scheme and its credentials are not where the word shows them.
+# a space. `urlsplit` drops a tab and a line break wherever they are, and
+# any of these before the URL: read on, a word holding one has its scheme
+# and its credentials elsewhere than it shows them.
 _URL_JUNK = re.compile(r"[\x00-\x20\x7f]")
 # A URL's scheme as curl finds one: a name, a colon and slashes, of which
 # it takes one to three alike.
@@ -1231,11 +1231,11 @@ def _requests(options: _Options, warnings: list[str], data_dir: Path | None, sou
 # starting with its command, or with the alias iwr a command written by hand
 # has, and its ` continuing a line before a line of options, as around a
 # curl.exe (a POSIX shell's ` ending a line closes a command's text, or
-# opens one for the command on the next), or ending the text, a word after a
-# blank on its line, as a first line alone does. fetch(): the call the text starts
-# with, awaited or its answer given a name. cmd.exe: its ^ ending a line
-# (its continuation) or before a word's quote (its escape). None is read
-# (see `_refusal`).
+# opens one for the command on the next), or ending the text as a word
+# after others on its line, which is such a command's first line alone.
+# fetch(): the call the text starts with, awaited or its answer given a
+# name. cmd.exe: its ^ ending a line (its continuation) or before a word's
+# quote (its escape). None is read (see `_refusal`).
 _CMD_COPY = """a curl command for Windows' cmd.exe (a browser's "Copy as cURL (cmd)")"""
 _OTHER_COPIES: list[tuple[str, re.Pattern[str]]] = [
     (
@@ -1253,9 +1253,10 @@ def _refusal(error: ImportSourceError, subject: str, text: str, words: Sequence[
     itself where it looks like none. ``words`` are the command's where a
     shell split it: one that is not cmd.exe takes a cmd copy's quotes and
     leaves the ``^`` before each, so a word has one at both ends, and the
-    one that ended its line, the last word, which the text ends with. A
-    word that only starts with a ``^`` is a value of a command for a POSIX
-    shell, a regular expression say.
+    one that ended its line, the last word, which the text ends with, as
+    it does with the backtick that ended a line of PowerShell. A word that
+    only starts with a ``^`` is a value of a command for a POSIX shell, a
+    regular expression say.
 
     The error keeps the reading's own: text for a POSIX shell that is
     refused for its own reason can hold what shows another copy (a ``^"``
