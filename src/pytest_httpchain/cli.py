@@ -3,6 +3,7 @@
 ``import``, which writes one from recorded traffic."""
 
 import importlib.metadata
+import io
 import json
 import re
 import sys
@@ -16,13 +17,23 @@ import typer
 import typer.core
 from pydantic import ValidationError
 
-from pytest_httpchain.constants import check_suffix
+from pytest_httpchain.constants import SCENARIO_FILE_EXTENSIONS, check_suffix, scenario_file_pattern
 from pytest_httpchain.dataflow import DataFlow, analyze_dataflow
 from pytest_httpchain.importers import ImportResult, ImportSourceError, build_scenario, parse_curl, parse_curl_words, read_har, scenario_text, validate_text
 from pytest_httpchain.jsonref import ReferenceResolverError
 from pytest_httpchain.models import Scenario
 from pytest_httpchain.schema import build_schema
-from pytest_httpchain.validation import Diagnostic, DiagnosticCode, DiscoveryError, ValidateResult, configured_depth, load_scenario, load_scenario_json, validate_paths
+from pytest_httpchain.validation import (
+    Diagnostic,
+    DiagnosticCode,
+    DiscoveryError,
+    ValidateResult,
+    configured_depth,
+    configured_suffix,
+    load_scenario,
+    load_scenario_json,
+    validate_paths,
+)
 
 
 def _hide_flag_value_types(command: typer.core.TyperCommand | typer.core.TyperGroup, ctx: typer.Context) -> None:
@@ -124,6 +135,25 @@ def _fail(message: str) -> NoReturn:
     raise typer.Exit(1)
 
 
+def _reconfigure(stream: object, *, encoding: str | None = None, errors: str) -> None:
+    """Have a standard stream encode, or decode, as told: in ``encoding``
+    when given, else in its own, which is the platform's for a pipe or a
+    file (on Windows a code page, up to Python 3.14). One replaced by what
+    is no `io.TextIOWrapper` (an embedding host's) is left as it is."""
+    if isinstance(stream, io.TextIOWrapper):
+        stream.reconfigure(encoding=encoding, errors=errors)
+
+
+def _echo_file(text: str, nl: bool = True) -> None:
+    """Print what is a file in waiting, one redirection away: a scenario,
+    JSON, a flowchart. As UTF-8 whatever the stream's encoding, since that
+    is how the plugin, and most of what reads the others, reads a file:
+    written in a code page, an imported scenario is one `validate` refuses
+    as not UTF-8."""
+    _reconfigure(sys.stdout, encoding="utf-8", errors="backslashreplace")
+    typer.echo(text, nl=nl)
+
+
 class OutputFormat(StrEnum):
     text = "text"
     json = "json"
@@ -189,6 +219,13 @@ def main(
     ] = False,
 ) -> None:
     """pytest-httpchain command-line tools."""
+    # A report names what a scenario holds (a stage, a URL, a file) in any
+    # script, and is written in the stream's encoding, for whoever reads it
+    # there: a character that encoding lacks is written as an escape, not
+    # raised as a UnicodeEncodeError that ends the command, a valid file
+    # failing the gate.
+    for stream in (sys.stdout, sys.stderr):
+        _reconfigure(stream, errors="backslashreplace")
 
 
 def _suffix_option(value: str | None) -> str | None:
@@ -246,6 +283,30 @@ def _diagnostic_line(diagnostic: Diagnostic) -> str:
     return f"{diagnostic.severity} [{diagnostic.code}]: {diagnostic.message}{at}"
 
 
+def _not_collected(paths: list[Path], suffix: str | None) -> Callable[[Path, ValidateResult], str | None]:
+    """What to say of a file checked that a pytest run on ``paths`` would not
+    collect, its name not a scenario's (`scenario_file_pattern`), else None:
+    a file named is validated whatever its name, so one that passes may
+    still be one pytest never runs. By ``--suffix`` when given, else by the
+    suffix pytest's configuration sets for the paths, as a directory is
+    searched, whose files are collected by construction. Nothing is said
+    where that suffix cannot be read: a run over files needs none, and does
+    not stop on it."""
+    try:
+        suffix = suffix if suffix is not None else configured_suffix(paths)
+    except DiscoveryError:
+        return lambda path, result: None
+    pattern = scenario_file_pattern(suffix)
+    names = " or ".join(f"test_<name>.{suffix}{extension}" for extension in SCENARIO_FILE_EXTENSIONS)
+
+    def note(path: Path, result: ValidateResult) -> str | None:
+        if pattern.fullmatch(path.name) or any(d.code in _NOTHING_CHECKED for d in result.diagnostics):
+            return None
+        return f"pytest would not collect this file: it is not named {names}"
+
+    return note
+
+
 @app.command()
 def validate(
     paths: Annotated[list[Path], typer.Argument(help="Scenario files to validate, or directories to search for them.")],
@@ -291,8 +352,9 @@ def validate(
             "strict": strict,
             "files": [{"path": str(path), "result": result.model_dump()} for path, result in results],
         }
-        typer.echo(json.dumps(payload, indent=2, default=str))
+        _echo_file(json.dumps(payload, indent=2, default=str))
     else:
+        not_collected = _not_collected(paths, suffix)
         for path, result in results:
             if not result.valid:
                 status = "INVALID"
@@ -303,6 +365,8 @@ def validate(
             typer.echo(f"{path}: {status}")
             for diagnostic in result.diagnostics:
                 typer.echo(f"  {_diagnostic_line(diagnostic)}")
+            if note := not_collected(path, result):
+                typer.echo(f"  note: {note}")
         if summary := _summary(results):
             typer.echo(summary)
 
@@ -315,7 +379,7 @@ def schema() -> None:
 
     Writes to stdout; redirect to a file (``pytest-httpchain schema > scenario.schema.json``).
     """
-    typer.echo(json.dumps(build_schema(), indent=2, default=str))
+    _echo_file(json.dumps(build_schema(), indent=2, default=str))
 
 
 def _configured_depth(depth: int | None, path: Path) -> int:
@@ -355,7 +419,7 @@ def resolve(
     except _LOAD_ERRORS as e:
         _fail(str(e))
 
-    typer.echo(json.dumps(data, indent=2, default=str))
+    _echo_file(json.dumps(data, indent=2, default=str))
 
 
 def _load_for_inspection(path: Path, depth: int | None, root_path: Path | None = None) -> tuple[Scenario, dict]:
@@ -424,7 +488,7 @@ def show(
     if output_format is OutputFormat.json:
         payload = flow.model_dump()
         payload["description"] = sc.description or None
-        typer.echo(json.dumps(payload, indent=2, default=str))
+        _echo_file(json.dumps(payload, indent=2, default=str))
     else:
         for line in _render_show_text(scenario, sc, flow):
             typer.echo(line)
@@ -464,7 +528,7 @@ def graph(
     """Emit a Mermaid flowchart of the stage data-flow."""
     sc, test_data = _load_for_inspection(scenario, ref_parent_traversal_depth, root_path)
     flow = analyze_dataflow(sc, test_data)
-    typer.echo(_to_mermaid(flow, direction.value))
+    _echo_file(_to_mermaid(flow, direction.value))
 
 
 import_app = _Typer(no_args_is_help=True, help="Write a starter scenario from recorded traffic: a HAR file or curl commands.")
@@ -542,7 +606,10 @@ def _read_text(source: str, read: Callable[[], str]) -> str:
 
 def _read_stdin() -> str:
     """The text standard input holds, less a byte-order mark: one is
-    allowed there, as in a file."""
+    allowed there, as in a file. Read as UTF-8 whatever the stream's
+    encoding, as a file is: it is a file's bytes, or another command's,
+    and read in a code page, `José` comes out `JosÃ©` with no error."""
+    _reconfigure(sys.stdin, encoding="utf-8", errors="strict")
     return sys.stdin.read().removeprefix("\ufeff")
 
 
@@ -578,7 +645,7 @@ def _emit(result: ImportResult, warnings: list[str], output: Path | None) -> Non
     if result.files:
         typer.echo(f"note: the scenario reads these files, a relative path from the scenario's own directory: {', '.join(result.files)}", err=True)
     if output is None:
-        typer.echo(text, nl=False)
+        _echo_file(text, nl=False)
         return
     try:
         output.write_text(text, encoding="utf-8")

@@ -13,7 +13,9 @@ Ensure your test files follow the naming pattern `test_<name>.<suffix>.json` (or
 
 `pytest-httpchain validate tests/` searches a directory as pytest collects it,
 so the files it reports are the ones pytest finds, and a directory where it
-finds none fails with `HTTPCHAIN039`, naming the suffix it searched by.
+finds none fails with `HTTPCHAIN039`, naming the suffix it searched by. Given a
+file by name, it checks the file whatever it is called, and adds a `note:` line
+when pytest would not collect it.
 
 **Example valid names:**
 

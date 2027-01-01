@@ -1,9 +1,11 @@
 """Unit tests for the pytest-httpchain CLI."""
 
 import importlib.metadata
+import io
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -12,7 +14,7 @@ import typer
 import typer.rich_utils
 from typer.testing import CliRunner
 
-from pytest_httpchain.cli import _output_option, app
+from pytest_httpchain.cli import _output_option, _read_stdin, app
 from pytest_httpchain.schema import build_schema
 from tests.unit.helpers import TOO_DEEP_TO_PARSE, TOO_DEEP_TO_WALK, on_bounded_stack
 
@@ -52,19 +54,21 @@ def project(tmp_path) -> Path:
     return tmp_path
 
 
+# The scenarios below are named as pytest collects one: `validate` notes a
+# named file it would not collect.
 @pytest.fixture
 def ok_scenario(tmp_path) -> Path:
-    return _write(tmp_path / "ok.json", {"stages": [_stage("s", "https://x.test/a")]})
+    return _write(tmp_path / "test_ok.http.json", {"stages": [_stage("s", "https://x.test/a")]})
 
 
 @pytest.fixture
 def dup_scenario(tmp_path) -> Path:
-    return _write(tmp_path / "bad.json", {"stages": [_stage("dup", "https://x.test/a"), _stage("dup", "https://x.test/b")]})
+    return _write(tmp_path / "test_bad.http.json", {"stages": [_stage("dup", "https://x.test/a"), _stage("dup", "https://x.test/b")]})
 
 
 @pytest.fixture
 def warn_scenario(tmp_path) -> Path:
-    return _write(tmp_path / "warn.json", {"stages": [_stage("s", "https://x.test/{{ ghost }}")]})
+    return _write(tmp_path / "test_warn.http.json", {"stages": [_stage("s", "https://x.test/{{ ghost }}")]})
 
 
 @pytest.fixture
@@ -471,14 +475,14 @@ def test_validate_warnings(warn_scenario, args, exit_code, status):
 def test_validate_invalid_expression(tmp_path, top, stage_url, exit_code, line):
     """A lone surrogate is printed escaped: the parser's UnicodeEncodeError
     crashed validation, and the character itself crashed printing."""
-    scenario = _write(tmp_path / "x.json", {**top, "stages": [_stage("s", stage_url)]})
+    scenario = _write(tmp_path / "test_x.http.json", {**top, "stages": [_stage("s", stage_url)]})
     result = runner.invoke(app, ["validate", str(scenario)])
     assert result.exit_code == exit_code, result.output
     assert result.output.splitlines(keepends=True)[1:] == [line]
 
 
 def test_validate_multiple_files_one_bad_exits_one(ok_scenario, dup_scenario):
-    """Sorted by path (bad.json before ok.json), not in the order given, and a
+    """Sorted by path (test_bad before test_ok), not in the order given, and a
     summary closing a run over more than one file."""
     result = runner.invoke(app, ["validate", str(ok_scenario), str(dup_scenario)])
     assert result.exit_code == 1, result.output
@@ -544,6 +548,35 @@ def test_validate_deep_with_a_syspath_that_leads_to_itself(project):
     (project / "loop").symlink_to(project / "loop")
     result = runner.invoke(app, ["validate", "--deep", "--syspath", str(project / "loop"), str(f)])
     assert (result.exit_code, result.output) == (0, f"{f}: OK\n")
+
+
+def _calls(function: str) -> dict:
+    return {"stages": [_stage("s", "https://x.test/a", response=[{"verify": {"status": 200, "user_functions": [function]}}])]}
+
+
+def test_validate_deep_imports_from_the_pythonpath_pytest_reads(project, monkeypatch):
+    """A module in a directory the project's `pythonpath` names is found as a
+    run finds it, with no `--syspath` naming the directory again: it was
+    HTTPCHAIN022, "No module named", failing `--strict` on a suite that
+    passes."""
+    monkeypatch.delitem(sys.modules, "deep_pythonpath_cli_probe", raising=False)
+    (project / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
+    (project / "helpers").mkdir()
+    (project / "helpers" / "deep_pythonpath_cli_probe.py").write_text("def check(response):\n    return True\n")
+    f = _write(project / "test_deep.http.json", _calls("deep_pythonpath_cli_probe:check"))
+    result = runner.invoke(app, ["validate", "--deep", "--strict", str(f)])
+    assert (result.exit_code, result.output) == (0, f"{f}: OK\n")
+
+
+def test_validate_deep_stops_on_a_pythonpath_pytest_would_refuse(project):
+    """Before anything is checked, as on a depth it would refuse; a run that
+    imports nothing does not read the setting."""
+    (project / "pytest.ini").unlink()
+    (project / "pytest.toml").write_text('[pytest]\npythonpath = "helpers"\n')
+    f = _write(project / "test_deep.http.json", OK)
+    assert runner.invoke(app, ["validate", str(f)]).output == f"{f}: OK\n"
+    result = runner.invoke(app, ["validate", "--deep", str(f)])
+    assert (result.exit_code, result.stdout, result.stderr) == (1, "", f"error: {project / 'pytest.toml'}: pythonpath must be a list of strings, not str: 'helpers'\n")
 
 
 # --- validate over directories ---
@@ -751,6 +784,83 @@ def test_validate_directory_with_a_configuration_pytest_rejects_exits_one(tmp_pa
     assert result.stdout == ""
     assert result.stderr == f"error: {tmp_path / 'pytest.ini'}: httpchain_suffix must contain only alphanumeric characters, underscores, hyphens, and be ≤32 chars\n"
     assert runner.invoke(app, ["validate", str(tmp_path / "test_a.http.json")]).exit_code == 0
+
+
+# --- validate: a file named that pytest would not collect ---
+
+
+def _not_collected(suffix: str = "http") -> str:
+    return f"  note: pytest would not collect this file: it is not named test_<name>.{suffix}.json or test_<name>.{suffix}.jsonc\n"
+
+
+@pytest.mark.parametrize(
+    ("ini", "args", "name", "suffix"),
+    [
+        pytest.param("[pytest]\n", [], "test_login.http.json", None, id="collected"),
+        pytest.param("[pytest]\n", [], "test_login.http.jsonc", None, id="collected-jsonc"),
+        pytest.param("[pytest]\n", [], "login.http.json", "http", id="no-test-prefix"),
+        pytest.param("[pytest]\n", [], "test_login.json", "http", id="no-suffix"),
+        pytest.param("[pytest]\n", [], "test_.http.json", "http", id="no-name"),
+        # By the suffix pytest's configuration sets for the paths, or --suffix.
+        pytest.param("[pytest]\nhttpchain_suffix = api\n", [], "test_login.http.json", "api", id="not-the-configured-suffix"),
+        pytest.param("[pytest]\nhttpchain_suffix = api\n", [], "test_login.api.json", None, id="configured-suffix"),
+        pytest.param("[pytest]\n", ["--suffix", "api"], "test_login.http.json", "api", id="not-the-suffix-given"),
+        pytest.param("[pytest]\nhttpchain_suffix = api\n", ["--suffix", "http"], "test_login.http.json", None, id="suffix-given-over-configured"),
+    ],
+)
+def test_validate_notes_a_file_pytest_would_not_collect(tmp_path, ini, args, name, suffix):
+    """A file named is validated whatever its name, and passed as `OK` though
+    `pytest` runs nothing from it: a note says so, naming the name pytest
+    collects by. No finding: the exit code is the same, under --strict too."""
+    (tmp_path / "pytest.ini").write_text(ini)
+    f = _write(tmp_path / name, OK)
+    result = runner.invoke(app, ["validate", "--strict", *args, str(f)])
+    assert (result.exit_code, result.output) == (0, f"{f}: OK\n" + (_not_collected(suffix) if suffix else ""))
+
+
+def test_validate_notes_it_after_the_findings_and_for_a_named_file_only(project):
+    """After the file's findings, the extension's HTTPCHAIN013 among them,
+    before the summary. A file a directory search found is collected, and a
+    path that names nothing to check is no file."""
+    _tree(project, {"suite/test_a.http.json": OK, "notes.txt": WARNS, "login.http.json": DUPLICATE})
+    (project / "empty").mkdir()
+    result = runner.invoke(app, ["validate", *(str(project / name) for name in ("suite", "notes.txt", "login.http.json", "empty", "missing.json"))])
+    assert result.exit_code == 1, result.output
+    assert result.output == (
+        f"{project / 'empty'}: INVALID\n"
+        f"  error [HTTPCHAIN039]: No scenario files named test_<name>.http.json or test_<name>.http.jsonc in directory: {project / 'empty'}\n"
+        f"{project / 'login.http.json'}: INVALID\n"
+        "  error [HTTPCHAIN001]: Duplicate stage names found: ['dup'] (at stages)\n"
+        f"{_not_collected()}"
+        f"{project / 'missing.json'}: INVALID\n"
+        f"  error [HTTPCHAIN010]: File not found: {project / 'missing.json'}\n"
+        f"{project / 'notes.txt'}: OK with warnings\n"
+        f"  warning [HTTPCHAIN013]: File has extension '.txt' but expected '.json' or '.jsonc'. Consider renaming to use one of these extensions. (at {project / 'notes.txt'})\n"
+        "  warning [HTTPCHAIN003]: Stage 's': request references potentially undefined variable(s): ['ghost'] (at stages[0].request)\n"
+        f"{_not_collected()}"
+        f"{project / 'suite' / 'test_a.http.json'}: OK\n"
+        "3 files checked, 1 with errors, 1 with warnings, 1 path not found, 1 directory without scenario files\n"
+    )
+
+
+def test_validate_json_payload_holds_no_note(project):
+    """The payload has findings only, and its shape is unchanged."""
+    f = _write(project / "login.http.json", OK)
+    result = runner.invoke(app, ["validate", "--format", "json", str(f)])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert (list(payload), list(payload["files"][0]), payload["files"][0]["result"]["diagnostics"]) == (["valid", "strict", "files"], ["path", "result"], [])
+    assert "would not collect" not in result.output
+
+
+def test_validate_notes_nothing_when_the_suffix_cannot_be_read(tmp_path):
+    """Files named alone need no suffix: a configuration pytest could not
+    read, or a suffix it would refuse, does not stop the run, which cannot
+    say what pytest would collect."""
+    (tmp_path / "pytest.ini").write_text("[pytest]\nhttpchain_suffix = a.b\n")
+    f = _write(tmp_path / "login.http.json", OK)
+    result = runner.invoke(app, ["validate", str(f)])
+    assert (result.exit_code, result.output) == (0, f"{f}: OK\n")
 
 
 # --- schema / resolve ---
@@ -1423,3 +1533,159 @@ def test_import_har_of_a_missing_file_exits_one(tmp_path):
     result = runner.invoke(app, ["import", "har", str(tmp_path / "missing.har")])
     assert result.exit_code == 1
     assert result.stderr.startswith(f"error: cannot read {tmp_path / 'missing.har'}: ")
+
+
+# --- the encoding of the standard streams ---
+
+# What Python gives a pipe or a file on Windows, up to 3.14, is the ANSI code
+# page, and on any system what the locale or PYTHONIOENCODING names: here as
+# the runner's charset. cp1252 has no Cyrillic; cp932 has, and lacks `é`
+# and the `·` of `show`.
+NAMED = {"stages": [_stage("создать", "https://x.test/{{ ghost }}"), _stage("café", "https://x.test/{{ ghost }}")]}
+ACCENTED = 'curl https://api.test/a -H \'Content-Type: application/json\' -d \'{"name": "José", "city": "日本"}\''
+
+
+def _runner(charset: str) -> CliRunner:
+    return CliRunner(charset=charset, env={"COLUMNS": "200"})
+
+
+@pytest.mark.parametrize("charset", ["cp1252", "cp932"])
+@pytest.mark.parametrize("command", ["validate", "show"])
+def test_a_report_escapes_what_the_stream_cannot_encode(tmp_path, charset, command):
+    """A report for a reader keeps the stream's encoding, and writes a
+    character it lacks as an escape: a stage named in another script, or the
+    `·` of `show`, ended the command in a UnicodeEncodeError, a valid file
+    failing the gate."""
+    scenario = tmp_path / "test_named.http.json"
+    scenario.write_text(json.dumps(NAMED, ensure_ascii=False), encoding="utf-8")
+    expected = runner.invoke(app, [command, str(scenario)])
+    result = _runner(charset).invoke(app, [command, str(scenario)])
+    assert (result.exit_code, result.exception) == (0, None)
+    assert result.stdout == expected.stdout.encode(charset, "backslashreplace").decode(charset)
+    assert "создать" in expected.stdout
+    assert "café" in expected.stdout
+    assert ("\\u0441" in result.stdout, "caf\\xe9" in result.stdout) == (charset == "cp1252", charset == "cp932")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["schema"], id="schema"),
+        pytest.param(["resolve", "{scenario}"], id="resolve"),
+        pytest.param(["graph", "{scenario}"], id="graph"),
+        pytest.param(["validate", "--format", "json", "{scenario}"], id="validate-json"),
+        pytest.param(["show", "--format", "json", "{scenario}"], id="show-json"),
+        pytest.param(["import", "curl", ACCENTED], id="import-curl"),
+        pytest.param(["import", "har", str(HAR_EXAMPLE)], id="import-har"),
+    ],
+)
+def test_a_file_in_waiting_is_written_as_utf8_whatever_the_streams_encoding(tmp_path, args):
+    """What a command prints to be kept as a file, a redirection away, is
+    UTF-8, as every file the plugin reads is: here on a stream no byte of
+    whose encoding is UTF-8's."""
+    scenario = tmp_path / "test_named.http.json"
+    scenario.write_text(json.dumps(NAMED, ensure_ascii=False), encoding="utf-8")
+    args = [arg.format(scenario=scenario) if arg == "{scenario}" else arg for arg in args]
+    expected = runner.invoke(app, args)
+    result = _runner("utf-16").invoke(app, args)
+    assert (result.exit_code, result.exception) == (expected.exit_code, None) == (0, None)
+    assert result.stdout_bytes.decode("utf-8").replace("\r\n", "\n") == expected.stdout
+
+
+@pytest.mark.parametrize("charset", ["cp1252", "cp932"])
+def test_import_curl_writes_a_file_validate_reads_whatever_the_streams_encoding(tmp_path, charset):
+    """`import ... > file` wrote the file in the code page: one `validate`
+    then refused as not UTF-8, or none at all for a character it lacks."""
+    result = _runner(charset).invoke(app, ["import", "curl", ACCENTED])
+    assert (result.exit_code, result.exception) == (0, None)
+    redirected = tmp_path / "test_c.http.json"
+    redirected.write_bytes(result.stdout_bytes)
+    assert runner.invoke(app, ["validate", "--strict", str(redirected)]).output == f"{redirected}: OK\n"
+    assert json.loads(result.stdout_bytes)["stages"][0]["request"]["body"] == {"json": {"name": "José", "city": "日本"}}
+
+
+@pytest.mark.parametrize("charset", ["cp1252", "cp932"])
+@pytest.mark.parametrize(
+    ("source", "given", "body"),
+    [
+        pytest.param("curl", ACCENTED, {"json": {"name": "José", "city": "日本"}}, id="curl"),
+        pytest.param(
+            "har",
+            json.dumps(
+                {
+                    "log": {
+                        "entries": [
+                            {"request": {"method": "POST", "url": "https://a.test/x", "postData": {"mimeType": "text/plain", "text": "José 日本"}}, "response": {"status": 200}}
+                        ]
+                    }
+                },
+                ensure_ascii=False,
+            ),
+            {"text": "José 日本"},
+            id="har",
+        ),
+    ],
+)
+def test_import_reads_stdin_as_utf8_whatever_the_streams_encoding(tmp_path, charset, source, given, body):
+    """What stdin gives is a file's bytes, and a file is UTF-8: read in the
+    code page, `José` became `JosÃ©` in a scenario that passed `validate`."""
+    output = tmp_path / "test_b.http.json"
+    result = _runner(charset).invoke(app, ["import", source, "-o", str(output), "-"], input=given.encode("utf-8"))
+    assert (result.exit_code, result.exception) == (0, None), result.stderr
+    assert json.loads(output.read_text(encoding="utf-8"))["stages"][0]["request"]["body"] == body
+
+
+@pytest.mark.parametrize("source", ["curl", "har"])
+def test_import_of_stdin_that_is_not_utf8_exits_one(tmp_path, source):
+    """Whatever the stream's encoding would have made of the bytes: here
+    Latin-1 text, which cp1252 reads."""
+    output = tmp_path / "test_b.http.json"
+    result = _runner("cp1252").invoke(app, ["import", source, "-o", str(output), "-"], input="curl https://api.test/a -d 'name=José'".encode("latin-1"))
+    assert (result.exit_code, result.stdout) == (1, "")
+    assert result.stderr == "error: cannot read stdin: 'utf-8' codec can't decode byte 0xe9 in position 36: invalid continuation byte\n"
+    assert not output.exists()
+
+
+def test_a_stream_that_takes_no_encoding_is_read_as_it_is(monkeypatch):
+    """A standard stream a host replaced with its own, which cannot be told
+    how to decode, gives the text it gives."""
+    monkeypatch.setattr(sys, "stdin", io.StringIO("\ufeffcurl https://api.test/a"))
+    assert _read_stdin() == "curl https://api.test/a"
+
+
+def _cli(args: list[str], encoding: str, stdin: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+    """The command in a process of its own, its standard streams pipes in
+    ``encoding``, as PYTHONIOENCODING sets it over any locale or UTF-8 mode."""
+    env = {**os.environ, "PYTHONIOENCODING": encoding, "COLUMNS": "200"}
+    return subprocess.run([sys.executable, "-m", "pytest_httpchain.cli", *args], input=stdin, capture_output=True, env=env, check=False)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("encoding", ["cp1252", "cp932"])
+def test_a_process_whose_streams_are_in_a_code_page(tmp_path, encoding):
+    """The commands of the tests above, run as a Windows CI runner runs
+    them, stdout a pipe in the code page: none ends in a traceback, a report
+    keeps the encoding, and what is a file in waiting is UTF-8."""
+    scenario = tmp_path / "test_named.http.json"
+    scenario.write_text(json.dumps(NAMED, ensure_ascii=False), encoding="utf-8")
+
+    def text(args: list[str]) -> str:
+        return runner.invoke(app, args).stdout
+
+    for command in ("validate", "show"):
+        done = _cli([command, str(scenario)], encoding)
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.decode(encoding).replace("\r\n", "\n") == text([command, str(scenario)]).encode(encoding, "backslashreplace").decode(encoding)
+
+    done = _cli(["graph", str(scenario)], encoding)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.decode("utf-8").replace("\r\n", "\n") == text(["graph", str(scenario)])
+
+    done = _cli(["import", "curl", ACCENTED], encoding)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)["stages"][0]["request"]["body"] == {"json": {"name": "José", "city": "日本"}}
+
+    output = tmp_path / "test_b.http.json"
+    done = _cli(["import", "curl", "-o", str(output), "-"], encoding, stdin=ACCENTED.encode("utf-8"))
+    assert done.returncode == 0, done.stderr
+    assert json.loads(output.read_text(encoding="utf-8"))["stages"][0]["request"]["body"] == {"json": {"name": "José", "city": "日本"}}

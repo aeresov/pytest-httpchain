@@ -1,5 +1,6 @@
 """Reference resolution for JSON files."""
 
+import codecs
 import json
 import re
 from collections.abc import Callable
@@ -110,7 +111,12 @@ def _parse_json_rejecting_duplicates(path: Path) -> Any:
     try:
         text = path.read_text(encoding="utf-8-sig")
     except UnicodeDecodeError as e:
-        raise InvalidJSONError(f"{path} is not valid UTF-8: {e}") from e
+        why = str(e)
+        if e.start == 0 and e.object[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+            # The decoder's words, "byte 0xff in position 0", name neither
+            # the encoding nor the way out.
+            why = "it starts with a UTF-16 byte-order mark, so it is UTF-16 text, which Windows PowerShell's '>' writes; save it as UTF-8"
+        raise InvalidJSONError(f"{path} is not valid UTF-8: {why}") from e
     try:
         return loads_jsonc(text, object_pairs_hook=pairs_hook)
     except json.JSONDecodeError:

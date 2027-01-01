@@ -10,6 +10,16 @@ runs at pytest collection time. Every command reads a file as collection does,
 [comments and trailing commas](usage/scenarios.md#comments-and-trailing-commas)
 included, whether it is named `.json` or `.jsonc`.
 
+What a command prints to be kept as a file (`schema`, `resolve`, `graph`,
+`--format json`, and an `import` without `--output`) is UTF-8 whatever the
+platform's encoding, as every file the plugin reads is, and `import` reads
+standard input as UTF-8 too. A report for a reader (`validate` and `show` as
+text, and the messages on stderr) is written in the encoding of the terminal,
+pipe or file it goes to, which on Windows is a code page for the last two up to
+Python 3.14: a character that encoding lacks is written as an escape
+(`\u0441`). Windows PowerShell's `>` writes UTF-16 whatever a command printed:
+there, write an import with `--output`.
+
 If you only want to try one, `uvx pytest-httpchain --help` needs no install:
 
 ```bash
@@ -72,7 +82,11 @@ pytest-httpchain validate tests/test_login.http.json tests/test_orders.http.json
 ```
 
 A file you name is validated whatever its name. One named anything but `.json`
-or `.jsonc` gets an `HTTPCHAIN013` warning: pytest would not collect it.
+or `.jsonc` gets an `HTTPCHAIN013` warning: pytest would not collect it. Nor
+would it collect one not named `test_<name>.<suffix>.json` or `.jsonc`, by
+`--suffix` or else the suffix your pytest configuration sets: the text report
+says so under the file, in a `note:` line. A note is no finding: it changes
+neither the exit code nor the JSON payload.
 
 Findings carry a stable `HTTPCHAINxxx` code and a severity — see
 [Validation diagnostics](diagnostics.md) for the full table.
@@ -83,7 +97,7 @@ Findings carry a stable `HTTPCHAINxxx` code and a severity — see
 | `--strict` | Treat warnings as failures for the exit code. |
 | `--suffix SUFFIX` | Search directories for `test_<name>.<SUFFIX>.json` and `.jsonc` files. Default: the `httpchain_suffix` your pytest configuration sets, else `http` (see [Directories](#directories)). |
 | `--deep` | Also import your `module:func` references and check their signatures, import each connection's adapter class and check it has the methods the plugin calls, taking the arguments it passes, and a constructor that takes the connection's `params` (`HTTPCHAIN046`, see [Writing an adapter](usage/connections.md#writing-an-adapter)), and confirm referenced files and schema files exist. A body schema is followed as the runtime follows it: its JSON pointer must resolve, the schema it selects must be valid, and every `$ref` and `$dynamicRef` it reaches must resolve to a valid schema, locally and under the path rules a scenario's `$include` keeps (`--root-path`, `--ref-parent-traversal-depth`) (see [JSON Schema validation](usage/responses.md#a-schema-inside-a-document-openapi-and-shared-schema-files)). |
-| `--syspath DIR` | Extra directory on `sys.path` for `--deep` import resolution. Repeatable. The directories go to the front of `sys.path` in the order given, and the current directory after them, as pytest puts its [`pythonpath`](https://docs.pytest.org/en/stable/reference/reference.html#confval-pythonpath) entries ahead of the current directory under `python -m pytest`: a module two of them hold is imported from the first, one already on `sys.path` (`PYTHONPATH`) among them. In pytest's default import mode, a run also puts the directory it imports each `conftest.py` and test module from ahead of its `pythonpath` entries: their own, or for one in a package, the directory above the outermost package that holds it. Give such a directory first, for `--deep` to check the copy the run imports. |
+| `--syspath DIR` | Extra directory on `sys.path` for `--deep` import resolution. Repeatable. The directories go to the front of `sys.path` in the order given, then the ones your pytest configuration's [`pythonpath`](https://docs.pytest.org/en/stable/reference/reference.html#confval-pythonpath) names, and the current directory after them, as pytest puts its `pythonpath` entries ahead of the current directory under `python -m pytest`: a module two of them hold is imported from the first, one already on `sys.path` (`PYTHONPATH`) among them. In pytest's default import mode, a run also puts the directory it imports each `conftest.py` and test module from ahead of its `pythonpath` entries: their own, or for one in a package, the directory above the outermost package that holds it. Give such a directory first, for `--deep` to check the copy the run imports. |
 
 `--deep` imports your code, which is why it is opt-in and never runs at pytest
 collection time:
@@ -92,9 +106,14 @@ collection time:
 pytest-httpchain validate --deep --strict --syspath tests tests/
 ```
 
-`validate` does not read pytest's `pythonpath` setting, which says
-[where a run finds your modules](usage/substitutions.md#where-the-module-is-found):
-give the directories it names with `--syspath`.
+`validate --deep` reads pytest's `pythonpath` setting, which says
+[where a run finds your modules](usage/substitutions.md#where-the-module-is-found),
+from the configuration file pytest would read for the same paths (see
+[Directories](#directories)), each entry taken from that file's directory, as
+pytest takes it. `--syspath` is for a directory the setting does not name
+(`validate` reads neither `-o` nor `PYTEST_ADDOPTS`). A `pythonpath` pytest
+would refuse stops the command with an `error:` line before anything is
+checked, as it stops pytest.
 
 In the JSON payload, the top-level `valid` is the gate result — it matches the
 exit code and accounts for `--strict` — while each file's own `result.valid` is

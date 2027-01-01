@@ -4,8 +4,9 @@ The search (validation/discovery.py) follows what pytest documents rather than
 calling into it, so one tree pins the two together: the suffix pytest's
 configuration sets, the names collected, the directories skipped by default,
 the entries passed over, and the order. The rootdir, the reference depth the
-files are held to, and the configuration files pytest stops on before it
-collects are pinned the same way."""
+files are held to, the ``pythonpath`` a deep run imports from, the file named
+that pytest does not collect, and the configuration files pytest stops on
+before it collects are pinned the same way."""
 
 import json
 import os
@@ -13,10 +14,12 @@ import re
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
+from pytest_httpchain.cli import app
 from pytest_httpchain.constants import ConfigOptions
 from pytest_httpchain.validation import DiscoveryError, configured_depth, configured_suffix, validate_paths
-from pytest_httpchain.validation.discovery import pytest_rootdir
+from pytest_httpchain.validation.discovery import configured_pythonpath, pytest_rootdir
 
 SCENARIO = {"stages": [{"name": "s", "request": {"url": "https://x.test/a"}, "response": [{"verify": {"status": 200}}]}]}
 
@@ -54,6 +57,30 @@ def test_validate_checks_the_files_pytest_collects_in_its_order(pytester):
     validated = [path.relative_to(pytester.path).as_posix() for path, _ in validate_paths([pytester.path])]
 
     assert collected == validated == ["suite/deeper/test_deep.api.json", "suite/test_nested.api.jsonc", "test_top.api.json"]
+
+
+@pytest.mark.parametrize(
+    ("name", "collected"),
+    [
+        pytest.param("test_login.api.json", True, id="scenario-name"),
+        pytest.param("login.api.json", False, id="no-test-prefix"),
+        pytest.param("test_login.json", False, id="no-suffix"),
+        pytest.param("test_login.http.json", False, id="another-suffix"),
+    ],
+)
+def test_validate_notes_the_file_named_that_pytest_does_not_collect(pytester, name, collected):
+    """A file named is checked whatever its name, and pytest, given it by
+    name too, collects it only under a scenario's name, by the suffix its
+    configuration sets: where it collects nothing, `validate` says so."""
+    pytester.makeini("[pytest]\nhttpchain_suffix = api\n")
+    (pytester.path / name).write_text(json.dumps(SCENARIO))
+
+    result = pytester.runpytest("--collect-only", "-q", name)
+    validated = CliRunner().invoke(app, ["validate", name])
+
+    assert (result.ret == pytest.ExitCode.OK) is collected
+    note = "" if collected else "  note: pytest would not collect this file: it is not named test_<name>.api.json or test_<name>.api.jsonc\n"
+    assert (validated.exit_code, validated.output) == (0, f"{name}: OK\n{note}")
 
 
 def _rootdir(result) -> Path:
@@ -131,6 +158,44 @@ def test_validate_reads_the_depth_pytest_reads(pytester, filename, content, refu
         result.assert_outcomes()
         result.stdout.fnmatch_lines(["*test_x.http.json*"])
         assert [validated.diagnostics for _, validated in validate_paths([pytester.path])] == [[]]
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "refused"),
+    [
+        # Text, split as a shell splits words, and a list, in a table that
+        # keeps TOML's types and in the string-based one, which takes text too.
+        pytest.param("pytest.ini", "[pytest]\npythonpath = helpers 'my lib' ../shared\n", False, id="ini-text"),
+        pytest.param("pytest.toml", '[pytest]\npythonpath = ["helpers", "my lib", "../shared"]\n', False, id="toml-list"),
+        pytest.param("pyproject.toml", '[tool.pytest.ini_options]\npythonpath = ["helpers", "my lib", "../shared"]\n', False, id="ini_options-list"),
+        pytest.param("pyproject.toml", "[tool.pytest.ini_options]\npythonpath = \"helpers 'my lib' ../shared\"\n", False, id="ini_options-text"),
+        # What pytest refuses.
+        pytest.param("pytest.toml", '[pytest]\npythonpath = "helpers"\n', True, id="toml-text"),
+        pytest.param("pyproject.toml", "[tool.pytest]\npythonpath = [1]\n", True, id="toml-item"),
+        pytest.param("pyproject.toml", "[tool.pytest.ini_options]\npythonpath = [1]\n", True, id="ini_options-item"),
+        pytest.param("pytest.ini", "[pytest]\npythonpath = 'helpers\n", True, id="ini-open-quote"),
+    ],
+)
+def test_validate_deep_reads_the_pythonpath_pytest_reads(pytester, filename, content, refused):
+    """The directories a run on a directory below the configuration file puts
+    on ``sys.path`` are the ones `validate --deep` imports from, in the
+    run's order, or both refuse the setting, `validate` before it checks
+    anything."""
+    (pytester.path / filename).write_text(content)
+    suite = pytester.mkdir("suite")
+    (suite / "test_x.http.json").write_text(json.dumps(SCENARIO))
+
+    if refused:
+        result = pytester.runpytest("--collect-only", "-q", "suite")
+        # As for a depth: an internal error on a pytest that lets the
+        # TypeError or ValueError through.
+        assert result.ret in (pytest.ExitCode.USAGE_ERROR, pytest.ExitCode.INTERNAL_ERROR)
+        with pytest.raises(DiscoveryError, match=rf"^{re.escape(str(pytester.path / filename))}: pythonpath "):
+            validate_paths([suite], deep=True)
+    else:
+        expected = [pytester.path / "helpers", pytester.path / "my lib", pytester.path / ".." / "shared"]
+        assert configured_pythonpath([suite]) == pytester.parseconfig("suite").getini("pythonpath") == expected
+        assert [validated.diagnostics for _, validated in validate_paths([suite], deep=True)] == [[]]
 
 
 def _collect(pytester, where: str) -> tuple[list[str], str | None]:

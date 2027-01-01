@@ -31,8 +31,9 @@ _IGNORED_WINERRORS = (21, 1921)
 
 
 class DiscoveryError(Exception):
-    """A directory cannot be searched, or the configured suffix or depth cannot
-    be read: the command exits with the message before it checks anything."""
+    """A directory cannot be searched, or the configured suffix, depth or
+    ``pythonpath`` cannot be read: the command exits with the message before
+    it checks anything."""
 
 
 def find_scenario_files(directory: Path, suffix: str, norecursedirs: Sequence[str] = DEFAULT_NORECURSEDIRS) -> Iterator[Path]:

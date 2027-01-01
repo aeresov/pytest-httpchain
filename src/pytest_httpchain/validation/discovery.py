@@ -1,11 +1,13 @@
 """The ``httpchain_suffix`` that names the scenario files of a directory given
-to ``validate``, and the ``httpchain_ref_parent_traversal_depth`` their
-references are held to.
+to ``validate``, the ``httpchain_ref_parent_traversal_depth`` their
+references are held to, and the ``pythonpath`` their user modules are
+imported from.
 
-`configured_suffix` and `configured_depth` read their options from the
-configuration file pytest would read for the same paths, so ``validate tests/``
-checks the files ``pytest tests/`` runs (`scenario_files.find_scenario_files`),
-loaded as collection loads them. A file pytest reads on the way is read as pytest reads it, and refused where the
+`configured_suffix`, `configured_depth` and `configured_pythonpath` read their
+options from the configuration file pytest would read for the same paths, so
+``validate tests/`` checks the files ``pytest tests/`` runs
+(`scenario_files.find_scenario_files`), loaded as collection loads them, and
+``validate --deep`` finds the modules a run finds. A file pytest reads on the way is read as pytest reads it, and refused where the
 installed pytest refuses it: the configuration file, the ones it passes over
 for holding no pytest configuration, and those it reads after it in the same
 directory, to name the ones it ignores. All follow what pytest documents and
@@ -15,6 +17,7 @@ differently), not ``_pytest``'s internals.
 """
 
 import os
+import shlex
 import tomllib
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -164,6 +167,51 @@ def configured_depth(paths: Sequence[Path]) -> int:
     if depth < 0:
         raise DiscoveryError(f"{found.file}: {option} must be non-negative, not {value!r}")
     return depth
+
+
+def configured_pythonpath(paths: Sequence[Path]) -> list[Path]:
+    """The directories pytest's ``pythonpath`` setting puts on ``sys.path``
+    for a run on ``paths`` from the current directory, in the order listed:
+    the entries in the configuration file it would read (found as
+    `configured_suffix` finds it), each from that file's directory, the
+    rootdir, as pytest resolves them; none when it sets none.
+
+    Read as pytest reads a ``paths`` option. Text, from an ini file or the
+    string-based ``[tool.pytest.ini_options]``, is split as a shell splits
+    words (``shlex``); a list there is taken as it is. A ``[tool.pytest]``
+    or ``pytest.toml`` table keeps TOML's types, and there pytest takes a
+    list and refuses anything else. An entry that is no string is refused in
+    either.
+
+    ``-o``/``--override-ini`` and ``PYTEST_ADDOPTS`` belong to a pytest run and
+    are not read; ``validate --syspath`` stands in for them.
+
+    A configuration file pytest would stop on names no directory, as it sets
+    no depth (see `configured_depth`).
+
+    Raises `DiscoveryError` when the value is one pytest would refuse.
+    """
+    option = "pythonpath"
+    try:
+        found = _locate_config(paths)
+    except DiscoveryError:
+        return []
+    if found is None or option not in found.settings:
+        return []
+    value = found.settings[option]
+    if isinstance(value, str) and not found.native:
+        try:
+            entries: object = shlex.split(value)
+        except ValueError as e:
+            raise DiscoveryError(f"{found.file}: {option} cannot be split into paths: {e}") from None
+    else:
+        entries = value
+    if not isinstance(entries, list):
+        raise DiscoveryError(f"{found.file}: {option} must be a list of strings, not {type(value).__name__}: {value!r}")
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, str):
+            raise DiscoveryError(f"{found.file}: {option} must be a list of strings, but item {index} is {type(entry).__name__}: {entry!r}")
+    return [found.file.parent / entry for entry in entries]
 
 
 def pytest_rootdir(paths: Sequence[Path]) -> Path:

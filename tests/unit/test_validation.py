@@ -1227,6 +1227,63 @@ class TestDeepSysPath:
         assert self._deep(tmp_path, [first, held, first], "in_first") == []
         assert sys.modules[self.MODULE].imported_under == [str(first), str(held), str(cwd), *before]
 
+    @classmethod
+    def _deep_paths(cls, paths, *functions, **options):
+        """What `validate_paths`, deep, finds in each of ``paths``, a
+        directory made a project's: its scenario calls ``functions`` from the
+        module."""
+        files = [_write(path, [_stage(response=[{"verify": {"user_functions": [f"{cls.MODULE}:{name}" for name in functions]}}])]) for path in paths]
+        return [[(d.code, d.message) for d in result.diagnostics] for _, result in validate_paths(files, deep=True, **options)]
+
+    def test_the_pythonpath_of_pytests_configuration(self, tmp_path, monkeypatch):
+        """The directories a run finds the module in are read from the
+        configuration file pytest would read, each from its directory: the
+        module is found from any current directory, no ``--syspath`` given."""
+        (tmp_path / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
+        self._module_in(tmp_path / "helpers", "in_helpers")
+        (tmp_path / "elsewhere").mkdir()
+        monkeypatch.chdir(tmp_path / "elsewhere")
+        assert self._deep_paths([tmp_path], "in_helpers") == [[]]
+
+    def test_the_pythonpath_after_the_directories_given_and_before_the_current_directory(self, tmp_path, monkeypatch):
+        """A directory given outranks the configuration's, as an option
+        outranks a setting, and those the current directory, as in a run."""
+        (tmp_path / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
+        given = self._module_in(tmp_path / "given", "in_given")
+        helpers = self._module_in(tmp_path / "helpers", "in_helpers")
+        monkeypatch.chdir(self._module_in(tmp_path / "cwd", "in_cwd"))
+        before = list(sys.path)
+        assert self._deep_paths([tmp_path], "in_given", "in_helpers", syspaths=[given]) == [[self._not_found("in_helpers")]]
+        assert sys.modules[self.MODULE].imported_under == [str(given), str(helpers), str(tmp_path / "cwd"), *before]
+        sys.modules.pop(self.MODULE)
+        assert self._deep_paths([tmp_path], "in_helpers", "in_cwd") == [[self._not_found("in_cwd")]]
+
+    def test_a_file_of_another_project_takes_its_own_pythonpath(self, tmp_path):
+        """As it takes its own root and depth: the run's configuration, the
+        first project's, is not the one a run on it reads."""
+        _skip_if_ancestors_set_a_rootdir(tmp_path)
+        for name in ("a", "b"):
+            (tmp_path / name).mkdir()
+        (tmp_path / "a" / "pytest.ini").write_text("[pytest]\n")
+        (tmp_path / "b" / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
+        self._module_in(tmp_path / "b" / "helpers", "in_helpers")
+        assert self._deep_paths([tmp_path / "a", tmp_path / "b"], "in_helpers") == [
+            [(C.IMPORT_FAILED, f"Cannot import function '{self.MODULE}:in_helpers': Failed to import module '{self.MODULE}': No module named '{self.MODULE}'")],
+            [],
+        ]
+
+    def test_a_pythonpath_pytest_refuses_stops_a_deep_run_only(self, tmp_path, monkeypatch):
+        """Before any file is validated, as a depth pytest refuses does. A
+        run that imports nothing does not read the setting."""
+        (tmp_path / "pytest.toml").write_text('[pytest]\npythonpath = "helpers"\n')
+        scenario = _write(tmp_path, [_stage()])
+        assert [result.diagnostics for _, result in validate_paths([scenario])] == [[]]
+        validated = []
+        monkeypatch.setattr(validation_validate, "validate_scenario", lambda path, **_: validated.append(path))
+        with pytest.raises(DiscoveryError, match=rf"^{re.escape(str(tmp_path / 'pytest.toml'))}: pythonpath must be a list of strings, not str: 'helpers'$"):
+            validate_paths([scenario], deep=True)
+        assert validated == []
+
 
 @pytest.mark.parametrize(
     ("content", "message"),
@@ -1865,6 +1922,12 @@ class TestFileContent:
         ("content", "message"),
         [
             pytest.param('{"name": "café"}'.encode("latin-1"), "is not valid UTF-8", id="not-utf8"),
+            # As Windows PowerShell's `>` writes a file: named for what it is.
+            pytest.param(
+                '{"name": "a"}'.encode("utf-16"),
+                "is not valid UTF-8: it starts with a UTF-16 byte-order mark, so it is UTF-16 text, which Windows PowerShell's '>' writes; save it as UTF-8",
+                id="utf-16",
+            ),
             # Well-formed JSON past CPython's default int-string conversion limit (4300 digits).
             pytest.param(b'{"timeout": ' + b"1" * 5000 + b"}", "cannot be parsed: Exceeds the limit", id="int-too-long"),
         ],

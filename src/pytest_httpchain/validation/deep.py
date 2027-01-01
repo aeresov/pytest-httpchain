@@ -48,8 +48,10 @@ def check_scenario_deep(
     is a finding too (`_contained`).
 
     Imports user modules, so while the checks run, ``syspaths``
-    (``--syspath``), resolved, in the order given, and then the current
-    directory are put at the front of ``sys.path``, each once, one it holds
+    (``--syspath``, and after them the ``pythonpath`` directories of
+    pytest's configuration, which `validate_paths` adds), resolved, in the
+    order given, and then the current directory are put at the front of
+    ``sys.path``, each once, one it holds
     already too. That is pytest's order: its ``pythonpath`` entries go to
     the front in the order listed, whether or not ``sys.path`` holds them,
     ahead of the current directory under ``python -m pytest``. So where two

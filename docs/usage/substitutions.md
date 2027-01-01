@@ -255,8 +255,8 @@ may be found in one run and not in another:
     imports, so a module beside one is found until you delete that file, or make
     the directory a package with an `__init__.py`.
 
-`validate --deep` looks in the current directory too, and does not read
-`pythonpath`. Give it the same directories with
+`validate --deep` reads `pythonpath` as a run does, and looks in the current
+directory too. Without the setting, give it the directories with
 [`--syspath`](../cli.md#validate), else it may pass where `pytest` fails to
 import a module, or the other way round.
 

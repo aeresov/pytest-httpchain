@@ -12,17 +12,18 @@ from pytest_httpchain.constants import DEFAULT_REF_PARENT_TRAVERSAL_DEPTH, SCENA
 from pytest_httpchain.scenario_files import find_scenario_files
 from pytest_httpchain.validation.deep import check_scenario_deep
 from pytest_httpchain.validation.diagnostics import Diagnostic, DiagnosticCode, ValidateResult, diag, result
-from pytest_httpchain.validation.discovery import absolute, configured_depth, configured_suffix, pytest_rootdir
+from pytest_httpchain.validation.discovery import absolute, configured_depth, configured_pythonpath, configured_suffix, pytest_rootdir
 from pytest_httpchain.validation.loader import load_with_diagnostics, resolve_root_path
 from pytest_httpchain.validation.semantic import check_scenario, describe_scenario
 
 
 class _Bounds(NamedTuple):
     """The root and the parent traversal depth a file's references are held
-    to."""
+    to, and the ``pythonpath`` directories its deep checks import from."""
 
     root: Path
     depth: int
+    pythonpath: list[Path]
 
 
 def validate_scenario(
@@ -118,18 +119,27 @@ def validate_paths(
     unless ``root_path`` is given, is held to the root, and the depth, pytest
     gives it alone, its own project's: the run's root would fail every
     reference it makes, and the run's depth is the other project's.
+
+    With ``deep``, user modules are imported from ``syspaths``, then from
+    the ``pythonpath`` directories pytest's configuration names for these
+    paths (`configured_pythonpath`), where a run finds them: for a file the
+    run's root does not hold, its own project's, as its depth is. The
+    setting is read, and one pytest would refuse stops the run, only with
+    ``deep``: nothing else imports.
     """
     run_root = root_path if root_path is not None else pytest_rootdir(paths)
     run_depth = ref_parent_traversal_depth if ref_parent_traversal_depth is not None else configured_depth(paths)
+    run_pythonpath = configured_pythonpath(paths) if deep else []
 
     def bounds(path: Path) -> _Bounds:
-        """The root and the depth ``path``'s references are held to. A path
-        that is no file is reported as such before either is used: it takes
-        the run's, and no configuration is read for it."""
+        """The root and the depth ``path``'s references are held to, and
+        the ``pythonpath`` of its project. A path that is no file is
+        reported as such before any is used: it takes the run's, and no
+        configuration is read for it."""
         if root_path is not None or not os.path.isfile(path) or absolute(path).is_relative_to(run_root):
-            return _Bounds(run_root, run_depth)
+            return _Bounds(run_root, run_depth, run_pythonpath)
         depth = ref_parent_traversal_depth if ref_parent_traversal_depth is not None else configured_depth([path])
-        return _Bounds(pytest_rootdir([path]), depth)
+        return _Bounds(pytest_rootdir([path]), depth, configured_pythonpath([path]) if deep else [])
 
     # Each path's result, a directory's found in the search, or the root and
     # the depth the file is to be validated with.
@@ -164,7 +174,9 @@ def validate_paths(
     return [
         (
             path,
-            target if isinstance(target, ValidateResult) else validate_scenario(path, ref_parent_traversal_depth=target.depth, root_path=target.root, deep=deep, syspaths=syspaths),
+            target
+            if isinstance(target, ValidateResult)
+            else validate_scenario(path, ref_parent_traversal_depth=target.depth, root_path=target.root, deep=deep, syspaths=[*(syspaths or []), *target.pythonpath]),
         )
         for path, target in targets
     ]
