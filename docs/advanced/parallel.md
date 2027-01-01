@@ -279,11 +279,11 @@ it saves nothing (see the notes below), so `created_ids` does not exist, and
 
 ## Fetching every page
 
-A scenario has no loop: nothing repeats a stage until a condition holds. A
-`foreach` needs all its values before the first request, and a
-[`retry`](retry.md#what-an-attempt-is) sends the same request again, since a
-failed attempt's saves go with it. A listing is paged through with what there
-is, in one of two ways.
+A scenario has no loop: nothing repeats a stage with what the round before
+saved. A `foreach` needs all its values before the first request, and a
+[`retry`](retry.md#what-an-attempt-is) repeats a stage until its checks pass
+but sends the same request each time, since a failed attempt's saves go with
+it. A listing is paged through with what there is, in one of two ways.
 
 **Page numbers.** When the first response says how many pages there are, a
 `foreach` over the saved count fetches them:
@@ -326,13 +326,15 @@ is, in one of two ways.
 ```
 
 `pages` holds each page's `items`, in page order, and `orders` joins them into
-one list. `max_concurrency: 1` fetches one page at a time; without it up to
-ten are fetched at once, and `collect_saves` keeps them in page order all the
-same. `fetch_pages` is one test: its report shows the last page's exchange,
-and the [HAR file](../getting-started.md#har-export) has every page's. A
-`foreach` takes no empty list, so where a listing may have no page at all,
-give `fetch_pages` a `"skip_if": "{{ total_pages == 0 }}"` and read the pages
-after it as `get('pages', [])`.
+one list. Page 1 is requested twice, by `count_pages` for the count and by
+`fetch_pages` for its items. `max_concurrency: 1` fetches one page at a time;
+without it up to ten are fetched at once, and `collect_saves` keeps them in
+page order all the same. `fetch_pages` is one test: its report shows the last
+page's exchange, and the [HAR file](../getting-started.md#har-export) has
+every page's. A `foreach` takes no empty list, and a stage given one fails
+before it sends anything, so where a listing may have no page at all, give
+`fetch_pages` a `"skip_if": "{{ total_pages == 0 }}"` and read the pages after
+it as `get('pages', [])`.
 
 **A cursor.** When each response names the next page, the stage that fetches a
 page is written once, in a file of its own, and included as many times as
@@ -433,21 +435,33 @@ What it counts and measures:
   `max_connections` unset or at least `max_concurrency`, and keep an HTTP/2
   stage within 100 at a time or set `client.http2` to `false`.
 - Above 20 iterations at a time over HTTP/1.1, opening a connection is in
-  most durations. The client keeps connections open for reuse up to
+  many durations. The client keeps connections open for reuse up to
   `client.max_keepalive_connections`, 20 by default. With more than that
-  open, a connection that falls idle is closed, so most requests open one
-  of their own, with its TLS handshake where there is one. For a latency
-  that is the server's alone, run at most 20 iterations at a time; above
-  that, a duration is the server's time and a connection's. Raising
-  `max_keepalive_connections` is no remedy. Measured with CPython 3.13 and
-  httpx 0.28, 2,000 iterations at 100 at a time against a server answering
-  in 200 ms: with the default client the stage opened a connection for
-  every request, and its summary showed a median of 206 to 210 ms at 442 to
-  450 iterations a second. With the limit at 100 or `null` it showed a
-  median of 1.3 to 1.7 seconds at 45 to 51 iterations a second, about a
-  tenth of the throughput. At 20 at a time, against a server answering in
-  50 ms, the three settings measured alike: a median of 52 ms, on 20
-  connections.
+  open, a connection that falls idle is closed, and a request that finds
+  none idle opens one of its own, with its TLS handshake where there is
+  one. How many requests do varies with the server and the machine: in
+  runs of 21 to 100 at a time it was counted at a fifth of them to every
+  one. For a latency that is the server's alone, run at most 20 iterations
+  at a time, where a stage keeps to as many connections as it runs at a
+  time; above that, a duration is the server's time and, for many
+  requests, a connection's.
+- Raising `max_keepalive_connections` is no remedy to rely on. With the
+  limit at the number at a time or `null`, against a server answering in
+  200 ms, stages of up to 50 at a time were counted on one connection for
+  each iteration at a time. At 60 and more at a time, and at 50 against a
+  server answering in 50 ms, they opened connections anew all the same,
+  and at 100 at a time the stage ran far slower than with the default.
+  Where that sets in was counted on one machine and may differ on
+  another: a `DEBUG` [log](../debugging.md#logs) has a
+  `connect_tcp.started` line for each connection a stage opens. Measured
+  with CPython 3.13 and httpx 0.28, 2,000 iterations at 100 at a time
+  against the server answering in 200 ms: with the default client the
+  stage opened a connection for every request, and its summary showed a
+  median of 206 to 210 ms at 442 to 450 iterations a second. With the
+  limit at 100 or `null` it showed a median of 1.3 to 1.7 seconds at 45 to
+  51 iterations a second, about a tenth of the throughput. At 20 at a
+  time, against a server answering in 50 ms, the three settings measured
+  alike: a median of 52 ms, on 20 connections.
 - **Latency** is the durations of the iterations that passed. A failure's
   duration, a timeout's whole wait or a refused connection's next to nothing,
   says nothing of how fast the server answers. Its percentiles are

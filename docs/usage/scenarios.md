@@ -508,9 +508,10 @@ is 100 connections, which the plugin used to keep, so a stage with a higher
 `max_concurrency` had the rest of its requests wait for a connection. Set
 `max_connections` to cap the connections a server sees from the scenario.
 With more than `max_keepalive_connections` open, a connection that falls idle
-is closed, so a `parallel` stage above 20 iterations at a time opens most of
-its connections anew. Raising the setting is no remedy: see what was measured
-under [The Parallel Summary](../advanced/parallel.md#the-parallel-summary).
+is closed, so a `parallel` stage above 20 iterations at a time opens many of
+its connections anew. Raising the setting is no remedy to rely on: see what
+was counted and measured under
+[The Parallel Summary](../advanced/parallel.md#the-parallel-summary).
 
 Over HTTP/2, which an HTTPS server may negotiate, the pool does not come into
 it: the requests to that server share a single connection, which httpx holds

@@ -67,7 +67,7 @@ With `httpchain_har_redact = true`, the [report's redaction](#secrets-in-reports
 
 ### Secrets in reports
 
-When a stage fails, its report shows the HTTP request and response it sent and got. The values of credentials in their headers, URLs and bodies print as `[REDACTED]`, so a password or a token does not end up in CI logs; names stay visible:
+When a stage fails, its report shows the HTTP request and response it sent and got (for a stage that passed, see [Debugging a Scenario](debugging.md#what-a-passing-stage-sent-and-received)). The values of credentials in their headers, URLs and bodies print as `[REDACTED]`, so a password or a token does not end up in CI logs; names stay visible:
 
 ```text
 POST https://api.example.com/login?access_token=[REDACTED]&page=2
