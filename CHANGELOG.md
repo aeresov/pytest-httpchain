@@ -349,13 +349,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also when it quotes a secret of its request. Replacing the quoted value could change a length so that the
   copy decoded, and the report printed it with nothing hidden by name (`"password": "s3cret"`).
 - A value of a save or verify step that a template rendered and that does not validate is no longer printed
-  in the stage's failure. Pydantic's report showed it as `input_value=...`: a `save.jmespath` expression, a
-  regex pattern, a matcher's operand or a status rendered from what an earlier stage saved, a token as
-  readily as an id, beside a report that writes the same value as `[REDACTED]`. The failure now starts with
-  the template as the scenario writes it and the type of what it rendered, such as `'save.jmespath.id' was
-  declared as 'items[?k=={{ token }}]' but rendered to a value that is not valid there (str):`, and the
-  report under it is without its input. A validator whose own message quotes what it refuses still does: a
-  user function's name, a regex group's name, and text where only a whole template is taken. See
+  as pydantic's input in the stage's failure. The report showed it as `input_value=...`: a `save.jmespath`
+  expression, a regex pattern, a matcher's operand or a status rendered from what an earlier stage saved, a
+  token as readily as an id, beside a report that writes the same value as `[REDACTED]`. Where the value of
+  one template is refused, the failure now starts with the template as the scenario writes it and the type
+  of what it rendered, such as `'save.jmespath.id' was declared as 'items[?k=={{ token }}]' but rendered to
+  a value that is not valid there (str):`, and the report under it is without its input. A validator whose
+  own message quotes what it refuses still does, as these do: a user function's name, a regex group's name,
+  text where only a whole template is taken, and the pattern of a `save.regex` that has not the group asked
+  of it (`regex '...' has no group 1 ...`), a failure that has no such first line. See
   [Troubleshooting](https://aeresov.github.io/pytest-httpchain/troubleshooting/).
 - A JMESPath function given a MessagePack binary value, timestamp or extension value says what it got,
   `abs() needs number, got 0x00ff (binary)`, where it said `got an array holding 0x00ff (binary)` of a value

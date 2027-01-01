@@ -119,7 +119,8 @@ scenario's `auth`), and the response steps the carrier renders, `Verify` and
 the save members `JMESPathSave`, `RegexSave` and `UserFunctionsSave`
 (`_RENDERED_STEP`): a response step's template renders what the chain saved.
 `SubstitutionsSave` is not validated again, so it has none. Above a step's
-report the carrier names the template as declared (`rendering._refused`).
+report the carrier names each template whose value is refused, as declared
+(`rendering._refused`).
 
 `hide_input_in_errors` keeps out only pydantic's `input_value`, not a
 validator's own message. A whole `auth` written as one template renders a

@@ -134,11 +134,14 @@ The lines under it are the validation report:
 1 validation error for JMESPathSave
 jmespath.id.function-after[validate_jmespath_expression(), str]
   Value error, Invalid JMESPath expression [type=value_error]
+    For further information visit https://errors.pydantic.dev/...
 ```
 
-The message names the template as the scenario writes it and the type of what
+The first line names the template as the scenario writes it and the type of what
 it rendered (`str`, `None`, `dict`), not the value: a template of a response
 step often renders what an earlier stage saved, a token as readily as an id.
+The report under it is without its input too, but a validator that quotes what
+it refuses still does: a user function's name, a regex group's name.
 Here a name that holds a space is put into the expression bare, where JMESPath
 takes a quoted string: `items[?name=='{{ name }}'].id`.
 
