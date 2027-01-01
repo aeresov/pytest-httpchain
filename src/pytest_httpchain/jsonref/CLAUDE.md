@@ -46,7 +46,8 @@ merge uses it (an equal value keeps, a different one conflicts), and so do
 on it. It lives here, the lowest layer that needs it, so all three agree.
 A value is of the JSON type it is an instance of, whatever its class (a
 connection's message may hold an enum's member): text and bytes are compared
-by isinstance through `str.__eq__` / `bytes.__eq__`, as numbers already were;
+by isinstance through `str.__eq__` / `bytes.__eq__`, as numbers already were,
+and a list's length is asked through `list.__len__`;
 null, a MessagePack timestamp and an extension value are equal to a value of
 their own type only.
 

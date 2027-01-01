@@ -152,18 +152,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directories the setting names, as a run does, so a project that sets it no longer needs a `--syspath` for
   each of them: without one, `--deep` reported `HTTPCHAIN022` for modules the run finds. The setting is read
   from the configuration file pytest would read for the same paths, and its directories come after those of
-  `--syspath` and before the current directory. Where one run names files of two projects, each file's
-  functions are imported from its own project's directories, also where both projects name a module alike:
-  one the first project found in the current directory, or one inside a package without an `__init__.py`,
-  too. A module both projects find in one file, in a directory both list, is imported once, unless an
-  `import` statement of it imported a module the next project finds in another file or does not find: then
-  it is imported again, so the next project's functions are not checked against the first project's. What it
-  imports through `importlib.import_module` is not seen, and it stays as the first project imported it. The
-  same holds for a module that an editable install gives both projects. The files of one project are checked
-  together, whatever order the paths are given in; the report keeps its order. A module the process loads
-  lazily is not loaded by the comparison, and what one project registers in `sys.modules` that is no module
-  file gives way to the next project's file of that name. A `pythonpath` that pytest would refuse stops
-  `validate --deep` with an `error:` line. `-o` and `PYTEST_ADDOPTS` are not read.
+  `--syspath` and before the current directory. Where one command names the files of two projects, a file
+  the default root does not hold takes its own project's setting, unless `--root-path` is given, and is
+  checked against its own project's modules, also where both projects name a module alike. The files that
+  import from the same directories are checked together, whatever order the paths are given in (the report
+  keeps its order), and before the next ones, every module imported so far is forgotten but those of the
+  standard library and of installed packages (below a `site-packages` or `dist-packages` directory). Such a
+  command can still report something else than one command for each project. A module that both projects
+  import, from a directory both list, through an editable install, or from an installed package the earlier
+  project adds modules of its own to, is imported once for each, and one whose import-time code may run only
+  once in a process is a finding against the second project's file that it does not get alone. An installed
+  package stays imported, as an earlier project's code left it (the settings it read, a metric registered in
+  it, another name it was given), so a later project that needs it otherwise, or has a module or a version
+  of its own under its name, is checked against what is there. Validate such projects with one command each.
+  A `pythonpath` that pytest would refuse stops `validate --deep` with an `error:` line. `-o` and
+  `PYTEST_ADDOPTS` are not read.
 - `HTTPCHAIN014` for a file that starts with a UTF-16 byte-order mark says that it is UTF-16, which Windows
   PowerShell's `>` writes, and to save it as UTF-8. It said `'utf-8' codec can't decode byte 0xff in
   position 0`.
@@ -172,19 +175,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as cURL (cmd)", with its `^`), a PowerShell `Invoke-WebRequest` (or its alias `iwr`), or a JavaScript
   `fetch()` call (one that is assigned too, `const r = await fetch(...)`), given as text or as the words a
   shell made of it; and text for PowerShell in which a `` ` `` continues a line before a line of options, as
-  around `curl.exe`, or ends the text as a word after others, as the first line alone of such a command
-  does. It was refused with `Command 2 is not a curl command` or a URL that `is not http or https` alone;
-  the error now names the copy first (`The text looks like a curl command for Windows' cmd.exe ...`) and
-  keeps that reason after it. A `^` alone where curl takes a URL is refused as no URL, as curl refuses it:
-  it is what a POSIX shell passes on of a cmd copy with plain quotes (an older browser's, Postman's) after
-  its first line, and it was imported as the URL `http://^`, for validation to refuse the scenario with
-  `invalid international domain name` and nothing said of cmd.exe. A `` ` `` alone is refused likewise, as
-  curl refuses it: it is PowerShell's line continuation, and the first line of a `curl.exe` command written
-  for PowerShell was imported, with exit 0, as two stages, the second for the URL ``http://`/``. Among
-  several commands, the refusal of a `^` or a `` ` `` names its command by number alone (`Command 1: The
-  curl command's URL '^' is no URL`): the first 60 characters of the command, which other refusals quote,
-  are the request's URL there, with any key or password in it. None of these is read: copy the request as
-  "cURL (bash)".
+  around `curl.exe`, or ends the text as a word where curl takes a URL, as the first line alone of such a
+  command does. It was refused with `Command 2 is not a curl command` or a URL that `is not http or https`
+  alone; the error now names the copy first (`The text looks like a curl command for Windows' cmd.exe ...`)
+  and keeps that reason after it. A `^` alone where curl takes a URL is refused as no URL, as curl refuses
+  it: it is what a POSIX shell passes on of a cmd copy with plain quotes (an older browser's, Postman's)
+  after its first line, and it was imported as the URL `http://^`, for validation to refuse the scenario
+  with `invalid international domain name` and nothing said of cmd.exe. A `` ` `` alone is refused likewise,
+  as curl refuses it: it is PowerShell's line continuation, and the first line of a `curl.exe` command
+  written for PowerShell was imported, with exit 0, as two stages, the second for the URL ``http://`/``.
+  Among several commands, the refusal of a `^` or a `` ` `` names its command by number alone (`Command 1:
+  The curl command's URL '^' is no URL`): the first 60 characters of the command, which other refusals
+  quote, are the request's URL there, with any key or password in it. None of these is read: copy the
+  request as "cURL (bash)".
 - `import curl` finds a URL's scheme as curl does, and refuses a URL that curl refuses as malformed. curl
   takes one to three slashes after a scheme alike: `curl https:/user:password@host/a` requests
   `https://host/a` with the credentials. The import looked for `://`, took the word for a host named
@@ -192,11 +195,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   holding a tab or a line break (a quoted URL that a paste broke over two lines) was read without them, so
   `https:/<TAB>/user:password@host/a` ended the same way, beside `--ntlm` with no warning that credentials
   were left out; a URL holding a space was imported as written. curl requests none of these (`URL rejected:
-  Malformed input to a URL function`), and the import now refuses them: `The curl command's URL
-  'https://x.test/a b' is no URL: curl refuses one holding a space, %20 in a URL`, or `... a control
-  character ('\t')`. More than three slashes after the scheme are refused too, and a word such as
-  `x.test:/a`, in which curl reads a scheme `x.test`, is refused as not http or https where it was imported
-  as `http://x.test:/a`.
+  Malformed input to a URL function`), and the import now refuses them: `The curl command's URL holds a
+  space, which curl refuses: write it as %20`, or `... holds a control character ('\t'), which curl
+  refuses`. More than three slashes after the scheme are refused too, and a word such as `x.test:/a`, in
+  which curl reads a scheme `x.test`, is refused as not http or https where it was imported as
+  `http://x.test:/a`. None of these refusals quotes the URL or, among several commands, the command, which
+  can hold a password or a key. A URL without a scheme that holds a `://` after its host, such as
+  `x.test/login?next=https://y.test/`, is imported with `http://` before it, as curl requests it; it was
+  refused as not http or https.
 - A MessagePack response whose maps have keys that are not text, such as the integer keys of compact
   protocols, is no longer called invalid. `jmespath` and `body.schema` steps still cannot read it, and the
   stage now says why: `Cannot check verify.jmespath, response is MessagePack with map keys that are not text
@@ -264,8 +270,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `create[l-acme]`, `read[acme]`, then the same for the next value. Each later instance of the stage ran as
   a chain of its own, after the stages that follow it and from fresh state (`create[s-acme]`, `read[acme]`,
   `create[l-acme]`): `read` did not see what the last `create` saved, a failed first instance did not stop
-  the later ones, and picking `read[acme]` did not add every `create` before it. A scenario parametrized by
-  a fixture's own `params` was not affected.
+  the later ones, and picking `read[acme]` did not add every `create` before it. A value listed twice, as in
+  `['acme', 'acme']`, is two runs, with a stage's `parametrize` as without one. A scenario parametrized by a
+  fixture's own `params` was not affected.
 - A connection stage switched off with `"skip_if": true` was still checked as one that runs. A connection
   the scenario does not declare (`HTTPCHAIN042`), an HTTP-only setting such as `verify.status`
   (`HTTPCHAIN041`) or a step that needs a message (`HTTPCHAIN043`) failed `validate` and collection, and a
@@ -343,7 +350,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not satisfy 'type', at $[0x726177]`.
 - Of the members an `additionalProperties` schema refuses, a stage reports the first in the body, the same
   in every run. Which one it named changed from run to run and between pytest-xdist workers: one scenario
-  read `'y' is not of type 'integer'`, then `'w'`, then `'z'`.
+  read `'y' is not of type 'integer'`, then `'w'`, then `'z'`. No member after it is validated, so a `$ref`
+  that only a later one needs does not fail the stage in its place.
 - A `body.schema` violation in an object or a list that a connection's message hides whole under a secret
   name names no more than that key: `the value does not satisfy 'type', inside $.credentials`, with `Value
   (object): [REDACTED]` under it. The place named the keys below (`at $.credentials.nested.apiUser`), and
@@ -357,17 +365,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The report shows a MessagePack response that does not decode by its size, `<Binary content: 45 bytes>`,
   also when it quotes a secret of its request. Replacing the quoted value could change a length so that the
   copy decoded, and the report printed it with nothing hidden by name (`"password": "s3cret"`).
-- A value of a save or verify step that a template rendered and that does not validate is no longer printed
-  as pydantic's input in the stage's failure. The report showed it as `input_value=...`: a `save.jmespath`
-  expression, a regex pattern, a matcher's operand or a status rendered from what an earlier stage saved, a
-  token as readily as an id, beside a report that writes the same value as `[REDACTED]`. Where the value of
-  one template is refused, the failure now starts with the template as the scenario writes it and the type
-  of what it rendered, such as `'save.jmespath.id' was declared as 'items[?k=={{ token }}]' but rendered to
-  a value that is not valid there (str):`, and the report under it is without its input. A validator whose
-  own message quotes what it refuses still does, as these do: a user function's name, a regex group's name,
-  text where only a whole template is taken, and the pattern of a `save.regex` that has not the group asked
-  of it (`regex '...' has no group 1 ...`), a failure that has no such first line. See
+- A value that a template rendered and that does not validate is no longer shown in the failure. A template
+  often renders what an earlier stage saved, a token as readily as an id, and the failure printed it beside
+  a report that writes the same value as `[REDACTED]`: as pydantic's `input_value=...` for a value of a save
+  or verify step, of a stage's `parallel` or `retry` and of the scenario's `ssl`; in the message of the
+  check that refused it (`Must be a complete template expression like '{{ expr }}', got: '...'`) for those
+  and for a request, the scenario's `client` and `auth` and a connection's `expect.match`; for an object, in
+  the report's location, which held its keys; and as what a connection's `expect.timeout` or
+  `connect_timeout` got. The failure of a save or verify step and of a `parallel`, `retry` or `ssl` block
+  now starts with each template whose value is refused, as the scenario writes it, and the type of what it
+  rendered, such as `'save.jmespath.id' was declared as 'items[?k=={{ token }}]' but rendered to a value
+  that is not valid there (str):`. In the report under it, and in that of the others, the input is left out,
+  a check's message that can quote the value reads `Not valid (the check's own message is not shown, as it
+  can quote the value)`, and the location ends at the template where it rendered an object or a list. A
+  connection's timeout says the type of what it got, `connection.expect.timeout must be a positive number,
+  got str`, and the value only if that is a number or a bool; so does a `parallel` or `retry` setting that
+  rendered to template text. Heads-up: what such a message said is gone with the value, for example that a
+  `save.regex` pattern has not the group asked of it, or why a GraphQL query a template rendered is refused.
+  `validate` still says it of a value written out in the scenario. See
   [Troubleshooting](https://aeresov.github.io/pytest-httpchain/troubleshooting/).
+- A `save.regex` pattern without the `group` asked of it, a user function's name that is none, or a name of
+  one of its arguments that is none, which holds a lone surrogate (JSON's `"\ud800"`) fails as any other
+  does. Rendered by a template, it ended the stage in the plugin's traceback, a `UnicodeEncodeError`, which
+  printed the value; written out, `validate` and collection said `Failed to parse JSON file: 'utf-8' codec
+  can't encode character ...` and now say what is wrong with it.
 - A JMESPath function given a MessagePack binary value, timestamp or extension value says what it got,
   `abs() needs number, got 0x00ff (binary)`, where it said `got an array holding 0x00ff (binary)` of a value
   that is no array. `min_by()` and `max_by()` whose expression gives one read `needs its expression to give
@@ -377,9 +398,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `StrEnum` or a library's own text type, and a comparison reads it as that type. A text one was never equal
   to its text: a `verify` failed with `expected "pong", got "pong"`, and an `expect.match` written as an
   object waited out its timeout on a message that matched. A JMESPath function does not read such a value,
-  and its failure now says so: `abs() needs number, got 200 (number); JMESPath does not read the class Code
-  as a number`. A value whose own `__len__` raises fails the check that reads it; it ended the stage with
-  that exception and a traceback.
+  and where the function takes the type the class extends, its failure now says so: `abs() needs number, got
+  200 (number); JMESPath does not read the class Code as a number`. How long such a value is, and so whether
+  it is empty, is asked of the type it extends, not of its own `__len__` or `__bool__`. One whose `__len__`
+  raises ended the stage with that exception, without the report's Connection Exchange section, and under a
+  secret name pytest's traceback showed the value; one that said it was empty was shown under a secret name.
 - A value holding an int past Python's digit limit reads `(an array too long to show)` or `(an object too
   long to show)` in a failure message, which said `(a array too long to show)`.
 - In a HAR file, a response's `bodySize` is the size received, and `content.compression` says what its

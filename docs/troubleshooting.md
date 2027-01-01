@@ -152,6 +152,7 @@ it, the report says so in the message's place:
 2 validation errors for RetryConfig
 attempts.constrained-int
   Input should be a valid integer, unable to parse string as an integer [type=int_parsing]
+    For further information visit https://errors.pydantic.dev/...
 attempts.function-after[validate_template_expression(), str]
   Not valid (the check's own message is not shown, as it can quote the value) [type=value_error]
 ```
