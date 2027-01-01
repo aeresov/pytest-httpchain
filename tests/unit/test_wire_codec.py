@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import msgpack
 import pytest
 
-from pytest_httpchain.wire_codec import RESPONSE_CODEC_EXTENSION, NonTextKeys, is_msgpack_content_type, pack_msgpack, selected_codec, unpack_msgpack
+from pytest_httpchain.wire_codec import RESPONSE_CODEC_EXTENSION, NonTextKeys, is_msgpack_content_type, pack_msgpack, selected_codec, timestamp_text, unpack_msgpack
 
 # Why an int MessagePack cannot hold is refused.
 INT_OUT_OF_RANGE = "cannot encode int outside MessagePack's range, -2**63 to 2**64 - 1"
@@ -133,6 +133,24 @@ def test_extension_value_is_what_the_hook_makes_of_it():
     data = msgpack.packb([msgpack.ExtType(5, b"abc"), msgpack.Timestamp(1, 2)])
     assert unpack_msgpack(data) == [msgpack.ExtType(5, b"abc"), msgpack.Timestamp(1, 2)]
     assert unpack_msgpack(data, ext_hook=lambda code, data: (code, data.hex())) == [(5, "616263"), msgpack.Timestamp(1, 2)]
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "text"),
+    [
+        pytest.param(msgpack.Timestamp(1700000000), "2023-11-14T22:13:20Z", id="whole-seconds"),
+        pytest.param(msgpack.Timestamp(1700000000, 120_000_000), "2023-11-14T22:13:20.12Z", id="fraction-without-its-zeros"),
+        pytest.param(msgpack.Timestamp(1700000000, 123_456_789), "2023-11-14T22:13:20.123456789Z", id="nanoseconds"),
+        pytest.param(msgpack.Timestamp(0, 1), "1970-01-01T00:00:00.000000001Z", id="one-nanosecond"),
+        pytest.param(msgpack.Timestamp(-1), "1969-12-31T23:59:59Z", id="before-the-epoch"),
+        # No date has such a year: the value's repr, which still says what it holds.
+        pytest.param(msgpack.Timestamp(2**40, 7), "Timestamp(seconds=1099511627776, nanoseconds=7)", id="outside-the-years-a-date-has"),
+    ],
+)
+def test_timestamp_text(timestamp, text):
+    """The one text of a MessagePack timestamp, for the report and for a
+    failure's line: ISO 8601 in UTC, to the nanosecond it holds."""
+    assert timestamp_text(timestamp) == text
 
 
 @pytest.mark.parametrize(

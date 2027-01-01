@@ -2494,11 +2494,11 @@ class TestDiagnosticRegistry:
         assert set(SEVERITY) == set(DiagnosticCode)
 
     def test_docs_table_matches_registry(self):
-        documented = dict(re.findall(r"^\| `(HTTPCHAIN\d{3})` \| (\w+) \|", DOCS_PAGE.read_text(), re.MULTILINE))
+        documented = dict(re.findall(r"^\| `(HTTPCHAIN\d{3})` \| (\w+) \|", DOCS_PAGE.read_text(encoding="utf-8"), re.MULTILINE))
         assert documented == {str(code): SEVERITY[code] for code in DiagnosticCode}
 
     def test_docs_mention_only_known_codes(self):
-        assert set(re.findall(r"HTTPCHAIN\d{3}", DOCS_PAGE.read_text())) <= {str(code) for code in DiagnosticCode}
+        assert set(re.findall(r"HTTPCHAIN\d{3}", DOCS_PAGE.read_text(encoding="utf-8"))) <= {str(code) for code in DiagnosticCode}
 
     def test_deep_findings_are_warnings(self):
         """The docs page's promise: deep validation never fails a scenario."""

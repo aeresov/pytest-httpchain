@@ -23,7 +23,6 @@ import json
 import re
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from typing import Any, NamedTuple, Self
 
 import httpx
@@ -51,7 +50,7 @@ from pytest_httpchain.body_redaction import (
 from pytest_httpchain.jsonref import json_equal
 from pytest_httpchain.redaction import REDACTED, SHOWN_BYTES, URL_HEADERS, Redaction, cut, shown_bytes
 from pytest_httpchain.utils import request_content, response_text
-from pytest_httpchain.wire_codec import ResponseCodec, selected_codec, unpack_msgpack
+from pytest_httpchain.wire_codec import ResponseCodec, selected_codec, timestamp_text, unpack_msgpack
 
 # What evaluating a JMESPath expression, compiled at validation, raises on
 # what it reads. jmespath's own errors (JMESPathError is a ValueError): a
@@ -820,7 +819,7 @@ def _shown(value: Any) -> str:
     an expression reference (``&name``) as it is, from ``not_null(&a)`` or
     ``to_array(&a)``, or names one in a type error (``length(&a)``). And a
     MessagePack body holds what JSON has no form for: a timestamp, written
-    as the report writes it (`_timestamp`); an application's extension
+    as the report writes it (`timestamp_text`); an application's extension
     value, a tuple of its code and its bytes, which JSON writes as an array;
     and a map keyed by binary, which no JSON writes, and the report shows no
     such body either.
@@ -849,25 +848,8 @@ def _shown_non_json(value: Any) -> str:
     if issubclass(type(value), bytes):
         return _shown(value)
     if issubclass(type(value), msgpack.Timestamp):
-        return _timestamp(value)
+        return timestamp_text(value)
     raise _NoForm(f"Cannot show {type(value).__name__} as JSON")
-
-
-# What a MessagePack timestamp counts its seconds from, in UTC.
-_EPOCH = datetime(1970, 1, 1)
-
-
-def _timestamp(value: msgpack.Timestamp) -> str:
-    """A MessagePack timestamp as the report shows one
-    (`report_formatter._msgpack_display`): ISO 8601 text, in UTC and to the
-    nanosecond it holds, or its repr where it is outside the years a date
-    has."""
-    try:
-        moment = _EPOCH + timedelta(seconds=value.seconds)
-    except OverflowError:
-        return repr(value)
-    fraction = f".{value.nanoseconds:09d}".rstrip("0") if value.nanoseconds else ""
-    return f"{moment.isoformat()}{fraction}Z"
 
 
 # A key JMESPath reads without quotes.
@@ -909,8 +891,8 @@ def first_difference(expected: Any, actual: Any, shown_expected: Any, shown_actu
             name = str.__str__(key)
             step = ("." if path else "") + (name if _BARE_KEY.fullmatch(name) else json.dumps(name, ensure_ascii=False))
         else:
-            # A number or bytes for a key, as a MessagePack body or a
-            # connection's message may have: no path names it.
+            # Bytes for a key, as a MessagePack body may have, or a number,
+            # as a connection's message may: no path names it.
             break
         path.append(step)
         nothing = "no such element" if isinstance(expected, list) else "no such key"

@@ -3,6 +3,7 @@ and which codec reads an HTTP response's body (`selected_codec`), for the
 stage's checks and for the report alike."""
 
 from collections.abc import Callable, Iterable
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Literal
 
@@ -83,6 +84,22 @@ def _non_text_key_kinds(data: bytes) -> list[str]:
     # array or a map is none a dict takes.
     msgpack.unpackb(data, raw=False, strict_map_key=False, object_pairs_hook=members_read)
     return list(kinds)
+
+
+# What a MessagePack timestamp counts its seconds from, in UTC.
+_EPOCH = datetime(1970, 1, 1)
+
+
+def timestamp_text(value: msgpack.Timestamp) -> str:
+    """A MessagePack timestamp as the report and a failure's line show one:
+    ISO 8601 text, in UTC and to the nanosecond it holds, or its repr where
+    it is outside the years a date has."""
+    try:
+        moment = _EPOCH + timedelta(seconds=value.seconds)
+    except OverflowError:
+        return repr(value)
+    fraction = f".{value.nanoseconds:09d}".rstrip("0") if value.nanoseconds else ""
+    return f"{moment.isoformat()}{fraction}Z"
 
 
 def is_msgpack_content_type(content_type: str) -> bool:

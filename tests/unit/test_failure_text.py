@@ -795,7 +795,8 @@ def test_jsonschema_words_that_cannot_be_printed(instance):
 )
 def test_timestamp_is_shown_as_the_report_shows_it(timestamp):
     """A MessagePack timestamp reads the same in a failure's line and in the
-    body the report prints under it: the two are written in two modules."""
+    body the report prints under it: each writes it through its own JSON
+    encoder, from the one text (`wire_codec.timestamp_text`)."""
     assert _shown(timestamp) == json.dumps(_msgpack_display(timestamp))
     assert _shown({"at": [timestamp]}) == json.dumps({"at": [_msgpack_display(timestamp)]})
 

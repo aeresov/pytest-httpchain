@@ -9,11 +9,9 @@ is always that of what was sent.
 """
 
 import codecs
-import contextlib
 import json
 import shlex
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
@@ -23,7 +21,7 @@ from pytest_httpchain.body_redaction import Multipart, MultipartPart, copy_body,
 from pytest_httpchain.connections import LATE_WINDOW, Arrival, ConnectionExchange, count, dumped_match
 from pytest_httpchain.redaction import DEFAULT_REDACTION, REDACTED, Redaction
 from pytest_httpchain.utils import JSON_PARSE_ERRORS, request_content, response_text
-from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, RESPONSE_CODEC_EXTENSION, is_msgpack_content_type, selected_codec, unpack_msgpack
+from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, RESPONSE_CODEC_EXTENSION, is_msgpack_content_type, selected_codec, timestamp_text, unpack_msgpack
 
 _MAX_BODY_CHARS = 1000
 
@@ -50,10 +48,6 @@ class _Extension:
         msgpack.ExtType(self.code, self.data)
 
 
-# What a MessagePack timestamp counts its seconds from, in UTC.
-_EPOCH = datetime(1970, 1, 1)
-
-
 def _hex(value: bytes) -> str:
     shown = value[:64].hex()
     return f"{shown}... ({len(value)} bytes)" if len(value) > 64 else shown
@@ -61,17 +55,15 @@ def _hex(value: bytes) -> str:
 
 def _msgpack_display(value: Any) -> Any:
     """A MessagePack value JSON has no form for: bytes as hex, an extension
-    value as its code and its data in hex, a timestamp as ISO 8601 text, in
-    UTC and to the nanosecond it holds. Anything else is its repr, as a
-    timestamp outside the years a date has is: one value hides no body."""
+    value as its code and its data in hex, a timestamp as a failure's line
+    writes one too (`timestamp_text`). Anything else is its repr: one value
+    hides no body."""
     if isinstance(value, bytes):
         return f"<bytes: {_hex(value)}>"
     if isinstance(value, _Extension):
         return f"<ext {value.code}: {_hex(value.data)}>"
     if isinstance(value, msgpack.Timestamp):
-        with contextlib.suppress(OverflowError):
-            fraction = f".{value.nanoseconds:09d}".rstrip("0") if value.nanoseconds else ""
-            return f"{(_EPOCH + timedelta(seconds=value.seconds)).isoformat()}{fraction}Z"
+        return timestamp_text(value)
     return repr(value)
 
 
