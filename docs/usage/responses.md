@@ -25,7 +25,13 @@ Cannot check verify.jmespath, response is MessagePack with map keys that are not
 ```
 
 A binary key is the exception: the step runs, but no JMESPath key matches it,
-so `id` gives `null` for an entry keyed by the bytes `id`.
+so `id` gives `null` for an entry keyed by the bytes `id`. A `body.schema`
+check whose schema has `patternProperties` cannot hold a pattern to such a
+key, and fails on an object that has one:
+
+```text
+Cannot validate schema, response is MessagePack with map keys that are not text (binary), which a patternProperties of the schema cannot read: JSON Schema addresses text keys only
+```
 
 A failed `jmespath` check writes a binary value as its bytes in hex
 (`0x00ff`), a MessagePack timestamp as ISO 8601 text, as the report does, and
@@ -36,6 +42,16 @@ one names its type:
 ```text
 JMESPath 'seen' doesn't match: expected "2023-11-14T22:13:20Z", got "2023-11-14T22:13:20Z" (timestamp)
 JMESPath 'blob' doesn't match: expected [5, "0x616263"], got [5, "0x616263"] (extension)
+```
+
+A failed `contains` names the first element of the array that is written as
+its operand is and is not equal to it, by its place, or the value in it that
+makes the difference:
+
+```text
+JMESPath 'seen' doesn't match: expected contains "2023-11-14T22:13:20Z", got ["2023-11-14T22:13:20Z"] (a timestamp at [0])
+JMESPath 'rows' doesn't match: expected contains {"id": 1, "at": "2023-11-14T22:13:20Z"}, got [{"id": 1, "at": "2023-11-14T22:13:20Z"}] (a timestamp at [0].at)
+JMESPath 'raw' doesn't match: expected contains "0x00ff", got ["0x00ff"] (binary at [0])
 ```
 
 ## Response Structure
