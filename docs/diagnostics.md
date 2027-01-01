@@ -38,7 +38,7 @@ not free their numbers for reuse.
 | `HTTPCHAIN017` | error | Scenario-level template references an undefined name, or one a stage saves, which only `auth` can read |
 | `HTTPCHAIN018` | warning | Verify expression is not a template (`{{ }}`) — cannot evaluate to the required bool |
 | `HTTPCHAIN019` | error | Invalid pytest marker expression (scenario or stage `marks`); at collection also a mark pytest refuses: one the run does not register under strict markers, or `parameterize` for `parametrize` |
-| `HTTPCHAIN020` | warning | Referenced file does not exist (deep, opt-in): a file path (`ssl`, a `binary` body, a file a `files` or `multipart` body uploads), a body schema file, or a local file a body schema's `$ref` or `$dynamicRef` names |
+| `HTTPCHAIN020` | warning | Referenced file does not exist (deep, opt-in): a file path (`ssl`, a `binary` body, a file a `files` or `multipart` body uploads), a body schema file, or a local file a body schema's `$ref` or `$dynamicRef` names. A path or a schema file the operating system refuses to look for (a name too long, a directory you may not search) is not found either, with its reason |
 | `HTTPCHAIN021` | warning | A body schema cannot be used (deep): its file is not JSON, its JSON pointer leads nowhere, an `$id` on the pointer's way or in the schema cannot be read (not a string, or not a URI), the schema it selects is not valid, or a `$ref` or `$dynamicRef` it reaches does not resolve (not a string, remote, an absolute path, more `../` than `httpchain_ref_parent_traversal_depth`, outside the root, a pointer to nothing, a malformed `$id`) or points to an invalid schema |
 | `HTTPCHAIN022` | warning | User function cannot be imported (deep) |
 | `HTTPCHAIN023` | warning | Unexpected argument passed to a user function (deep) |
@@ -81,6 +81,14 @@ at pytest collection time:
 
 Deep findings are always warnings; pair `--deep` with `--strict` to fail CI on
 them.
+
+A deep check that raises does not end the run: what it raised is one more
+finding of the file, `Cannot finish checking the user functions: ...`, under
+the code of the check that raised (`HTTPCHAIN020` for the referenced files,
+`HTTPCHAIN021` for a body schema, `HTTPCHAIN022` for the user functions,
+`HTTPCHAIN046` for the connection adapters), in place of the findings that
+check did not get to. The file's other checks, and the other files, are
+reported as usual.
 
 ## Filtering collection warnings
 

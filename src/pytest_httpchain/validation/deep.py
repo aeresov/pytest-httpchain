@@ -14,7 +14,7 @@ import pytest
 
 from pytest_httpchain.adapter import ADAPTER_METHODS, ProtocolAdapter
 from pytest_httpchain.body_schema import UNBOUNDED, ReferenceBounds, SchemaFile, file_body_schema, inline_body_schema, schema_error_text
-from pytest_httpchain.errors import SchemaFileError, SchemaPointerError
+from pytest_httpchain.errors import INTERRUPTS, SchemaFileError, SchemaPointerError
 from pytest_httpchain.models import (
     BinaryBody,
     FilesBody,
@@ -44,7 +44,8 @@ def check_scenario_deep(
     ref_bounds: ReferenceBounds = UNBOUNDED,
 ) -> list[Diagnostic]:
     """Referenced-file existence, user-function imports, call-signature
-    compatibility, and connection adapters.
+    compatibility, and connection adapters. What one of these checks raises
+    is a finding too (`_contained`).
 
     Imports user modules, so while the checks run, ``syspaths``
     (``--syspath``), resolved, in the order given, and then the current
@@ -64,7 +65,7 @@ def check_scenario_deep(
     are held to, the root and the parent traversal depth the scenario's own
     references were loaded under.
     """
-    diagnostics = list(_file_diagnostics(scenario, scenario_dir, ref_bounds))
+    diagnostics = list(_contained(_file_diagnostics(scenario, scenario_dir, ref_bounds), DiagnosticCode.REFERENCED_FILE_NOT_FOUND, "the referenced files"))
 
     saved_path = list(sys.path)
     try:
@@ -73,12 +74,26 @@ def check_scenario_deep(
         sys.path[:0] = list(dict.fromkeys(entries))
         # Consumed inside the try: the checks import user modules, so they must
         # run while the temporary sys.path entries are in place.
-        diagnostics += list(_function_diagnostics(scenario))
-        diagnostics += list(_adapter_diagnostics(scenario))
+        diagnostics += list(_contained(_function_diagnostics(scenario), DiagnosticCode.IMPORT_FAILED, "the user functions"))
+        diagnostics += list(_contained(_adapter_diagnostics(scenario), DiagnosticCode.ADAPTER_INVALID, "the connection adapters"))
     finally:
         sys.path[:] = saved_path
 
     return diagnostics
+
+
+def _contained(findings: Iterator[Diagnostic], code: DiagnosticCode, checked: str, location: str | None = None) -> Iterator[Diagnostic]:
+    """A check's ``findings``, and where the check raises, one more, under
+    the check's own ``code``, in place of those it did not get to. Whatever
+    a check raises is a finding of the file it checks, not a traceback that
+    ends the whole `validate --deep` run, every other file's findings and a
+    JSON report with it. An interrupt (`errors.INTERRUPTS`) is none."""
+    try:
+        yield from findings
+    except INTERRUPTS:
+        raise
+    except Exception as e:
+        yield diag(code, f"Cannot finish checking {checked}: {describe_exception(e)}", location)
 
 
 def _literal_path(value: Any) -> Path | None:
@@ -99,6 +114,18 @@ def _literal_path(value: Any) -> Path | None:
             return None
 
 
+def _not_found(path: Path) -> str | None:
+    """None for a file that is there, else what a "not found" finding says
+    after its name: nothing, or the OS's reason where it refuses to look for
+    the name (one too long, a directory the user may not search). Up to
+    Python 3.13 `Path.exists` raises such a refusal; from 3.14 on it reads it
+    as a file that is not there."""
+    try:
+        return None if path.exists() else ""
+    except OSError as e:
+        return f": {e.strerror or e}"
+
+
 def _check_path_value(value: Any, location: str, base_dir: Path | None = None) -> Iterator[Diagnostic]:
     """HTTPCHAIN020 for a literal path (or tuple/list of them)."""
     if isinstance(value, tuple | list):
@@ -106,8 +133,8 @@ def _check_path_value(value: Any, location: str, base_dir: Path | None = None) -
             yield from _check_path_value(item, f"{location}[{idx}]", base_dir)
         return
     path = _literal_path(value)
-    if path is not None and not resolve_scenario_path(base_dir, path).exists():
-        yield diag(DiagnosticCode.REFERENCED_FILE_NOT_FOUND, f"Referenced file not found: {path}", location)
+    if path is not None and (why := _not_found(resolve_scenario_path(base_dir, path))) is not None:
+        yield diag(DiagnosticCode.REFERENCED_FILE_NOT_FOUND, f"Referenced file not found: {path}{why}", location)
 
 
 def _check_file(entry: Any, location: str, base_dir: Path | None) -> Iterator[Diagnostic]:
@@ -135,9 +162,9 @@ def _check_schema(schema: Any, location: str, base_dir: Path | None, ref_bounds:
             body = inline_body_schema(schema, base_dir, ref_bounds)
         case str() if not contains_template(schema):
             file = SchemaFile.locate(schema, base_dir)
-            if not file.path.exists():
+            if (why := _not_found(file.path)) is not None:
                 # Named with the pointer, and escaped (a NUL, one JSON \u escape away).
-                yield diag(DiagnosticCode.REFERENCED_FILE_NOT_FOUND, f"Schema file not found: {file}", location)
+                yield diag(DiagnosticCode.REFERENCED_FILE_NOT_FOUND, f"Schema file not found: {file}{why}", location)
                 return
             try:
                 body = file_body_schema(file, ref_bounds)
@@ -188,7 +215,8 @@ def _file_diagnostics(scenario: Scenario, base_dir: Path | None = None, ref_boun
 
         for k, step in enumerate(stage.response):
             if isinstance(step, VerifyStep):
-                yield from _check_schema(step.verify.body.schema, f"stages[{i}].response[{k}].verify.body.schema", base_dir, ref_bounds)
+                location = f"stages[{i}].response[{k}].verify.body.schema"
+                yield from _contained(_check_schema(step.verify.body.schema, location, base_dir, ref_bounds), DiagnosticCode.SCHEMA_FILE_INVALID, "the body schema", location)
 
 
 def _signature_problems(func: Any, provided: set[str]) -> Iterator[tuple[DiagnosticCode, str]]:

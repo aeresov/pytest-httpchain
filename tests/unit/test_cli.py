@@ -696,6 +696,24 @@ def test_validate_json_lists_the_files_found_and_the_empty_directory(project):
     ]
 
 
+def test_validate_deep_check_that_raises_is_a_finding_of_its_file(project, monkeypatch):
+    """What a deep check raises for one file (here reading a function from a
+    module that makes its attributes on demand, with code that raises) is
+    that file's finding: the JSON report is still one, and the files after it
+    are still checked. It ended the run with a traceback."""
+    monkeypatch.delitem(sys.modules, "deep_lazy_cli_probe", raising=False)
+    (project / "deep_lazy_cli_probe.py").write_text("def __getattr__(name):\n    raise RuntimeError('lazy loader is not configured')\n")
+    calls = _stage("s", "https://x.test/a", response=[{"verify": {"status": 200, "user_functions": ["deep_lazy_cli_probe:check"]}}])
+    _tree(project, {"test_a.http.json": {"stages": [calls]}, "test_b.http.json": WARNS})
+    result = runner.invoke(app, ["validate", "--deep", "--syspath", str(project), "--format", "json", str(project)])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert [(entry["path"], [(d["code"], d["message"]) for d in entry["result"]["diagnostics"]]) for entry in payload["files"]] == [
+        (str(project / "test_a.http.json"), [("HTTPCHAIN022", "Cannot finish checking the user functions: RuntimeError: lazy loader is not configured")]),
+        (str(project / "test_b.http.json"), [("HTTPCHAIN003", "Stage 's': request references potentially undefined variable(s): ['ghost']")]),
+    ]
+
+
 @pytest.mark.parametrize(
     ("ini", "args", "found"),
     [

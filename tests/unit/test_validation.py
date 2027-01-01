@@ -6,6 +6,7 @@ diagnostic list — code, location and message — rather than the presence of
 one code: a check that starts firing on a neighbour's fixture fails here too.
 """
 
+import errno
 import json
 import re
 import sys
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+import pytest_httpchain.validation.deep as validation_deep
 import pytest_httpchain.validation.discovery as discovery
 import pytest_httpchain.validation.validate as validation_validate
 from pytest_httpchain.body_schema import BodySchema
@@ -841,6 +843,11 @@ DIAGNOSED = [
     ("deep_multipart_file_missing.json", [(C.REFERENCED_FILE_NOT_FOUND, "stages[0].request.body.multipart.files.images[1].path", "definitely_missing_image")]),
     ("deep_ssl_cert_pair_missing.json", [(C.REFERENCED_FILE_NOT_FOUND, "ssl.cert[0]", r"\.crt"), (C.REFERENCED_FILE_NOT_FOUND, "ssl.cert[1]", r"\.key")]),
     ("deep_ssl_verify_missing.json", [(C.REFERENCED_FILE_NOT_FOUND, "ssl.verify", "ca-bundel.pem")]),
+    # A name longer than the OS takes names no file: up to Python 3.13
+    # Path.exists() raises for it, which ended the whole `validate --deep` run
+    # with a traceback.
+    ("deep_binary_name_too_long.json", [(C.REFERENCED_FILE_NOT_FOUND, "stages[0].request.body.binary", r"^Referenced file not found: x{300}\.bin")]),
+    ("deep_schema_name_too_long.json", [(C.REFERENCED_FILE_NOT_FOUND, "stages[0].response[0].verify.body.schema", r"^Schema file not found: .*x{300}\.json")]),
     # Three schema-file outcomes: missing, unparseable, parseable but not a schema.
     ("deep_schema_file_missing.json", [(C.REFERENCED_FILE_NOT_FOUND, "stages[0].response[0].verify.body.schema", "Schema file not found")]),
     ("deep_schema_invalid.json", [(C.SCHEMA_FILE_INVALID, "stages[0].response[0].verify.body.schema", "is not valid JSON")]),
@@ -1007,6 +1014,30 @@ def test_deep_schema_check_that_crashes_is_one_finding(datadir, monkeypatch):
     assert re.search(r"^Body schema file '.*openapi\.json#/components/schemas/User': its references cannot be checked: Cannot mix str and non-str arguments$", diagnostic.message)
 
 
+def test_deep_file_the_os_refuses_to_look_for_is_not_found(tmp_path, monkeypatch):
+    """A directory the user may not search, a name too long: up to Python 3.13
+    Path.exists() raises what the OS answers, which ended the `validate --deep`
+    run with a traceback. The file is not found, for the OS's reason, a path's
+    and a schema file's alike. Staged: Python 3.14's exists() reads any such
+    answer as a file that is not there, and root may search every directory."""
+    exists = Path.exists
+
+    def refused(self, **kwargs):
+        if self.parent.name == "locked":
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return exists(self, **kwargs)
+
+    monkeypatch.setattr(Path, "exists", refused)
+    request = {"url": "http://server/x", "method": "POST", "body": {"binary": "locked/payload.bin"}}
+    stage = _stage(request=request, response=[{"verify": {"status": 200, "body": {"schema": "locked/user.json#/$defs/User"}}}])
+    diagnostics = validate_scenario(_write(tmp_path, [stage]), deep=True).diagnostics
+
+    assert [(d.code, d.location, d.message) for d in diagnostics] == [
+        (C.REFERENCED_FILE_NOT_FOUND, "stages[0].request.body.binary", f"Referenced file not found: {Path('locked', 'payload.bin')}: Permission denied"),
+        (C.REFERENCED_FILE_NOT_FOUND, "stages[0].response[0].verify.body.schema", f"Schema file not found: {tmp_path / 'locked' / 'user.json'}#/$defs/User: Permission denied"),
+    ]
+
+
 def test_deep_disabled_does_not_check_imports(datadir):
     """Without deep=True the validator never imports user code."""
     assert validate_scenario(datadir / "deep_import_missing.json").diagnostics == []
@@ -1053,6 +1084,70 @@ def test_deep_lets_a_keyboard_interrupt_through(tmp_path):
     scenario = _write(tmp_path, [_stage(response=[{"verify": {"status": 200, "user_functions": ["deep_interrupts:check"]}}])])
     with pytest.raises(KeyboardInterrupt):
         validate_scenario(scenario, deep=True, syspaths=[tmp_path])
+
+
+class TestDeepCheckThatRaises:
+    """Whatever a deep check raises is one finding of the file it checks,
+    under the check's own code, in place of the findings it did not get to:
+    not a traceback that ends the `validate --deep` run, the other checks'
+    findings and every other file's with it."""
+
+    MODULE = "deep_lazy_probe"
+
+    @pytest.fixture(autouse=True)
+    def _fresh_module(self, monkeypatch):
+        """The module imports, so each test leaves none behind."""
+        monkeypatch.delitem(sys.modules, self.MODULE, raising=False)
+
+    def test_the_other_checks_still_run(self, tmp_path):
+        """A module that makes its attributes on demand, with code that
+        raises: reading a function or an adapter class from it raises what
+        no import takes for a failure to import."""
+        (tmp_path / f"{self.MODULE}.py").write_text("def __getattr__(name):\n    raise RuntimeError('lazy loader is not configured')\n")
+        request = {"url": "http://server/x", "method": "POST", "body": {"binary": "no_such_file.bin"}}
+        stages = [
+            _stage(request=request, response=[{"verify": {"status": 200, "user_functions": [f"{self.MODULE}:check"]}}]),
+            {"name": "c", "connection": {"name": "dev", "send": {"a": 1}}},
+        ]
+        scenario = _write(tmp_path, stages, connections={"dev": {"adapter": f"{self.MODULE}:Adapter"}})
+        diagnostics = validate_scenario(scenario, deep=True, syspaths=[tmp_path]).diagnostics
+        assert [(d.code, d.location, d.message) for d in diagnostics] == [
+            (C.REFERENCED_FILE_NOT_FOUND, "stages[0].request.body.binary", "Referenced file not found: no_such_file.bin"),
+            (C.IMPORT_FAILED, None, "Cannot finish checking the user functions: RuntimeError: lazy loader is not configured"),
+            (C.ADAPTER_INVALID, None, "Cannot finish checking the connection adapters: RuntimeError: lazy loader is not configured"),
+        ]
+
+    @pytest.mark.parametrize(
+        ("crashing", "finding"),
+        [
+            pytest.param("_check_path_value", (C.REFERENCED_FILE_NOT_FOUND, None, "Cannot finish checking the referenced files: TypeError: boom"), id="files"),
+            # A body schema's, where the schema is.
+            pytest.param(
+                "file_body_schema",
+                (C.SCHEMA_FILE_INVALID, "stages[0].response[0].verify.body.schema", "Cannot finish checking the body schema: TypeError: boom"),
+                id="body-schema",
+            ),
+        ],
+    )
+    def test_a_file_check(self, datadir, monkeypatch, crashing, finding):
+        def crash(*args, **kwargs):
+            raise TypeError("boom")
+
+        monkeypatch.setattr(validation_deep, crashing, crash)
+        diagnostics = _validate(datadir, "deep_schema_pointer_ok.json").diagnostics
+        assert [(d.code, d.location, d.message) for d in diagnostics] == [finding]
+
+    @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit, pytest.exit.Exception], ids=["ctrl-c", "sys-exit", "pytest-exit"])
+    def test_an_interrupt_still_ends_validate(self, datadir, monkeypatch, interrupt):
+        """`errors.INTERRUPTS` are no findings, pytest.exit()'s, which is an
+        Exception, included."""
+
+        def stop(*args, **kwargs):
+            raise interrupt("stop")
+
+        monkeypatch.setattr(validation_deep, "_check_path_value", stop)
+        with pytest.raises(interrupt):
+            _validate(datadir, "deep_schema_pointer_ok.json")
 
 
 class TestDeepSysPath:
