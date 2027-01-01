@@ -1234,7 +1234,7 @@ class TestVerifyJmespathRendered:
 @pytest.mark.parametrize(
     ("error", "message"),
     [
-        (httpx.ReadTimeout("slow"), r"HTTP request timed out waiting for the response \(timeout 5 s\): slow"),
+        (httpx.ReadTimeout("slow"), r"HTTP request timed out waiting for the response \(timeout 3 s\): slow"),
         (httpx.ConnectError("refused"), "HTTP connection error: refused"),
         (httpx.RemoteProtocolError("garbled"), "HTTP request failed: garbled"),
         # User auth flows run inside request() and may raise anything.
@@ -1250,7 +1250,8 @@ def test_transport_errors_become_request_errors(error, message):
     def handler(request: httpx.Request) -> httpx.Response:
         raise error
 
-    with _answered(handler) as cls, pytest.raises(RequestError, match=f"^{message}$"):
+    # The timeout is the test's own: httpx's default is httpx's to change.
+    with _answered(handler, client_kwargs={"timeout": 3}) as cls, pytest.raises(RequestError, match=f"^{message}$"):
         cls._execute_http_request({"method": "GET", "url": "http://t/"})
 
 
@@ -1283,6 +1284,27 @@ def test_timeout_says_which_wait_expired(error, message):
     with _answered(handler, client_kwargs={"timeout": 0.4}) as cls, pytest.raises(RequestError, match=f"^{re.escape(message)}$") as excinfo:
         cls._execute_http_request({"method": "GET", "url": "http://t/"})
     assert excinfo.value.retryable
+
+
+@pytest.mark.parametrize(
+    ("timeout", "written"),
+    [
+        pytest.param(30, "30", id="whole"),
+        # What the models make of a whole number.
+        pytest.param(30.0, "30", id="whole-float"),
+        pytest.param(0.25, "0.25", id="fraction"),
+        # Six digits were all ``:g`` wrote: 1e+06, and 100000.
+        pytest.param(1000000.0, "1000000", id="a-million"),
+        pytest.param(100000.5, "100000.5", id="seven-digits"),
+    ],
+)
+def test_timeout_seconds_are_written_as_the_scenario_writes_them(timeout, written):
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow")
+
+    with _answered(handler, client_kwargs={"timeout": timeout}) as cls, pytest.raises(RequestError) as excinfo:
+        cls._execute_http_request({"method": "GET", "url": "http://t/"})
+    assert str(excinfo.value) == f"HTTP request timed out waiting for the response (timeout {written} s): slow"
 
 
 def test_timeout_without_a_request_names_the_wait_alone():
@@ -3994,6 +4016,7 @@ class TestNullSaveTraced:
             pytest.param({}, "", id="url"),
             pytest.param({"request": {"url": "http://t.test/", "headers": {"Authorization": "Bearer {{ user_id }}"}}}, "", id="header"),
             pytest.param({"parallel": {"repeat": 1}}, "Parallel execution failed at iteration 0: ", id="parallel-iteration"),
+            pytest.param({"request": {"url": "http://t.test/"}, "parallel": {"foreach": [{"individual": {"n": ["id-{{ user_id }}"]}}]}}, "", id="foreach-values"),
             pytest.param({"request": {"url": "http://t.test/"}, "response": [{"verify": {"body": {"contains": ["id-{{ user_id }}"]}}}]}, "", id="verify-step"),
             pytest.param({"request": {"url": "http://t.test/"}, "response": [{"save": {"jmespath": {"name": "users[{{ user_id }}].name"}}}]}, "", id="save-step"),
         ],
@@ -4012,6 +4035,14 @@ class TestNullSaveTraced:
     def test_a_null_of_the_stage_s_own_is_not_the_save_s(self, fields, fixtures, prefix):
         """Each is layered over the saves: the name read is not the one saved."""
         assert self._failure(self.FIND, self.READ | fields, fixtures=fixtures) == prefix + self.NULL
+
+    def test_a_connection_s_params_are_traced_too(self):
+        """They render as a stage opens the connection, against the saves."""
+        carrier, scenario = TestConnectionStages._carrier([self.FIND, {"name": "open", "connection": {"name": "dev", "open": True}}], params={"peer": "id-{{ user_id }}"})
+        assert carrier.client is not None
+        carrier.client.close()
+        carrier.client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"id": 7})))
+        assert TestConnectionStages._run(carrier, scenario) == ["passed", "failed: Stage 'open': connection 'dev' params did not render: " + self.NULL + self.TRACED]
 
     def test_the_last_stage_to_save_the_name_is_the_one_named(self):
         again = {"name": "again", "request": {"url": "http://t.test/user"}, "response": [{"save": {"jmespath": {"user_id": "data.ident"}}}]}
@@ -4057,6 +4088,24 @@ class TestNullSaveTraced:
             with pytest.raises(pytest.fail.Exception) as failed:
                 carrier.execute_stage(scenario.stages[1], {})
         assert failed.value.msg == self.NULL
+
+    def test_the_record_goes_with_a_save_a_rerun_undid(self, monkeypatch):
+        """The scenario's first item committed its saves, and failed after (a
+        fixture's teardown): its next attempt starts from none
+        (`Carrier.restart_item`), and from no record of them, as the chain's
+        end leaves none."""
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"id": 7}))
+        monkeypatch.setattr("pytest_httpchain.carrier.build_client_kwargs", lambda *args, **kwargs: {"transport": transport})
+        scenario = Scenario.model_validate({"stages": [self.FIND]})
+        carrier = _make_carrier_subclass(scenario=scenario, _initialized=False)
+        start = carrier.start_item()
+        carrier.execute_stage(scenario.stages[0], {})
+        try:
+            assert [saved.stage for saved in carrier._null_saves] == ["find"]
+            carrier.restart_item(start)
+            assert (dict(carrier.global_context), carrier._null_saves) == ({}, ())
+        finally:
+            carrier.teardown_class()
 
     @pytest.mark.parametrize("torn_down", [False, True], ids=["class-kept", "class-torn-down"])
     def test_a_rerun_of_the_reading_stage_is_traced_too(self, torn_down):

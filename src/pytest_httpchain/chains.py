@@ -9,7 +9,7 @@ rely on. The hooks that call it are in `scenario_hooks`.
 
 import sys
 import warnings
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 import pytest
 
@@ -66,15 +66,59 @@ def param_scopes(item: pytest.Item) -> dict[str, str]:
     return {name: scope.value for name, scope in scopes.items()}
 
 
+# Which of its parameter sets each value is that a ``parametrize`` gives an item
+# in place of a fixture, by name, where pytest's index is not that
+# (`number_direct_params`).
+_PARAM_SETS: pytest.StashKey[dict[str, int]] = pytest.StashKey()
+
+
+def number_direct_params(items: Iterable[pytest.Item], split_by: frozenset[str], given_directly: Callable[[pytest.Item], Iterable[str]]) -> None:
+    """Record which parameter set each item of ``items``, a scenario's as
+    collected, has of each name parametrized above function scope that a
+    ``parametrize`` gives it in place of a fixture (``given_directly`` names
+    those), for `high_scoped_params`. ``split_by`` is the scenario's
+    `chain_args`.
+
+    pytest's index of such a value counts its test's calls, not the parameter
+    sets (``Metafunc._recompute_direct_params_indices``): with ``tenant`` over
+    two values for the class and a stage ``parametrize`` of two,
+    ``create[b-t1]`` has 2 where ``read[t1]`` has 0. By that index it was a
+    chain of its own, run after ``read[t1]`` and from fresh state.
+
+    Where no stage has a parameter besides those that split the scenario, its
+    calls are their sets, and the index is kept: it tells two sets of one
+    value apart, as a fixture's own does. Where one has, which multiplies its
+    calls, each stage's values are numbered in the order they first come: the
+    order of the parameter sets, whatever multiplies them. A value is told by
+    the object, which pytest hands every call of one set. Another stage's
+    need not be the same one, nor equal to it, as a ``pytest_generate_tests``
+    hook may build its values for each test. A value listed twice is then one
+    set.
+    """
+    calls = [(item, callspec) for item in items if (callspec := getattr(item, "callspec", None)) is not None]
+    if all(split_by.issuperset(callspec.params) for _, callspec in calls):
+        return
+    first_seen: dict[tuple[int, str], dict[int, int]] = {}
+    for item, callspec in calls:
+        # Asked only of an item that has one: most have a stage's own alone.
+        high_scoped = {name for name, scope in param_scopes(item).items() if scope != "function"}
+        for name in high_scoped and high_scoped.intersection(given_directly(item)):
+            of_stage = first_seen.setdefault((stage_index(item), name), {})
+            item.stash.setdefault(_PARAM_SETS, {})[name] = of_stage.setdefault(id(callspec.params[name]), len(of_stage))
+
+
 def high_scoped_params(item: pytest.Item) -> dict[str, int]:
-    """The param index of each parametrized fixture above function scope in the
-    item's closure (`param_scopes`). Stage ``parametrize`` is function-scoped,
-    so it never appears here."""
+    """Which parameter set the item has of each name parametrized above
+    function scope in its closure (`param_scopes`): pytest's index, which for
+    a fixture's own params and an indirect ``parametrize`` is that, or the
+    number `number_direct_params` recorded. Stage ``parametrize`` is
+    function-scoped, so it never appears here."""
     callspec = getattr(item, "callspec", None)
     if callspec is None:
         return {}
     scopes = param_scopes(item)
-    return {name: index for name, index in callspec.indices.items() if scopes[name] != "function"}
+    numbers = callspec.indices | item.stash.get(_PARAM_SETS, {})
+    return {name: number for name, number in numbers.items() if scopes[name] != "function"}
 
 
 def chain_args(items: Iterable[pytest.Item]) -> dict[type[Carrier], frozenset[str]]:

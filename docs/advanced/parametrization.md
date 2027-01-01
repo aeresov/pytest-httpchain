@@ -153,7 +153,9 @@ chain per value, each with its own saved values and HTTP client. The mark is
 pytest's own, so it takes `ids`, and several names at once, each of them listed
 in `fixtures`: `parametrize('tenant,plan', [('acme', 'free'), ('globex', 'pro')], scope='class')`.
 The scenario's `client` and `auth` can read the parameter, as they read a
-[fixture](../usage/shared-login.md#login-in-python).
+[fixture](../usage/shared-login.md#login-in-python). A stage may have a
+`parametrize` of its own as well, which repeats it within each run:
+`create[s-acme]`, `create[l-acme]`, `read[acme]`, then the same for `globex`.
 
 Both parts are needed:
 

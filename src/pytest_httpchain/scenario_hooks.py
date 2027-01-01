@@ -30,6 +30,7 @@ from pytest_httpchain.chains import (
     apply_xdist_group_nodeids,
     carrier_class,
     chain_args,
+    number_direct_params,
     param_scopes,
     regroup_carrier_items,
     scenario_nodeid,
@@ -167,7 +168,9 @@ def _place_in_scenario_file(item: pytest.Item) -> None:
     the line after the item's, taken for a real one, and its warnings summary
     quotes that line of the file. So it is raised here, in the file as pytest
     names it and on no line of it, as a scenario's validation warnings are
-    (`collect_scenario`): the first line may be the whole file.
+    (`collect_scenario`): the first line may be the whole file. Where a
+    filter makes it an error, the report ends on the line that raised it on
+    the item, as it does under pytest's own ``warn``.
 
     Both set on the item, as pytest makes a class's items itself, of its own
     class.
@@ -178,6 +181,7 @@ def _place_in_scenario_file(item: pytest.Item) -> None:
         return item.path, 0, python_reportinfo()[2]
 
     def warn(warning: Warning) -> None:
+        __tracebackhide__ = True
         if not isinstance(warning, Warning):
             return python_warn(warning)  # pytest's to refuse, in its words
         warnings.warn_explicit(warning, category=None, filename=item.location[0], lineno=0)
@@ -197,7 +201,9 @@ class JsonClass(pytest.Class):
     for `regroup_carrier_items`, and all its items, for `Selection` to put back
     those a picked stage needs; and every stage's test id is checked here.
     Each item is given its place here too (`_place_in_scenario_file`), before
-    pytest first asks for it.
+    pytest first asks for it, and the number of its parameter set where
+    pytest's own is none (`number_direct_params`): each stage's items are all
+    here, in the order of its calls.
     """
 
     @override
@@ -211,6 +217,7 @@ class JsonClass(pytest.Class):
         split_by = chain_args(items)
         self.config.stash.setdefault(_SCENARIO_CHAIN_ARGS, {}).update(split_by)
         for cls, names in split_by.items():
+            number_direct_params(items, names, _given_directly)
             warn_on_params_varying_across_stages(cls, items, names, self.nodeid)
             if (selection := self.config.stash.get(SELECTION, None)) is not None:
                 selection.record(items, self.stash[_SCENARIO_DATA], names)
@@ -544,6 +551,13 @@ def _given_parameters(item: pytest.Item) -> dict[str, GivenParameter]:
         indirect = fixture is not None and any(definition is fixture for definition in definitions)
         given[name] = GivenParameter(name in marked, indirect, None if fixture is None else str(fixture.scope))
     return given
+
+
+def _given_directly(item: pytest.Item) -> set[str]:
+    """The names ``item`` has a value for in place of a fixture, which no
+    fixture is handed: pytest numbers those by the item's test's calls
+    (`chains.number_direct_params`)."""
+    return {name for name, parameter in _given_parameters(item).items() if not parameter.indirect}
 
 
 def _visible_fixture(item: pytest.Item, name: str) -> Any:

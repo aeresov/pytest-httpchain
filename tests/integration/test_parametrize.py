@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 from tests.integration.helpers import named, stage
@@ -54,3 +56,68 @@ def test_parametrize_single_key_combinations(run_scenario, combinations, substit
     result = run_scenario(scenario, args="-v")
     result.assert_outcomes(passed=2)
     result.stdout.fnmatch_lines(["*single_key[[]1[]] PASSED*", "*single_key[[]2[]] PASSED*"])
+
+
+# Each test gets values of its own from a hook: no stage's are another's objects.
+REGIONS_BY_A_HOOK = """
+def pytest_generate_tests(metafunc):
+    if "region" in metafunc.fixturenames:
+        metafunc.parametrize("region", [{"name": "eu"}, {"name": "us"}], scope="class")
+"""
+
+
+def _per_region(create_response: list[dict], *, marks: tuple[str, ...] = ("parametrize('region', ['eu', 'us'], scope='class')",), name: str = "region") -> dict:
+    """A scenario run once per ``region``, a value given for the class in
+    place of a fixture, whose first stage has a ``parametrize`` of its own:
+    ``create`` for each size, then ``read``. ``name`` is the expression for
+    the region's name."""
+    create = stage("create", f"/template/{{{{ {name} }}}}-{{{{ size }}}}", parametrize=[{"individual": {"size": ["s", "l"]}}], response=create_response)
+    read = stage("read", response=[{"verify": {"expressions": [f"{{{{ created == {name} + '-l' }}}}"]}}])
+    return {"fixtures": ["region"], "marks": list(marks), "stages": [create, read]}
+
+
+SAVES_ITS_PATH = [{"verify": {"status": 200}}, {"save": {"jmespath": {"created": "value"}}}]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "plugin"),
+    [
+        pytest.param(_per_region(SAVES_ITS_PATH), None, id="a-mark"),
+        pytest.param(_per_region(SAVES_ITS_PATH, marks=(), name="region['name']"), REGIONS_BY_A_HOOK, id="a-hook"),
+    ],
+)
+def test_a_parametrized_stage_of_a_scenario_run_once_per_value(pytester, run_scenario, scenario, plugin):
+    """A ``parametrize`` with ``scope='class'`` runs the whole scenario once
+    per value, and a stage's own ``parametrize`` repeats it within each run:
+    ``read`` sees what the last ``create`` of its region saved. pytest numbers
+    a value given in place of a fixture by its test's calls, so the second
+    ``create`` of a region had another number than its ``read``: it ran after
+    it, as a chain of its own."""
+    if plugin:
+        pytester.makepyfile(regions=plugin)
+        pytester.syspathinsert()
+    result = run_scenario(scenario, args=("-v", *(("-p", "regions") if plugin else ())))
+    result.assert_outcomes(passed=6)
+    assert re.findall(r"test \d - (\w+)\[", result.stdout.str()) == ["create", "create", "read"] * 2
+
+
+def test_a_failed_instance_stops_its_own_run_of_the_scenario(run_scenario):
+    """The first ``create`` of one region fails: its second is skipped for
+    it, and ``read`` for the stage; the other region's run goes on."""
+    scenario = _per_region([{"verify": {"expressions": ["{{ region + size != 'eus' }}"]}}, *SAVES_ITS_PATH])
+    result = run_scenario(scenario, args="-rs")
+    result.assert_outcomes(passed=3, failed=1, skipped=2)
+    result.stdout.fnmatch_lines(
+        [
+            "SKIPPED [[]1[]] test_inline.http.json:1: Flow aborted: an earlier instance of stage 'create' failed",
+            "SKIPPED [[]1[]] test_inline.http.json:1: Flow aborted: the earlier stage 'create' failed",
+        ]
+    )
+
+
+def test_a_stage_picked_for_one_value_gets_every_instance_before_it(run_scenario):
+    """``read`` of one region is picked, and the stages before it in its chain
+    are added: both instances of ``create``, of that region alone."""
+    result = run_scenario(_per_region(SAVES_ITS_PATH), args=("-v", "-k", "read and eu"))
+    result.assert_outcomes(passed=3, deselected=3)
+    assert re.findall(r"test \d - (\w+\[[\w-]+\])", result.stdout.str()) == ["create[s-eu]", "create[l-eu]", "read[eu]"]

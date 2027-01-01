@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+import warnings
 import weakref
 from importlib import metadata
 from pathlib import Path
@@ -81,7 +82,11 @@ def test_a_warning_on_a_stage_is_on_no_line_of_its_scenario_file(pytester):
     warnings summary quotes that line of the file. For a stage that would be
     the scenario's first line, which may be the whole file, with the
     credentials a report hides: the warning is raised in the file, as pytest
-    names it, on no line of it. What is no warning, pytest still refuses."""
+    names it, on no line of it. What is no warning, pytest still refuses.
+
+    A filter can make the warning an error (``-W error``), and its report
+    ends on the line that raised it on the stage, as a Python test's does: no
+    function of the plugin's is the place to look."""
     path = pytester.path / "test_orders.http.json"
     path.write_text(json.dumps({"stages": [{"name": "login", "request": {"url": "https://x.test/login"}, "response": [{"verify": {"status": 200}}]}]}))
     items, _ = pytester.inline_genitems()
@@ -90,6 +95,12 @@ def test_a_warning_on_a_stage_is_on_no_line_of_its_scenario_file(pytester):
     assert [(warning.filename, warning.lineno) for warning in caught] == [("test_orders.http.json", 0)]
     with pytest.raises(ValueError, match="warning must be an instance of Warning"):
         items[0].warn("recorded twice")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(UserWarning, match="recorded twice") as raised:
+            items[0].warn(UserWarning("recorded twice"))
+    assert [entry.name for entry in raised.traceback.filter(raised)] == ["test_a_warning_on_a_stage_is_on_no_line_of_its_scenario_file"]
 
 
 class TestFixtureScopes:

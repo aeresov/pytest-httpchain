@@ -326,14 +326,15 @@ def _timeout_error(e: httpx.TimeoutException, redaction: Redaction) -> RequestEr
     out by the exception's class alone, its text being the socket's ("timed
     out"): a server that cannot be reached, one that stopped answering and a
     pool with no connection free all read the same. The seconds are those of
-    the request the exception names, when it names one.
+    the request the exception names, when it names one, as the scenario
+    writes them: 30, not 30.0, and every digit of 100000.5.
     """
     for kind, (key, wait, unsaid) in _TIMEOUT_WAITS.items():
         if isinstance(e, kind):
             request = _error_request(e)
             timeouts = request.extensions.get("timeout") if request is not None else None
             seconds = timeouts.get(key) if isinstance(timeouts, dict) else None
-            limit = f" (timeout {seconds:g} s)" if isinstance(seconds, int | float) else ""
+            limit = f" (timeout {int(seconds) if seconds.is_integer() else seconds!r} s)" if isinstance(seconds, int | float) else ""
             return _request_error(f"HTTP request timed out {wait}{limit}", e, redaction, unsaid)
     return _request_error("HTTP request timed out", e, redaction)
 
