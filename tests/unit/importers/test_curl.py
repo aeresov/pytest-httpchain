@@ -132,7 +132,7 @@ def _shape(pipelines: list[list[ShellCommand]]) -> list[list[Any]]:
         pytest.param(
             'curl -H "Authorization: Bearer $TOKEN" "$BASE/a"',
             [['curl -H "Authorization: Bearer $TOKEN" "$BASE/a"']],
-            ["The curl command uses shell expansions, which are not expanded: $TOKEN, $BASE is imported as written"],
+            ["The curl command uses shell expansions, which are not expanded: $TOKEN, $BASE are imported as written"],
             id="expansions",
         ),
         pytest.param('curl "https://x.test/\\$a"', [['curl "https://x.test/$a"']], [], id="escaped-dollar"),
@@ -170,6 +170,8 @@ def test_split_commands_keeps_each_command_as_written():
         pytest.param("curl -sS", "The curl command has no URL", id="no-url"),
         # A -: in a cluster ends a request with none, as curl refuses it.
         pytest.param("curl -L: https://x.test/", "The curl command has no URL", id="no-url-before-a-clustered-next"),
+        # ... and so does a --next with no request after it.
+        pytest.param("curl https://x.test/a --next", "The curl command has no URL", id="no-url-after-next"),
         pytest.param("curl ftp://x.test/a", "The curl command's URL 'ftp://x.test/a' is not http or https", id="not-http"),
         # A command without the name curl starts with an option or a URL
         # with its scheme: anything else is some other command, whose words
@@ -199,11 +201,66 @@ def test_split_commands_keeps_each_command_as_written():
             id="nul-in-stdin-file",
         ),
         pytest.param("curl https://x.test/a >", "The curl command's redirection '>' has nothing after it", id="redirection-without-file"),
+        # A ^ before a quote inside a value makes no cmd.exe command of one.
+        pytest.param("""curl -d '{"starts": "^"}'""", "The curl command has no URL", id="caret-in-a-value"),
     ],
 )
 def test_unreadable_commands_fail_cleanly(text, message):
     with pytest.raises(ImportSourceError, match=f"^{re.escape(message)}$"):
         parse_curl(text)
+
+
+_CMD = """a curl command for Windows' cmd.exe (a browser's "Copy as cURL (cmd)")"""
+_POWERSHELL = """a PowerShell command (a browser's "Copy as PowerShell")"""
+_FETCH = """a JavaScript fetch() call (a browser's "Copy as fetch")"""
+
+
+@pytest.mark.parametrize(
+    ("text", "what"),
+    [
+        # cmd.exe continues a line with a ^, and a newer browser escapes each
+        # quote with one too.
+        pytest.param('curl "https://x.test/a" ^\n  -H "accept: application/json" ^\r\n  --compressed', _CMD, id="cmd-continuations"),
+        pytest.param('curl ^"https://x.test/a^" ^\n  -H ^"accept: application/json^" ^\n  --data-raw ^"^{^\\^"sku^\\^":1^}^"', _CMD, id="cmd-escaped-quotes"),
+        pytest.param('curl ^"https://x.test/a^"', _CMD, id="cmd-one-line"),
+        pytest.param(
+            'Invoke-WebRequest -UseBasicParsing -Uri "https://x.test/a" `\n-Headers @{\n"accept"="application/json"\n} `\n-Body "{`"sku`":1}"', _POWERSHELL, id="powershell"
+        ),
+        # A browser's newer copy sets up a session before the request.
+        pytest.param(
+            '$session = New-Object Microsoft.PowerShell.Commands.WebRequestSession\n$session.UserAgent = "Mozilla/5.0"\n'
+            'Invoke-WebRequest -UseBasicParsing -Uri "https://x.test/a" `\n-WebSession $session',
+            _POWERSHELL,
+            id="powershell-session",
+        ),
+        pytest.param("invoke-restmethod -Uri https://x.test/a -Method Get", _POWERSHELL, id="powershell-rest-method"),
+        pytest.param('fetch("https://x.test/a", {\n  "headers": {\n    "accept": "application/json"\n  },\n  "body": null,\n  "method": "GET"\n});', _FETCH, id="fetch"),
+        pytest.param('await fetch("https://x.test/a", {\n    "credentials": "include",\n    "method": "GET"\n});', _FETCH, id="fetch-awaited"),
+    ],
+)
+def test_another_copy_of_the_request_is_named(text, what):
+    """Beside a curl command for a POSIX shell, a browser's developer tools
+    copy a request as one for Windows' cmd.exe, as PowerShell and as a
+    ``fetch()`` call. None is read: each was refused as some fault of a curl
+    command (``Command 2 is not a curl command``, a URL that ``is not http
+    or https``), which sent its user looking for one."""
+    with pytest.raises(ImportSourceError) as excinfo:
+        parse_curl(text)
+    assert str(excinfo.value) == f'The text is {what}, not a curl command for a POSIX shell such as bash, which is what the import reads: copy the request as "cURL (bash)"'
+
+
+@pytest.mark.parametrize(
+    ("command", "body"),
+    [
+        pytest.param("curl -d 'a ^\nb' https://x.test/a", TextData("a ^\nb"), id="caret-ending-a-line"),
+        pytest.param("curl -d @- https://x.test/a <<'EOF'\nfetch(^\"x^\")\nInvoke-WebRequest y\nEOF", TextData('fetch(^"x^")Invoke-WebRequest y'), id="here-document"),
+    ],
+)
+def test_a_command_that_reads_is_no_other_copy(command, body):
+    """What only looks like another copy is text of a command that reads:
+    the formats are told of a text the POSIX reading refuses, no other."""
+    [request], warnings = parse_curl(command)
+    assert (request.body, warnings) == (body, [])
 
 
 # --- the options ---
@@ -235,6 +292,15 @@ _JSON = [("Content-Type", "application/json"), ("Accept", "application/json")]
         pytest.param("curl --data a=1 https://x.test/a", {"method": "POST", "url": "https://x.test/a", "headers": _FORM, "body": TextData("a=1")}, id="--data"),
         pytest.param("curl --data-ascii a=1 https://x.test/a", {"method": "POST", "url": "https://x.test/a", "headers": _FORM, "body": TextData("a=1")}, id="--data-ascii"),
         pytest.param("curl --data-raw @literal https://x.test/a", {"method": "POST", "url": "https://x.test/a", "headers": _FORM, "body": TextData("@literal")}, id="--data-raw"),
+        # The word after an option taking a value is its value, as curl reads
+        # it, spelled as curl's request separator too.
+        pytest.param("curl --data-raw -: https://x.test/a", {"method": "POST", "url": "https://x.test/a", "headers": _FORM, "body": TextData("-:")}, id="value-spelled--:"),
+        pytest.param(
+            "curl --data-raw --next https://x.test/a", {"method": "POST", "url": "https://x.test/a", "headers": _FORM, "body": TextData("--next")}, id="value-spelled---next"
+        ),
+        pytest.param(
+            "curl -A --next https://x.test/a", {"method": "GET", "url": "https://x.test/a", "headers": [("User-Agent", "--next")]}, id="short-option-value-spelled---next"
+        ),
         pytest.param(
             "curl --data-binary @body.bin https://x.test/a", {"method": "POST", "url": "https://x.test/a", "headers": _FORM, "body": FileData("body.bin")}, id="--data-binary-file"
         ),
@@ -552,6 +618,62 @@ def test_what_is_not_imported_is_named(command, fields, warnings):
     assert _one(command) == (fields, warnings)
 
 
+_NOT_BASIC = "Left out {}, which curl does not send as Basic authentication with {}: add the auth to the scenario, a user function for a scheme other than basic and digest"
+_BOB = {"basic": {"username": "bob", "password": "{{ api_password }}"}}
+
+
+@pytest.mark.parametrize(
+    ("command", "requests", "warnings"),
+    [
+        pytest.param("curl --ntlm -u alice:pw https://x.test/a", [{"url": "/a"}], ["--ntlm", _NOT_BASIC.format("the -u credentials", "--ntlm")], id="--ntlm"),
+        pytest.param("curl --ntlm-wb -u alice:pw https://x.test/a", [{"url": "/a"}], ["--ntlm-wb", _NOT_BASIC.format("the -u credentials", "--ntlm-wb")], id="--ntlm-wb"),
+        pytest.param("curl -u : --negotiate https://x.test/a", [{"url": "/a"}], ["--negotiate", _NOT_BASIC.format("the -u credentials", "--negotiate")], id="--negotiate"),
+        pytest.param("curl --anyauth --user alice https://x.test/a", [{"url": "/a"}], ["--anyauth", _NOT_BASIC.format("the -u credentials", "--anyauth")], id="--anyauth"),
+        # The option's value is skipped, and the key pair signs the request.
+        pytest.param(
+            "curl --aws-sigv4 aws:amz:us-east-1:s3 -u AKIAEXAMPLE:secretkey https://x.test/a",
+            [{"url": "/a"}],
+            ["--aws-sigv4", _NOT_BASIC.format("the -u credentials", "--aws-sigv4")],
+            id="--aws-sigv4",
+        ),
+        # Beside --basic or --digest too: curl then sends none until the
+        # server has said which of them it takes.
+        pytest.param("curl --ntlm --basic -u alice:pw https://x.test/a", [{"url": "/a"}], ["--ntlm", _NOT_BASIC.format("the -u credentials", "--ntlm")], id="--basic-beside-it"),
+        pytest.param(
+            "curl --digest -u alice:pw --negotiate --ntlm https://x.test/a",
+            [{"url": "/a"}],
+            ["--negotiate, --ntlm", _NOT_BASIC.format("the -u credentials", "--negotiate, --ntlm")],
+            id="--digest-beside-two",
+        ),
+        # A URL's credentials are sent as -u's are.
+        pytest.param(
+            "curl --ntlm https://alice:pw@x.test/a https://x.test/b",
+            [{"url": "/a"}, {"url": "/b"}],
+            ["--ntlm", _NOT_BASIC.format("the URL's credentials", "--ntlm")],
+            id="url-credentials",
+        ),
+        # The option is its own request's: the next one's -u is Basic.
+        pytest.param(
+            "curl --ntlm -u alice:pw https://x.test/a --next -u bob:pw https://x.test/b",
+            [{"url": "/a"}, {"url": "/b", "auth": _BOB}],
+            ["--ntlm", _NOT_BASIC.format("the -u credentials", "--ntlm")],
+            id="its-own-request",
+        ),
+    ],
+)
+def test_credentials_curl_does_not_send_as_basic_are_left_out(command, requests, warnings):
+    """With ``--ntlm``, ``--negotiate``, ``--anyauth`` or ``--aws-sigv4``,
+    none of which the import maps, curl sends ``-u``'s credentials by that
+    scheme, by the one the server asks for, or signs the request with them:
+    never as Basic up front. They were written as the ``basic`` auth all the
+    same, a request curl does not send, and one that puts the password on
+    the wire where NTLM does not."""
+    recorded, found = parse_curl(command)
+    stages = build_scenario(recorded, description="credentials").scenario["stages"]
+    ignored, *left_out = warnings
+    assert ([stage["request"] for stage in stages], found) == (requests, [f"Ignored the curl options the import does not map: {ignored}", *left_out])
+
+
 def test_a_word_that_looks_like_no_url_is_named():
     """curl takes a word that is no option for a URL, http:// its default
     scheme: one without a dot or a port in its host, but localhost, is most
@@ -831,6 +953,9 @@ ROUND_TRIPS = [
     pytest.param(lambda: _built(method="PUT", url="https://api.test/doc", content="hello", headers={"Content-Type": "text/plain"}), id="text"),
     # format_curl removes the Content-Type curl would add to a body without one.
     pytest.param(lambda: _built(method="POST", url="https://api.test/raw", content=b"raw data"), id="text-untyped"),
+    # A body spelled as curl's request separator is the --data-raw's value.
+    pytest.param(lambda: _built(method="POST", url="https://api.test/raw", content="-:", headers={"Content-Type": "text/plain"}), id="text-spelled--:"),
+    pytest.param(lambda: _built(method="POST", url="https://api.test/raw", content="--next", headers={"Content-Type": "text/plain"}), id="text-spelled---next"),
     pytest.param(lambda: _built(method="POST", url="https://api.test/bin", content=bytes(range(256))), id="binary-from-file"),
     pytest.param(_multipart, id="multipart"),
     pytest.param(
