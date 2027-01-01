@@ -150,8 +150,20 @@ The scenario's [`client.headers`](scenarios.md#client-configuration) are sent to
 the stage sets replaces the client's of the same name, compared case-insensitively. A client
 `Content-Type` labels the body of every stage that sets none, JSON included, except a body whose
 encoding fixes its type: a [`form`](#form-data-url-encoded) body keeps
-`application/x-www-form-urlencoded`, and a [`multipart` or `files`](#file-uploads-multipart)
-body `multipart/form-data` with the boundary between its parts.
+`application/x-www-form-urlencoded`, a [`msgpack`](#messagepack) body
+`application/msgpack`, and a [`multipart` or `files`](#file-uploads-multipart)
+body `multipart/form-data` with the boundary between its parts. What each kind
+of body sends is listed under [Request Body Types](#request-body-types).
+
+A `Cookie` header, the stage's or one in `client.headers`, is sent in place of
+the cookies the scenario's client
+[keeps from earlier responses](scenarios.md#the-shared-http-client): a stage
+that sets one sends that header alone, and the next stage sends the kept
+cookies again. A response's cookies are its `Set-Cookie` headers, which a
+response step reads from
+[`response.headers`](responses.md#the-response-namespace):
+`{{ response.headers.get_list('set-cookie') }}` is a list with one entry for
+each, such as `"session=abc123; Path=/"`.
 
 A header's name and value are sent as ASCII. One that holds any other character fails the stage
 before anything is sent, naming the header (`Header 'X-User-Name' in request.headers cannot be
@@ -164,6 +176,20 @@ A failing stage's report shows the headers it sent, with the values of credentia
 `Authorization` as `[REDACTED]` (see [Secrets in reports](../getting-started.md#secrets-in-reports)).
 
 ## Request Body Types
+
+Some kinds of body send a `Content-Type` of their own. The others send none,
+unless the stage or the [client](scenarios.md#client-configuration) sets one:
+
+| Body | `Content-Type` sent | With one in `client.headers` |
+|------|---------------------|------------------------------|
+| `json`, `graphql` | `application/json` | the client's |
+| `form` | `application/x-www-form-urlencoded` | its own |
+| `multipart`, `files` | `multipart/form-data; boundary=...` | its own |
+| `msgpack` | `application/msgpack` | its own |
+| `xml`, `text`, `base64`, `binary`, `bytes` | none | the client's |
+
+A `Content-Type` in the stage's own `headers` is sent in place of any of
+these.
 
 ### JSON Body
 
@@ -184,7 +210,8 @@ A failing stage's report shows the headers it sent, with the values of credentia
 ```
 
 `"json": null`, or a template that renders to `null`, sends the JSON document
-`null` (with `Content-Type: application/json` unless the request sets its own).
+`null` (with `Content-Type: application/json` unless the stage or the client
+sets its own).
 
 ### Form Data (URL-encoded)
 
@@ -231,6 +258,11 @@ set fails the stage (`Form field 'filter' holds an object: ...`).
 }
 ```
 
+`xml` sends the text as the body and no `Content-Type` of its own, which is
+why the example sets the header: name the type the server expects
+(`text/xml`, `application/soap+xml`), in the stage or once in
+`client.headers`.
+
 ### Plain Text
 
 ```json
@@ -244,6 +276,8 @@ set fails the stage (`Form field 'filter' holds an object: ...`).
     }
 }
 ```
+
+`text` sends no `Content-Type` either: this request goes out without one.
 
 ### Base64 Encoded
 

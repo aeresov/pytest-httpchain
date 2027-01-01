@@ -1,8 +1,10 @@
 # pytest-httpchain-mcp (deprecated placeholder)
 
-This distribution was consolidated into the single
-[`pytest-httpchain`](https://pypi.org/project/pytest-httpchain/) package in 0.9.0
-(the former content lives at `pytest_httpchain.mcp` where applicable).
+This distribution held the MCP server, which was removed in 0.3.0: there is no
+`pytest_httpchain.mcp` module and no `pytest-httpchain mcp` command. Scenario
+validation is the `pytest-httpchain validate` command of the
+[`pytest-httpchain`](https://pypi.org/project/pytest-httpchain/) package, and
+runs at pytest collection time too.
 
 The original `pytest-httpchain-mcp` releases were deleted from PyPI; this placeholder
 re-registers the name so it cannot be claimed by a third party, and depends on

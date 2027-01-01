@@ -15,6 +15,18 @@ use JSON Schema's types, so a MessagePack value containing binary data may
 need JMESPath assertions or a user function instead. An `eq` or `ne` JMESPath
 expectation can compare a saved object or array containing binary values.
 
+These checks read a map by its text keys, so a MessagePack map must be keyed
+by text. One with a key of another kind, such as an integer, fails the step
+that reads the body (a `save.jmespath` step's failure begins
+`Cannot extract variables`, a `body.schema` check's `Cannot validate schema`):
+
+```text
+Cannot check verify.jmespath, response is MessagePack with map keys that are not text (int): JMESPath and JSON Schema address text keys only
+```
+
+A binary key is accepted, but no JMESPath key matches it: `id` gives `null`
+for an entry keyed by the bytes `id`.
+
 ## Response Structure
 
 ```json
@@ -984,6 +996,46 @@ Extract values from JSON responses:
     }
 }
 ```
+
+A path that matches nothing saves `null`, which is what JMESPath gives for it,
+and the step passes: a misspelt path and a key the response does not have yet
+save the same `null` as a key that holds one. What becomes of it depends on
+where a later template puts it (see
+[Templates that render to `null`](substitutions.md#templates-that-render-to-null)).
+Where `null` is itself a value, it is passed on as one: a JSON body sends
+`null`, a query parameter or form field is sent with an empty value
+(`?user=`), and a `verify.jmespath` value is compared with `null`. A field
+that takes no `null`, such as a header or `verify.status`, fails the stage
+that reads it, naming the field and the template. Inside text, such as
+`"/users/{{ user_id }}"`, it fails that stage too, before the request is
+sent; where the template is the saved name alone, a second line names the
+stage that saved it and the path:
+
+```text
+Null value in expression '{{ user_id }}': it rendered to None inside text, which would write the word None there; where it may be null, say what to write instead, as in {{ value or '' }}
+user_id is null: stage 'create' saved it from save.jmespath 'data.usr.id', which matched nothing, or a null
+```
+
+To fail in the stage that saves, check the path in a verify step before the
+save:
+
+```json
+{
+    "response": [
+        {"verify": {"status": 200, "jmespath": {"data.user.id": {"ne": null}}}},
+        {"save": {"jmespath": {"user_id": "data.user.id"}}}
+    ]
+}
+```
+
+A response without the value then fails that stage, its request and response
+in the report: with the path misspelt `data.usr.id` in both steps,
+`JMESPath 'data.usr.id' doesn't match: expected ne null, got null`. It is a
+verify failure, so a stage with
+[`retry`](../advanced/retry.md#which-failures-are-retried) makes another
+attempt after it (`"on": "verify"`, or `on` left out) and saves from the
+attempt whose response has the value. Without the check, `retry` does not wait
+for the value: the save passes on the first attempt, with `null`.
 
 ### Regex Extraction
 

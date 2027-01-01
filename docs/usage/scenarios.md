@@ -355,7 +355,8 @@ stage that runs and closed when the scenario finishes. Three consequences worth
 knowing:
 
 -   **Cookies persist across stages.** A `Set-Cookie` from one stage is sent by
-    every later stage automatically — no `save` step needed. This also holds
+    every later stage automatically — no `save` step needed (a stage's own
+    `Cookie` header is sent [in their place](requests.md#headers)). This also holds
     across the runs of a stage's `parametrize`, so a stage that depends on
     starting cookie-free should not rely on stage parametrization to isolate
     it. A scenario that runs once per param of a
@@ -473,7 +474,9 @@ names, so a fixture that starts the server can give the
 [base URL](shared-login.md). Such a fixture needs `class` scope or wider, and
 one that only stages request is refused (`HTTPCHAIN016`). Saved values are
 not available there (`HTTPCHAIN017`). A value from the environment comes through
-`env()`, as in the example. A template on `base_url`, `proxy`, `max_connections` or
+`env()`, as in the example; for a set of values per environment, see
+[Values per environment](substitutions.md#values-per-environment). A template
+on `base_url`, `proxy`, `max_connections` or
 `max_keepalive_connections` that renders to `null` fails the scenario's
 initialization instead of dropping the setting (see
 [Templates that render to `null`](substitutions.md#templates-that-render-to-null));

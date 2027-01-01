@@ -180,6 +180,61 @@ dict, such as a saved object or a `{...}` literal: compare
 object in it, `{k: user[k] for k in user}` (`dict(user)` too, unless the object
 has a key named `keys`).
 
+### Values per environment
+
+To run the same scenarios against several environments, keep each
+environment's values as an object in one file, and pick the object by an
+environment variable:
+
+**env/profiles.json:**
+```json
+{
+    "dev": {"base_url": "http://localhost:8000", "user": "dev-user"},
+    "staging": {"base_url": "https://staging.example.com", "user": "qa-user"}
+}
+```
+
+**test_profile.http.json:**
+```json
+{
+    "substitutions": [
+        {"vars": {"profiles": {"$include": "env/profiles.json"}}},
+        {"vars": {"cfg": "{{ profiles[env('TARGET', 'dev')] }}"}}
+    ],
+    "client": {"base_url": "{{ cfg.base_url }}"},
+    "stages": [
+        {
+            "name": "profile",
+            "request": {"url": "/users/{{ cfg.user }}"},
+            "response": [{"verify": {"status": 200}}]
+        }
+    ]
+}
+```
+
+`pytest` requests `http://localhost:8000/users/dev-user`, and
+`TARGET=staging pytest` requests `https://staging.example.com/users/qa-user`.
+The first step takes the file in as the `profiles` object and the second
+reads one profile from it by key. They are two steps because a step cannot
+read a name it defines itself (`HTTPCHAIN017`). A `TARGET` the file has no
+profile for fails the scenario's initialization, naming the key:
+
+```text
+Failed to initialize scenario: Key error in expression '{{ profiles[env('TARGET', 'dev')] }}': Key 'prod' does not exist in expression 'profiles[env('TARGET', 'dev')]'
+```
+
+The file's name cannot hold the template instead: a reference is resolved as
+the scenario loads, before any template renders, so
+`"$include": "env/{{ env('TARGET') }}.json"` looks for a file of that name,
+braces and all.
+
+To write this once for a suite, move `substitutions` and `client` to a file of
+their own, as [Shared Login and Base URL](shared-login.md) does: each scenario
+takes it over with `"$merge": "env/shared.json"` beside its `stages`. In
+`env/shared.json` the reference reads `"$include": "profiles.json"`, since a
+path is looked up from the file that holds it. A `substitutions` list of the
+scenario's own is added after the shared steps, so its steps read `cfg` too.
+
 ## Function Substitutions
 
 Bind a name to a Python function so it can be **called** from templates:

@@ -69,6 +69,7 @@ classifiers = [
 
 [project.urls]
 Repository = "https://github.com/aeresov/pytest-httpchain"
+Issues = "https://github.com/aeresov/pytest-httpchain/issues"
 Documentation = "https://aeresov.github.io/pytest-httpchain/"
 Changelog = "https://github.com/aeresov/pytest-httpchain/blob/main/CHANGELOG.md"
 

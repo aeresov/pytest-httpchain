@@ -19,13 +19,15 @@ Three directives are supported and work identically:
 { "$ref": "common.json#/headers" }
 ```
 
+The examples on this page write `$include` where a reference stands alone and `$merge` where it has properties beside it. `$ref` is accepted in either place, and resolves to the same document.
+
 ## Basic Syntax
 
 Reference another file:
 
 ```json
 {
-    "$ref": "path/to/file.json"
+    "$include": "path/to/file.json"
 }
 ```
 
@@ -33,7 +35,7 @@ Reference a specific key within a file:
 
 ```json
 {
-    "$ref": "path/to/file.json#/key/path"
+    "$include": "path/to/file.json#/key/path"
 }
 ```
 
@@ -55,7 +57,7 @@ A referenced file may have any name: `common.jsonc` works as `common.json` does.
 
 ```json
 {
-    "$ref": "common.json"
+    "$include": "common.json"
 }
 ```
 
@@ -63,7 +65,7 @@ A referenced file may have any name: `common.jsonc` works as `common.json` does.
 
 ```json
 {
-    "$ref": "../shared/auth.json"
+    "$include": "../shared/auth.json"
 }
 ```
 
@@ -71,7 +73,7 @@ A referenced file may have any name: `common.jsonc` works as `common.json` does.
 
 ```json
 {
-    "$ref": "fragments/requests/login.json"
+    "$include": "fragments/requests/login.json"
 }
 ```
 
@@ -79,7 +81,7 @@ A referenced file may have any name: `common.jsonc` works as `common.json` does.
 
 A relative reference path is looked up against **two** bases, in order:
 
-1. the **referencing file's directory** (the file containing the `$ref`);
+1. the **referencing file's directory** (the file containing the reference);
 2. the **root path** — pytest's rootdir when collecting, and when using the
    CLI the rootdir pytest would determine for the same paths, or `--root-path`.
 
@@ -125,9 +127,9 @@ Reference specific keys using JSON Pointer syntax:
         {
             "name": "login",
             "request": {
-                "$ref": "common.json#/requests/login",
+                "$merge": "common.json#/requests/login",
                 "headers": {
-                    "$ref": "common.json#/headers/default"
+                    "$include": "common.json#/headers/default"
                 }
             }
         }
@@ -137,7 +139,7 @@ Reference specific keys using JSON Pointer syntax:
 
 ## Deep Merging
 
-When a `$ref` is used alongside other properties, the siblings are deep merged *into* the referenced content — they **add** to it. A sibling cannot change a value the reference already sets; see [Merge Rules](#merge-rules).
+When a `$merge` is used alongside other properties, the siblings are deep merged *into* the referenced content — they **add** to it. A sibling cannot change a value the reference already sets; see [Merge Rules](#merge-rules).
 
 **base.json:**
 ```json
@@ -158,7 +160,7 @@ When a `$ref` is used alongside other properties, the siblings are deep merged *
     "stages": [
         {
             "name": "custom_request",
-            "$ref": "base.json",
+            "$merge": "base.json",
             "request": {
                 "method": "POST",
                 "headers": {
@@ -194,7 +196,7 @@ The sibling `request` adds `method` and a new header. The nested `headers` objec
 
 ## Merge Rules
 
-A `$ref` (or `$include`/`$merge`) and its sibling properties are combined by **additive deep merge**: siblings extend the referenced value, they do not override it.
+A `$merge` (or `$include`, or `$ref`) and its sibling properties are combined by **additive deep merge**: siblings extend the referenced value, they do not override it.
 
 1. **Objects**: Recursively merged — sibling keys are added, and keys present in both are merged by these same rules.
 2. **Arrays**: Concatenated — referenced elements first, then sibling elements. Arrays are *not* replaced and *not* merged element-by-element. A `verify.status` list and a stage's `retry.on` are exceptions, [below](#status-lists-merge-whole).
@@ -205,7 +207,7 @@ A `$ref` (or `$include`/`$merge`) and its sibling properties are combined by **a
 
 Equal means equal as JSON, at any depth: `true` and `1` differ, and so do `[true]` and `[1]`, while `1` and `1.0` are one value.
 
-> **References add, they don't override.** To change a value a fragment already sets, don't merge over it — keep that key out of the shared fragment (so the local scenario is its only writer), or point the `$ref` at a sub-node that omits it. Trying to replace a referenced scalar with a different one is a load-time error by design, so a shared fragment can never be silently contradicted.
+> **References add, they don't override.** To change a value a fragment already sets, don't merge over it — keep that key out of the shared fragment (so the local scenario is its only writer), or point the reference at a sub-node that omits it. Trying to replace a referenced scalar with a different one is a load-time error by design, so a shared fragment can never be silently contradicted.
 
 ### Status lists merge whole
 
@@ -347,7 +349,7 @@ checks `{"eq": {"page": 1, "size": 2}}`.
     ],
     "stages": [
         {
-            "$ref": "fragments/stages.json#/login"
+            "$include": "fragments/stages.json#/login"
         },
         {
             "name": "do_something",
@@ -359,7 +361,7 @@ checks `{"eq": {"page": 1, "size": 2}}`.
             }
         },
         {
-            "$ref": "fragments/stages.json#/logout"
+            "$include": "fragments/stages.json#/logout"
         }
     ]
 }
@@ -389,7 +391,7 @@ A fragment file may carry its own top-level `$schema` key for editor support —
 **test_with_defaults.http.json:**
 ```json
 {
-    "$ref": "config/defaults.json",
+    "$merge": "config/defaults.json",
     "stages": [
         {
             "name": "test",
@@ -466,14 +468,14 @@ pytest-httpchain detects and prevents circular references:
 **a.json:**
 ```json
 {
-    "$ref": "b.json"
+    "$include": "b.json"
 }
 ```
 
 **b.json:**
 ```json
 {
-    "$ref": "a.json"
+    "$include": "a.json"
 }
 ```
 
