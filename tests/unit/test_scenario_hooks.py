@@ -14,10 +14,12 @@ import pytest
 
 import pytest_httpchain.carrier as carrier_module
 from pytest_httpchain.carrier import Carrier, GivenParameter
+from pytest_httpchain.chains import CHAIN_KEY, high_scoped_params
 from pytest_httpchain.models import Scenario
 from pytest_httpchain.parallel_stats import ParallelStats, parallel_stats
 from pytest_httpchain.plugin import _start_scenario_hooks
 from pytest_httpchain.scenario_hooks import (
+    _CALL_POSITIONS,
     _CALLERS,
     _CONNECTION_CLEANUP_INTERRUPT,
     _LAST_ITEM,
@@ -32,6 +34,7 @@ from pytest_httpchain.scenario_hooks import (
     _shown_exchange_suffix,
     abort_reported,
     pytest_collection_modifyitems,
+    pytest_generate_tests,
     pytest_runtest_makereport,
     pytest_runtest_setup,
     pytest_runtest_teardown,
@@ -127,6 +130,85 @@ def test_a_warning_on_a_scenario_s_class_is_in_the_scenario_file(pytester):
         with pytest.raises(UserWarning, match="recorded twice") as raised:
             node.warn(UserWarning("recorded twice"))
     assert [entry.name for entry in raised.traceback.filter(raised)] == ["test_a_warning_on_a_scenario_s_class_is_in_the_scenario_file"]
+
+
+def _regions(values: str) -> dict[str, Any]:
+    """A scenario run once per ``region`` of a class-scoped ``parametrize``
+    mark, whose middle stage has a ``parametrize`` of its own."""
+
+    def one(name: str, **fields: Any) -> dict[str, Any]:
+        return {"name": name, "request": {"url": "https://x.test/{{ region }}"}, "response": [{"verify": {"status": 200}}], **fields}
+
+    stages = [one("login"), one("create", parametrize=[{"individual": {"size": ["s", "l"]}}]), one("read")]
+    return {"fixtures": ["region"], "marks": [f"parametrize('region', {values}, scope='class')"], "stages": stages}
+
+
+class TestCallsNumberedByPosition:
+    """Which parameter set each call of a scenario's stage has: where its
+    value stands in its ``parametrize`` call, read as the
+    ``pytest_generate_tests`` hooks end, as pytest then numbers a value given
+    in place of a fixture by the stage's calls."""
+
+    def test_each_item_gets_the_positions_of_its_call(self, pytester):
+        """Through a real collection: the two runs of a value listed twice
+        are two chains, each in stage order, and what the hook recorded is
+        dropped once the class has its items."""
+        pytester.path.joinpath("test_orders.http.json").write_text(json.dumps(_regions("['e', 'e']")))
+        items: list[Any] = []
+
+        class Collected:
+            @pytest.hookimpl(trylast=True)
+            def pytest_collection_finish(self, session):
+                items.extend(session.items)
+
+        pytester.inline_run("--collect-only", plugins=[Collected()])
+        one_run = ["login[{}]", "create[s-{}]", "create[l-{}]", "read[{}]"]
+        assert [item.name.partition(" - ")[2] for item in items] == [name.format(region) for region in ("e0", "e1") for name in one_run]
+        assert [high_scoped_params(item) for item in items] == [{"region": number} for number in (0, 1) for _ in one_run]
+        assert [item.stash[CHAIN_KEY] for item in items] == [(("region", number),) for number in (0, 1) for _ in one_run]
+        assert [item.callspec.indices["region"] for item in items if "create" in item.name] == [0, 2, 1, 3], "pytest's own: its number among the stage's calls"
+        cls = items[0].getparent(pytest.Class)
+        assert cls is not None
+        assert _CALL_POSITIONS not in cls.stash
+
+    @staticmethod
+    def _ran(metafunc: Any) -> Any:
+        """What the hook returns, every other one having run."""
+        hook = pytest_generate_tests(metafunc)
+        next(hook)
+        with pytest.raises(StopIteration) as done:
+            hook.send("the hooks' result")
+        return done.value.value
+
+    def test_the_calls_of_a_scenario_s_stage_are_recorded_on_its_class(self, pytester):
+        """As they are when every plugin's hook has run, a copy: pytest
+        changes them in place afterwards."""
+        pytester.path.joinpath("test_orders.http.json").write_text(json.dumps(_regions("['eu', 'us']")))
+        items, _ = pytester.inline_genitems()
+        cls = items[0].getparent(pytest.Class)
+        call = SimpleNamespace(indices={"region": 1, "size": 0})
+        assert self._ran(SimpleNamespace(definition=SimpleNamespace(parent=cls), _calls=[call])) == "the hooks' result"
+        call.indices["region"] = 2
+        assert cls.stash[_CALL_POSITIONS] == [(call, {"region": 1, "size": 0})]
+
+    def test_a_pytest_without_the_calls_fails_the_scenario_s_collection(self, pytester):
+        """By the name it is read under (`chains.call_positions`)."""
+        pytester.path.joinpath("test_orders.http.json").write_text(json.dumps(_regions("['eu', 'us']")))
+        items, _ = pytester.inline_genitems()
+        hook = pytest_generate_tests(SimpleNamespace(definition=SimpleNamespace(parent=items[0].getparent(pytest.Class))))  # type: ignore[arg-type]
+        next(hook)
+        with pytest.raises(pytest.Collector.CollectError, match="it reads the calls from the metafunc's '_calls', which SimpleNamespace does not have"):
+            hook.send(None)
+
+    def test_a_python_test_s_calls_are_not_read(self, pytester):
+        """Those of a test class beside the scenarios are pytest's alone:
+        nothing is read of its metafunc but where the test is, and nothing
+        is kept."""
+        (item,) = pytester.getitems("class Test:\n    def test_plain(self): pass")
+        cls = item.getparent(pytest.Class)
+        assert self._ran(SimpleNamespace(definition=SimpleNamespace(parent=cls))) == "the hooks' result"
+        assert cls is not None
+        assert _CALL_POSITIONS not in cls.stash
 
 
 class TestFixtureScopes:

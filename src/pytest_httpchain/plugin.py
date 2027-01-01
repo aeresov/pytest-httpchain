@@ -193,6 +193,18 @@ def pytest_collect_file(file_path: Path, parent: pytest.Collector) -> pytest.Col
     return None
 
 
+# A wrapper, and tryfirst: what it reads of a scenario's stage is there once the
+# other plugins' hooks have run, a conftest's too. It makes no call of its own,
+# so it is none of the functions pytest prints above another hook's error, in a
+# run that has scenarios or not.
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> Any:
+    __tracebackhide__ = True
+    if (hooks := _scenario_hooks(metafunc.config)) is None:
+        return (yield)
+    return (yield from hooks.pytest_generate_tests(metafunc))
+
+
 def pytest_itemcollected(item: pytest.Item) -> None:
     if (hooks := _scenario_hooks(item.config)) is not None:
         hooks.pytest_itemcollected(item)

@@ -14,9 +14,9 @@ import types
 import pytest
 
 from pytest_httpchain.carrier import GivenParameter
-from pytest_httpchain.chains import describe_chain, high_scoped_params, number_direct_params, param_scopes
+from pytest_httpchain.chains import call_positions, describe_chain, high_scoped_params, number_direct_params, param_scopes
 from pytest_httpchain.plugin import JsonModule
-from pytest_httpchain.scenario_hooks import _active_fixtures, _fixture_scopes, _fixture_setups, _given_directly, _given_parameters, _visible_fixture
+from pytest_httpchain.scenario_hooks import _active_fixtures, _fixture_scopes, _fixture_setups, _given_parameters, _visible_fixture
 
 # A test with a param of each kind: a class-scoped fixture's own, one that a
 # parametrize hands a fixture, and one that it gives the test itself.
@@ -61,13 +61,25 @@ def test_callspec_arg2scope(item):
     assert describe_chain(item, (("tenant", 0),)) == " for tenant='a'"
 
 
-def test_callspec_direct_params(pytester):
-    """What the callspec has of a value a ``parametrize`` gives the test
-    itself: for an index its call's position among the test's, where
-    ``tenant`` above has its own among the fixture's params, and for the value
-    one object in every call of its parameter set. By those
-    `chains.number_direct_params` tells which set a call has, of the names
-    `scenario_hooks._given_directly` reads off pytest's records."""
+def test_metafunc_calls(pytester):
+    """``metafunc._calls`` once the ``pytest_generate_tests`` hooks have run
+    (`chains.call_positions`): the callspecs the test's items get, each with
+    every parameter's position in its ``parametrize`` call for an index. Of a
+    value a ``parametrize`` gives the test itself pytest then writes another
+    into the same callspec, its call's position among the test's, where
+    ``tenant`` above keeps its own among the fixture's params. So the
+    positions are copied as the hooks end, and an item finds those of its
+    callspec (`chains.number_direct_params`)."""
+    recorded: list[tuple[object, dict[str, int]]] = []
+
+    class Recorder:
+        @pytest.hookimpl(wrapper=True)
+        def pytest_generate_tests(self, metafunc):
+            result = yield
+            recorded.extend(call_positions(metafunc))
+            return result
+
+    pytester.plugins.append(Recorder())
     items = pytester.getitems(
         """
         import pytest
@@ -93,13 +105,14 @@ def test_callspec_direct_params(pytester):
         "test_read[admin-tenant0]",
         "test_read[admin-tenant1]",
     ]
+    assert len(recorded) == len(items)
+    assert all(callspec is item.callspec for (callspec, _), item in zip(recorded, items, strict=True))
+    create = [{"size": size, "role": 0, "tenant": tenant} for size in (0, 1) for tenant in (0, 1)]
+    assert [positions for _, positions in recorded] == [*create, {"role": 0, "tenant": 0}, {"role": 0, "tenant": 1}]
     assert [item.callspec.indices["tenant"] for item in items] == [0, 1, 2, 3, 0, 1]
-    first, second, *again = (item.callspec.params["tenant"] for item in items)
-    assert first is not second
-    assert [value is first for value in again] == [True, False, True, False]
-    assert {frozenset(_given_directly(item)) for item in items} == {frozenset({"tenant", "size"}), frozenset({"tenant"})}
+    assert [item.callspec.indices["role"] for item in items] == [0] * 6
 
-    number_direct_params(items, frozenset({"tenant", "role"}), _given_directly)
+    number_direct_params(items, recorded)
     assert [high_scoped_params(item) for item in items] == [{"tenant": number} for number in (0, 1, 0, 1, 0, 1)]
 
 

@@ -8,6 +8,7 @@ from pytest_httpchain.carrier import Carrier
 from pytest_httpchain.chains import (
     CHAIN_KEY,
     apply_xdist_group_nodeids,
+    call_positions,
     chain_args,
     high_scoped_params,
     join_xdist_group,
@@ -16,6 +17,7 @@ from pytest_httpchain.chains import (
     warn_on_params_varying_across_stages,
 )
 from pytest_httpchain.models import Scenario
+from pytest_httpchain.warnings import ScenarioValidationWarning
 
 
 def test_regroup_pulls_each_scenario_together_and_keeps_other_items():
@@ -101,8 +103,9 @@ def _stage_items(cls: type[Carrier], stage: int, *parametrized: tuple[str, str, 
     their order: each a name, its scope, its values, and whether they are
     given in place of a fixture. A value given so has its call's position
     among the stage's for an index, as pytest recomputes it
-    (`test_pytest_internals.test_callspec_direct_params`); any other, its
-    own position among the values."""
+    (`test_pytest_internals.test_metafunc_calls`); any other, its own
+    position among the values, which every one had when the hooks had run:
+    the item's ``positions``, as `call_positions` copies them then."""
     calls: list[dict[str, tuple[object, int]]] = [{}]
     for name, _, values, _ in parametrized:
         calls = [{**call, name: (value, index)} for call in calls for index, value in enumerate(values)]
@@ -114,7 +117,36 @@ def _stage_items(cls: type[Carrier], stage: int, *parametrized: tuple[str, str, 
             indices={name: position if name in direct else index for name, (_, index) in call.items()},
             _arg2scope={name: SimpleNamespace(value=scope) for name, scope, _, _ in parametrized},
         )
+        item.positions = {name: index for name, (_, index) in call.items()}
     return items
+
+
+def test_call_positions_are_the_indices_when_the_hooks_have_run():
+    """Each of a test's calls with a copy of its ``indices``: pytest writes
+    its own numbers into the callspec's afterwards."""
+    first, second = SimpleNamespace(indices={"tenant": 0, "size": 1}), SimpleNamespace(indices={"tenant": 1, "size": 1})
+    metafunc: Any = SimpleNamespace(_calls=[first, second])
+    recorded = call_positions(metafunc)
+    first.indices["tenant"] = second.indices["tenant"] = 3  # as pytest recomputes them
+    assert [(callspec, positions) for callspec, positions in recorded] == [(first, {"tenant": 0, "size": 1}), (second, {"tenant": 1, "size": 1})]
+    assert call_positions(SimpleNamespace(_calls=[])) == []  # type: ignore[arg-type]
+
+
+def test_a_pytest_without_the_calls_is_refused_by_name():
+    """pytest keeps a test's calls on its metafunc under a private name. One
+    that renames it fails a scenario's collection with what is missing, as
+    one without the param scopes does."""
+
+    class Metafunc:
+        pass
+
+    metafunc: Any = Metafunc()
+    with pytest.raises(pytest.Collector.CollectError) as refused:
+        call_positions(metafunc)
+    assert str(refused.value) == (
+        f"With pytest {pytest.__version__}, pytest-httpchain cannot tell which parameter set a test's call has: "
+        "it reads the calls from the metafunc's '_calls', which Metafunc does not have"
+    )
 
 
 class TestDirectParamsNumbered:
@@ -123,20 +155,22 @@ class TestDirectParamsNumbered:
     the stage's calls."""
 
     SIZE = ("size", "function", ["s", "l"], True)
+    SAME = object()
 
     @staticmethod
-    def _numbered(*stages: list[Any], direct: tuple[str, ...] = ("tenant", "size")) -> list[dict[str, int]]:
+    def _numbered(*stages: list[Any]) -> list[dict[str, int]]:
         """Each item's `high_scoped_params` once the stages' are numbered."""
         items = [item for stage in stages for item in stage]
-        number_direct_params(items, chain_args(items)[items[0].cls], lambda item: direct)
+        number_direct_params(items, [(item.callspec, item.positions) for item in items if hasattr(item, "callspec")])
         return [high_scoped_params(item) for item in items]
 
-    def test_by_the_order_its_values_first_come_in_its_stage(self):
+    def test_by_its_position_in_its_parametrize_call(self):
         """``create`` has the class's two tenants for each of its own two
         sizes, ``read`` once each: pytest's index puts the second size's
-        calls in no chain ``read`` is in. Numbered by their values, every
-        stage's calls of one tenant are one chain, in stage order, though
-        ``read`` has objects of its own for them, as a hook builds them."""
+        calls in no chain ``read`` is in. Numbered by where their values
+        stand among the tenants, every stage's calls of one tenant are one
+        chain, in stage order, though ``read`` has objects of its own for
+        them, as a hook builds them."""
 
         class _Scenario(Carrier):
             pass
@@ -154,8 +188,9 @@ class TestDirectParamsNumbered:
 
     def test_a_fixture_s_own_index_is_kept(self):
         """A fixture's ``params`` and an indirect ``parametrize`` have the
-        number of their set for an index: two sets of one value stay two
-        chains, whatever else the stage is parametrized by."""
+        number of their set for an index, which is its position: two sets of
+        one value stay two chains, whatever else the stage is parametrized
+        by."""
 
         class _Scenario(Carrier):
             pass
@@ -163,58 +198,63 @@ class TestDirectParamsNumbered:
         same = object()
         create = _stage_items(_Scenario, 0, ("tenant", "class", [same, same], False), self.SIZE)
         read = _stage_items(_Scenario, 1, ("tenant", "class", [same, same], False))
-        assert self._numbered(create, read, direct=("size",)) == [{"tenant": number} for number in (0, 0, 1, 1, 0, 1)]
+        assert self._numbered(create, read) == [{"tenant": number} for number in (0, 0, 1, 1, 0, 1)]
 
-    def test_pytest_s_index_is_kept_where_no_stage_has_another_parameter(self):
+    def test_pytest_s_index_is_the_position_where_no_stage_has_another_parameter(self):
         """Every stage's calls are then the parameter sets, in their order:
-        the index tells two sets of one value apart, and they stay two
-        chains, as a fixture's are."""
+        two sets of one value are two chains, as a fixture's are."""
 
         class _Scenario(Carrier):
             pass
 
         same = object()
         create, read = (_stage_items(_Scenario, stage, ("tenant", "class", [same, same], True)) for stage in (0, 1))
+        assert [item.callspec.indices["tenant"] for item in create + read] == [0, 1, 0, 1]
         assert self._numbered(create, read) == [{"tenant": number} for number in (0, 1, 0, 1)]
 
-    def test_one_object_listed_twice_is_one_set_where_a_stage_has_another_parameter(self):
-        """Nothing tells its second set from the first one's next call."""
+    @pytest.mark.parametrize("values", [[SAME, SAME], [{"name": "t"}, {"name": "t"}]], ids=["one-object", "two-equal-objects"])
+    def test_a_value_listed_twice_is_two_sets(self, values):
+        """Two runs of the scenario, each a chain of its own, as they are
+        where no stage has another parameter: whether the two are one object
+        is the interpreter's to say (a one-character string or a small number
+        in a mark, any constant a hook's function writes twice), and told by
+        the object, both ran as one chain, the second on what the first
+        saved."""
 
         class _Scenario(Carrier):
             pass
 
-        same = object()
-        create = _stage_items(_Scenario, 0, self.SIZE, ("tenant", "class", [same, same], True))
-        read = _stage_items(_Scenario, 1, ("tenant", "class", [same, same], True))
-        assert self._numbered(create, read) == [{"tenant": 0}] * 6
-
-    def test_two_equal_objects_are_two_sets(self):
-        """A value is told by the object, not by what it equals or how it is
-        written: two sets whose values are equal are two runs of the
-        scenario, as they are where no stage has another parameter. Told by
-        equality, or by their text, they were one chain."""
-
-        class _Scenario(Carrier):
-            pass
-
-        first, second = {"name": "t"}, {"name": "t"}
-        create = _stage_items(_Scenario, 0, self.SIZE, ("tenant", "class", [first, second], True))
-        read = _stage_items(_Scenario, 1, ("tenant", "class", [first, second], True))
+        create = _stage_items(_Scenario, 0, self.SIZE, ("tenant", "class", values, True))
+        read = _stage_items(_Scenario, 1, ("tenant", "class", values, True))
         assert self._numbered(create, read) == [{"tenant": number} for number in (0, 1, 0, 1, 0, 1)]
 
-    def test_a_stage_with_parameters_of_its_own_alone_is_not_looked_into(self):
-        """Most parametrized stages: who gives each name its values is read
-        off pytest's records, for nothing here."""
+        s_first, s_second, l_first, l_second = create
+        first, second = read
+        items = create + read
+        regroup_carrier_items(items, {id(item): position for position, item in enumerate(create + read)})
+        assert items == [s_first, l_first, first, s_second, l_second, second]
+        assert [item.stash[CHAIN_KEY] for item in items] == [(("tenant", 0),)] * 3 + [(("tenant", 1),)] * 3
+
+    def test_a_stage_with_parameters_of_its_own_alone_has_none(self):
+        """Most parametrized stages: a stage ``parametrize`` is
+        function-scoped, and splits nothing."""
 
         class _Scenario(Carrier):
             pass
 
-        def given_directly(item: Any) -> set[str]:
-            raise AssertionError("asked of an item without a parameter above function scope")
+        assert self._numbered(_stage_items(_Scenario, 0, self.SIZE)) == [{}, {}]
 
-        items = _stage_items(_Scenario, 0, self.SIZE)
-        number_direct_params(items, frozenset(), given_directly)
-        assert [high_scoped_params(item) for item in items] == [{}, {}]
+    def test_an_item_whose_call_was_not_recorded_keeps_pytest_s_index(self):
+        """One made of a call the hooks had not made yet when the positions
+        were copied (a wrapper around ``pytest_generate_tests`` that
+        parametrizes once the others have), or collected some other way."""
+
+        class _Scenario(Carrier):
+            pass
+
+        create = _stage_items(_Scenario, 0, self.SIZE, ("tenant", "class", ["t1", "t2"], True))
+        number_direct_params(create, [])
+        assert [high_scoped_params(item) for item in create] == [{"tenant": number} for number in (0, 1, 2, 3)]
 
     def test_a_value_only_some_stages_have_is_numbered_too(self):
         """It splits nothing, and varies in place across the stages that have
@@ -229,6 +269,18 @@ class TestDirectParamsNumbered:
         assert self._numbered(login, create, read) == [{}] + [{"tenant": 0}] * 4
         with warnings.catch_warnings():
             warnings.simplefilter("error")
+            warn_on_params_varying_across_stages(cls, login + create + read, frozenset(), "test_x.http.json::x")
+
+    def test_a_value_listed_twice_on_some_stages_varies_across_them(self):
+        """Two sets of one value on two of three stages are two params that
+        vary in place, and collection warns of them as of any two: told by
+        the object they were one, and nothing was said."""
+        scenario = Scenario.model_validate({"stages": [{"name": name, "request": {"url": "http://x"}} for name in ("login", "create", "read")]})
+        cls = type("_Scenario", (Carrier,), {"scenario": scenario})
+        login = [_ParamItem(cls, 0)]
+        create, read = (_stage_items(cls, stage, ("x", "class", [5, 5], True)) for stage in (1, 2))
+        assert self._numbered(login, create, read) == [{}] + [{"x": number} for number in (0, 1, 0, 1)]
+        with pytest.warns(ScenarioValidationWarning, match=r"the class-scoped fixture 'x' has params and is requested by stages \['create', 'read'\] but not by every stage"):
             warn_on_params_varying_across_stages(cls, login + create + read, frozenset(), "test_x.http.json::x")
 
 

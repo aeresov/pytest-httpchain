@@ -143,7 +143,7 @@ def test_a_directory_that_cannot_be_listed_may_have_some(pytester, loads, monkey
     ("hook", "called"),
     [
         *((hook, hook) for hook in ("pytest_collection_modifyitems", "pytest_runtest_setup", "pytest_runtest_teardown", "pytest_runtest_makereport", "pytest_sessionfinish")),
-        *((hook, hook) for hook in ("pytest_itemcollected", "pytest_collection_finish", "pytest_report_collectionfinish")),
+        *((hook, hook) for hook in ("pytest_generate_tests", "pytest_itemcollected", "pytest_collection_finish", "pytest_report_collectionfinish")),
         ("pytest_runtest_logreport", "abort_reported"),
         ("pytest_runtest_logreport", "before_stepwise"),
         ("pytest_unconfigure", "stop"),
@@ -160,7 +160,12 @@ def test_a_run_with_scenarios_has_its_hooks_called(pytester, hook, called):
     config = pytester.parseconfigure()
     function = getattr(scenario_hooks, called)
     config.stash[_SCENARIO_HOOKS] = MagicMock(**{called: wrapper if inspect.isgeneratorfunction(function) else lambda *_: calls.append(called)})
-    known = {"config": config, "session": SimpleNamespace(config=config), "item": SimpleNamespace(config=config, getparent=lambda _: None)}
+    known = {
+        "config": config,
+        "session": SimpleNamespace(config=config),
+        "item": SimpleNamespace(config=config, getparent=lambda _: None),
+        "metafunc": SimpleNamespace(config=config),
+    }
     ours = [plugin for plugin in config.pluginmanager.get_plugins() if getattr(plugin, "__module__", getattr(plugin, "__name__", "")) == "pytest_httpchain.plugin"]
     others = [plugin for plugin in config.pluginmanager.get_plugins() if plugin not in ours]
     caller = config.pluginmanager.subset_hook_caller(hook, others)
@@ -193,6 +198,23 @@ def test_a_python_tests_fixture_error_shows_nothing_of_the_plugin(pytester, fixt
     result.assert_outcomes(errors=1, passed=passed, skipped=int(beside is not None))
     result.stdout.fnmatch_lines([f"*ERROR at {phase} of test_plain*", "conftest.py:*: in database"], consecutive=True)
     result.stdout.no_fnmatch_line("*pytest_httpchain*")
+
+
+@pytest.mark.parametrize("scenario", [None, {"stages": [{"name": "s", "request": {"url": "https://x.test"}}]}], ids=["without-scenarios", "beside-a-scenario"])
+def test_a_generate_tests_error_shows_nothing_of_the_plugin(pytester, scenario):
+    """The plugin's hook wraps every test's ``pytest_generate_tests``, to
+    read a scenario's calls when the others have made them. Another hook's
+    error, for a Python test, is reported from that hook on, in a run without
+    scenarios and in one that has some: the plugin's does nothing for the
+    test."""
+    pytester.makeconftest("def pytest_generate_tests(metafunc):\n    if metafunc.function.__name__ == 'test_plain':\n        raise RuntimeError('no values')\n")
+    pytester.makepyfile(test_z="def test_plain(): pass")
+    if scenario is not None:
+        pytester.path.joinpath("test_a.http.json").write_text(json.dumps(scenario))
+    result = pytester.runpytest("--tb=short", "--collect-only", "-q")
+    result.stdout.fnmatch_lines(["*ERROR collecting test_z.py*", "conftest.py:3: in pytest_generate_tests", "E   RuntimeError: no values"])
+    result.stdout.no_fnmatch_line("*pytest_httpchain*")
+    assert ("test_a.http.json::a::test 0 - s" in result.stdout.str()) == (scenario is not None)
 
 
 class TestPytestConfigure:
