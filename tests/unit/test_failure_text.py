@@ -44,11 +44,51 @@ from tests.unit.helpers import in_less_than
         pytest.param([1], {"0": 1}, Shown(R, True), id="other-container"),
         pytest.param(1, 1.0, Shown(R, True), id="other-type"),
         pytest.param(b"s", R, Shown(R, True), id="bytes"),
+        # A MessagePack extension value is a tuple, and one value: kept, not
+        # taken apart as an array is.
+        pytest.param([msgpack.ExtType(5, b"abc"), "s"], [msgpack.ExtType(5, b"abc"), R], Shown([msgpack.ExtType(5, b"abc"), R], True), id="extension-beside-a-hidden-value"),
+        pytest.param([msgpack.ExtType(5, b"abc"), "s"], [msgpack.ExtType(5, b"abd"), R], Shown([R, R], True), id="another-extension"),
+        pytest.param({"v": (1, "s")}, {"v": (1, R)}, Shown({"v": [1, R]}, True), id="tuple"),
     ],
 )
 def test_compared(real, copy, shown):
     """A value is shown as it is where the copy has it too, else hidden:
     right or hidden, never wrong."""
+    assert compared(real, copy) == shown
+
+
+def test_compared_keeps_an_extension_value():
+    """Not as the array of its code and its data, which a line does not name
+    an extension."""
+    [kept, _] = compared([msgpack.ExtType(5, b"abc"), "s"], [msgpack.ExtType(5, b"abc"), R]).value
+    assert type(kept) is msgpack.ExtType
+
+
+class _NoLength(str):
+    """Text whose own length raises: an adapter may hand back any subclass
+    of str in a connection's message."""
+
+    def __len__(self) -> int:
+        raise RuntimeError("no length")
+
+
+class _NeverEmpty(list):
+    def __len__(self) -> int:
+        return 3
+
+
+@pytest.mark.parametrize(
+    ("real", "copy", "shown"),
+    [
+        pytest.param(_NoLength("ann"), _NoLength("ann"), Shown("ann", False), id="own-length-raises"),
+        pytest.param(_NoLength(""), R, Shown("", False), id="empty-whatever-its-own-length"),
+        pytest.param(_NeverEmpty(), R, Shown([], False), id="empty-list-whatever-its-own-length"),
+    ],
+)
+def test_compared_asks_the_type_a_value_is_read_as_whether_it_is_empty(real, copy, shown):
+    """An empty value is shown whatever its name, and whether it is empty is
+    not asked of a subclass's own ``__len__``, which raised out of the step
+    for a text of a connection's message."""
     assert compared(real, copy) == shown
 
 

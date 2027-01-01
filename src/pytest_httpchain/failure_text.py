@@ -81,6 +81,9 @@ def compared(real: Any, copy: Any) -> Shown:
     has it. Anything else is hidden, a whole object or list too, where the
     copy's has other keys or another length. ``real`` itself where nothing is.
 
+    A list or a plain tuple has members; a MessagePack extension value, a
+    tuple too, is one value, kept or hidden whole (`_is_array`).
+
     Iterative, and each pair of containers compared once: a value may be of
     any depth, or hold itself."""
     holder: list[Any] = [None]
@@ -97,8 +100,8 @@ def compared(real: Any, copy: Any) -> Shown:
         if isinstance(value, Mapping):
             if isinstance(other, Mapping) and value.keys() == other.keys():
                 keys = value.keys()
-        elif isinstance(value, list | tuple):
-            if isinstance(other, list | tuple) and len(value) == len(other):
+        elif _is_array(value):
+            if _is_array(other) and len(value) == len(other):
                 keys = range(len(value))
         elif type(value) is type(other) and (value == other or (value != value and other != other)):  # NaN is what NaN is
             into[slot] = value
@@ -115,10 +118,29 @@ def compared(real: Any, copy: Any) -> Shown:
     return Shown(holder[0], True) if hidden else Shown(real, False)
 
 
+def _is_array(value: Any) -> bool:
+    """Whether a value is read member by member as an array is: a list, or a
+    tuple that is no more than one. Not every tuple: MessagePack's ExtType is
+    one, and a single value (`body_redaction._fresh` tells them the same
+    way)."""
+    return isinstance(value, list) or type(value) is tuple
+
+
+# The types whose empty value is shown whatever its name, each asked for its
+# length by its own method: a connection's message may hold a subclass of
+# one, whose ``__len__`` or ``__bool__`` is the adapter's code.
+_SIZED = (str, bytes, list, tuple, dict)
+
+
 def _hides_nothing(value: Any) -> bool:
     """Whether a value is shown whatever its name: null, a boolean, or an
     empty string, bytes, list or object."""
-    return value is None or isinstance(value, bool) or (isinstance(value, str | bytes | list | tuple | Mapping) and not value)
+    if value is None or isinstance(value, bool):
+        return True
+    for kind in _SIZED:
+        if isinstance(value, kind):
+            return kind.__len__(value) == 0
+    return isinstance(value, Mapping) and not value
 
 
 def _fits(shown: str, real: str) -> bool:
@@ -464,29 +486,40 @@ class BodyView:
         real = self._message if self._response is None else self._parsed(self._response.content)
         # Nothing is hidden with the message keys off, and no copy is made.
         copy = self._copy if hiding else real
+        path = list(error.absolute_path)
         # As far as the path leads: Draft 3's `"required": true` is about the
-        # member that is missing, and the value is the object without it.
-        for step in error.absolute_path:
-            if not (step in real if isinstance(real, Mapping) else isinstance(real, list) and isinstance(step, int) and step < len(real)):
+        # member that is missing, and the value is the object without it. And
+        # no further than an object or a list the copy hides whole, as a
+        # message's is under a secret's name.
+        reached = 0
+        for step in path:
+            if _hidden_container(real, copy) or not (step in real if isinstance(real, Mapping) else isinstance(real, list) and isinstance(step, int) and step < len(real)):
                 break
-            real = real[step]
-            # A message hides an object whole, which no path leads into.
-            copy = REDACTED if copy == REDACTED else copy[step]
+            real, copy = real[step], copy[step]
+            reached += 1
         shown = compared(real, copy) if hiding else Shown(real, False)
-        secret = shown.hidden or (hiding and self._says_secret([list(error.absolute_path), error.instance, error.schema]))
+        secret = shown.hidden or (hiding and self._says_secret([path, error.instance, error.schema]))
         if fits and not secret:
             return None
+        # What is hidden whole has its keys and its length hidden with it
+        # (`first_difference`): the place stops at it, ``inside`` it where the
+        # path led on, and no sentence of jsonschema's says which keys it
+        # has, or has not.
+        whole = _hidden_container(real, copy)
+        at = "at"
+        if whole:
+            at, path = "inside" if reached < len(path) else "at", path[:reached]
         # A `false` schema: jsonschema names no rule, quotes the value it is
         # about, and gives the place of the object that holds it.
         forbidden = error.validator is None
-        about_a_name = not forbidden and isinstance(error.instance, str) and isinstance(real, Mapping)
-        quotable = not secret or about_a_name or error.validator in _NAMING_RULES
+        about_a_name = not whole and not forbidden and isinstance(error.instance, str) and isinstance(real, Mapping)
+        quotable = not whole and (not secret or about_a_name or error.validator in _NAMING_RULES)
         sentence = error.message if quotable and len(error.message) <= _SHOWN_MAX else f"the value does not satisfy {'false' if forbidden else error.validator!r}"
         if about_a_name:
             real, shown = error.instance, Shown(error.instance, False)
         value = REDACTED if shown.hidden and shown.value == REDACTED else _shown(shown.value)
         # The place is as long as the keys that lead to it: cut as a value is.
-        return f"{sentence}, at {cut(_place(error.absolute_path), _SHOWN_MAX)}\nValue ({json_type(real)}): {value}"
+        return f"{sentence}, {at} {cut(_place(path), _SHOWN_MAX)}\nValue ({json_type(real)}): {value}"
 
     def exception_text(self, text: str) -> str:
         """The text of an exception a user function raised over the body, or
@@ -582,6 +615,13 @@ class BodyView:
             elif self._redaction.redacts_message_key(value):
                 return True
         return False
+
+
+def _hidden_container(real: Any, copy: Any) -> bool:
+    """Whether ``real`` is an object or a list that the copy hides whole: the
+    marker stands in its place. A message's is, under a secret's name
+    (`Redaction.message`); a body's members are each judged by their own."""
+    return isinstance(real, Mapping | list) and isinstance(copy, str) and copy == REDACTED
 
 
 # A key that JSONPath reads after a dot, as jsonschema's ``json_path`` has it.

@@ -5,6 +5,7 @@ tests/integration/test_verify.py and test_save.py; this pins the failure
 messages and the edge cases a mock server cannot produce cheaply.
 """
 
+import enum
 import functools
 import json
 import re
@@ -173,6 +174,21 @@ def test_hidden_msgpack_value_is_not_named():
     with pytest.raises(VerificationError) as excinfo:
         process_verify(Verify.model_validate({"jmespath": {"token": "2023-11-14T22:13:20Z"}}), response)
     assert str(excinfo.value) == 'JMESPath \'token\' doesn\'t match: expected "[REDACTED]", got "[REDACTED]"'
+
+
+def test_msgpack_extension_value_is_named_beside_a_hidden_part():
+    """Where a value found hides anything it is rebuilt from what it has in
+    common with the copy, and an extension value, a tuple, was taken apart as
+    an array is: the first difference read ``expected [5, "0x616263"], got
+    [5, "0x616263"]`` beside a hidden token, and named the type beside none."""
+    response = _msgpack({"blob": msgpack.ExtType(5, b"abc"), "seen": msgpack.Timestamp(1700000000, 0), "token": "s3cret"})
+    for expression, at in (("[blob, token]", '[5, "0x616263"] (extension)'), ("[seen, token]", '"2023-11-14T22:13:20Z" (timestamp)')):
+        with pytest.raises(VerificationError) as excinfo:
+            process_verify(Verify.model_validate({"jmespath": {expression: [json.loads(at.rpartition(" (")[0]), "guess"]}}), response)
+        shown = at.rpartition(" (")[0]
+        assert str(excinfo.value) == (
+            f'JMESPath {expression!r} doesn\'t match: expected "[REDACTED]", got [{shown}, "[REDACTED]"]; first difference at [0]: expected "[REDACTED]", got {at}'
+        )
 
 
 @pytest.mark.parametrize("redaction", [DEFAULT_REDACTION, NO_REDACTION], ids=["default", "disabled"])
@@ -751,6 +767,59 @@ class TestSchemaFailureHidesSecrets:
         with pytest.raises(VerificationError) as failure:
             process_verify(Verify.model_validate({"body": {"schema": {"properties": {"secret": {"type": "integer"}}}}}), MessageSubject({"secret": True, "id": 1}))
         assert str(failure.value) == "Body schema validation failed: the value does not satisfy 'type', at $.secret\nValue (boolean): true"
+
+    @pytest.mark.parametrize(
+        ("schema", "message"),
+        [
+            # Below the object: the place stops at it, and says so.
+            pytest.param(
+                {"properties": {"nested": {"properties": {"apiUser": {"type": "integer"}}}}}, "the value does not satisfy 'type', inside $.credentials", id="member-below"
+            ),
+            pytest.param({"additionalProperties": {"type": "object"}}, "the value does not satisfy 'type', inside $.credentials", id="member-the-schema-does-not-name"),
+            pytest.param({"properties": {"pins": {"items": {"type": "integer"}}}}, "the value does not satisfy 'type', inside $.credentials", id="element-below"),
+            pytest.param({"properties": {"pins": {"maxItems": 1}}}, "the value does not satisfy 'maxItems', inside $.credentials", id="length-below"),
+            pytest.param({"properties": {"nested": {"required": ["otp"]}}}, "the value does not satisfy 'required', inside $.credentials", id="required-below"),
+            pytest.param({"properties": {"admin": {"const": False}}}, "the value does not satisfy 'const', inside $.credentials", id="boolean-below"),
+            # About the object itself: no sentence of jsonschema's that
+            # quotes its keys, or says which it has not.
+            pytest.param({"additionalProperties": False}, "the value does not satisfy 'additionalProperties', at $.credentials", id="additional-properties"),
+            pytest.param({"required": ["otp"]}, "the value does not satisfy 'required', at $.credentials", id="required"),
+            pytest.param({"propertyNames": {"maxLength": 3}}, "the value does not satisfy 'maxLength', at $.credentials", id="property-names"),
+            pytest.param({"type": "array"}, "the value does not satisfy 'type', at $.credentials", id="type"),
+            # Draft 3's failure is at the property that is missing.
+            pytest.param(
+                {"$schema": "http://json-schema.org/draft-03/schema#", "properties": {"otp": {"required": True}}},
+                "the value does not satisfy 'required', inside $.credentials",
+                id="draft-3-required",
+            ),
+        ],
+    )
+    def test_failure_in_an_object_a_message_hides_whole(self, schema, message):
+        """Under a secret's name a message's object is hidden whole, its keys
+        and the length of its lists with it: a violation in it is placed at
+        the object, and worded by the rule alone. The place named every key
+        that led to the value (``$.credentials.nested.apiUser``), and
+        jsonschema's sentence the keys the object has (``'admin', 'nested',
+        'pin' were unexpected``)."""
+        subject = MessageSubject({"op": "pong", "credentials": {"user": "ann", "pin": 1234567, "admin": True, "pins": [1, 2, "x"], "nested": {"apiUser": "x"}}})
+        scoped = {key: schema.pop(key) for key in list(schema) if key == "$schema"} | {"properties": {"credentials": schema}}
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"body": {"schema": scoped}}), subject)
+        assert str(failure.value) == f"Body schema validation failed: {message}\nValue (object): [REDACTED]"
+
+    def test_failure_in_a_list_a_message_hides_whole(self):
+        subject = MessageSubject({"tokens_issued": 2, "passwords": ["a1", 5]})
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"body": {"schema": {"properties": {"passwords": {"items": {"type": "string"}}}}}}), subject)
+        assert str(failure.value) == "Body schema validation failed: the value does not satisfy 'type', inside $.passwords\nValue (array): [REDACTED]"
+
+    def test_failure_in_an_object_of_a_message_with_the_message_keys_off(self):
+        """Nothing is hidden then, and the place leads to the value."""
+        subject = MessageSubject({"credentials": {"nested": {"apiUser": "x" * 1200}}})
+        schema = {"properties": {"credentials": {"properties": {"nested": {"properties": {"apiUser": {"type": "integer"}}}}}}}
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"body": {"schema": schema}}), subject, redaction=NO_REDACTION)
+        assert str(failure.value).startswith("Body schema validation failed: the value does not satisfy 'type', at $.credentials.nested.apiUser\nValue (string): \"xxx")
 
     @pytest.mark.parametrize(
         ("schema", "redaction", "start"),
@@ -2617,12 +2686,73 @@ def test_is_json_type(value, types):
     assert {name for name in JSON_TYPE_NAMES if is_json_type(value, name)} == types
 
 
+class _Kind(enum.StrEnum):
+    PONG = "pong"
+
+
+class _Code(enum.IntEnum):
+    OK = 200
+
+
+class _Topic(str):
+    """A text type of a library's own."""
+
+
+class _NoLength(str):
+    """Text whose own length raises."""
+
+    def __len__(self) -> int:
+        raise RuntimeError("no length")
+
+
 class TestMessageSubject:
     """A connection stage's message as a step's subject: JMESPath and a body
     schema read the dict as it is, user functions get it as ``message=``, and
     what only an HTTP response has fails the step clearly."""
 
     MESSAGE = MessageSubject({"type": "ack", "ack_of": "c1", "raw": b"\x00\xff", "items": [1, 2]})
+
+    def test_subclass_of_text_is_equal_to_its_text(self):
+        """An adapter may hand back an enum's member, or a library's own text
+        type, which a message takes: each is the text it is. A ``StrEnum``
+        member failed ``"kind": "pong"`` with ``expected "pong", got
+        "pong"``."""
+        subject = MessageSubject({"kind": _Kind.PONG, "status": _Code.OK, "topic": _Topic("sensors/1"), "kinds": [_Kind.PONG]})
+        process_verify(
+            Verify.model_validate(
+                {
+                    "jmespath": {
+                        "kind": "pong",
+                        "status": 200,
+                        "topic": {"eq": "sensors/1"},
+                        "kinds": {"contains": "pong"},
+                        "@": {"ne": {"kind": "ping"}},
+                        "[kind, topic]": ["pong", "sensors/1"],
+                    }
+                }
+            ),
+            subject,
+        )
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"jmespath": {"kind": {"ne": "pong"}, "kinds": {"not_contains": "pong"}, "topic": "sensors/2"}}), subject)
+        assert str(failure.value).splitlines()[1:] == [
+            '  1. JMESPath \'kind\' doesn\'t match: expected ne "pong", got "pong"',
+            '  2. JMESPath \'kinds\' doesn\'t match: expected not_contains "pong", got ["pong"]',
+            '  3. JMESPath \'topic\' doesn\'t match: expected "sensors/2", got "sensors/1"',
+        ]
+
+    def test_value_whose_own_length_raises_fails_the_check(self):
+        """Whether a value is empty, and so shown whatever its name, is asked
+        of the type it is read as: a subclass's own ``__len__`` raised out of
+        the step, with a traceback for a failure."""
+        subject = MessageSubject({"password": "s3cret", "name": _NoLength("ann")})
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"jmespath": {"name": "bob", "@": {"eq": {"name": "bob"}}}}), subject)
+        assert str(failure.value).splitlines()[1:] == [
+            '  1. JMESPath \'name\' doesn\'t match: expected "bob", got "ann"',
+            '  2. JMESPath \'@\' doesn\'t match: expected eq "[REDACTED]", got {"password": "[REDACTED]", "name": "ann"}'
+            '; first difference at name: expected "[REDACTED]", got "ann"',
+        ]
 
     def test_jmespath_schema_and_functions_read_the_message(self):
         verify = Verify.model_validate(
@@ -2731,6 +2861,13 @@ class TestMessageMatches:
         assert message_matches(match, match, {"op": "pong", "id": 2}) == MATCH
         assert message_matches(match, match, {"op": "pong", "id": 1}) == NoMatch("JMESPath 'id' doesn't match: expected gt 1, got 1")
         assert message_matches(match, match, {"op": "ping", "id": 2}) == NoMatch('JMESPath \'op\' doesn\'t match: expected "pong", got "ping"')
+
+    def test_object_form_takes_a_subclass_of_text_for_its_text(self):
+        """As a verify step does: unequal to its own text, a ``StrEnum``
+        member left the stage to wait out its timeout on a message that
+        matched."""
+        match = {"kind": "pong", "topic": JMESPathMatcher(eq="sensors/1")}
+        assert message_matches(match, match, {"kind": _Kind.PONG, "topic": _Topic("sensors/1")}) == MATCH
 
     def test_object_form_miss_names_no_first_difference(self):
         """A miss's reason shows the message as it is, and is searched for
