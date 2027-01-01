@@ -682,3 +682,6 @@ Once set, they apply to the TLS connection to an `https://`
     }
 }
 ```
+
+The key must not be encrypted: `ssl` has no setting for a pass phrase, and the scenario fails
+naming the key's file (`ssl.cert's private key in 'client.key' is encrypted, ...`).

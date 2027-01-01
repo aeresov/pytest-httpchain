@@ -111,7 +111,7 @@ a template may hold.
 
 A setting or check — a header matcher field, `verify.status`, a
 `verify.jmespath` matcher operand, `parallel.calls_per_sec`, `request.auth`,
-`ssl.cert`, `url`, ... — was written as a template that rendered to `null`,
+`ssl.cert`, `url`, a request header, ... — was written as a template that rendered to `null`,
 typically `get()` without a default or a JMESPath save of a key the response
 did not have. Fix where the value comes from, or give `get()` a default; where
 a `verify.jmespath` operand was meant to be `null`, write `null`. See
@@ -306,9 +306,12 @@ Or specify a custom CA bundle:
 ### Timeout Errors
 
 The server let more than `timeout` seconds pass without sending anything or taking more of the
-request, or could not be connected to in that time. In a parallel stage with more requests at once
+request, or could not be connected to in that time. The message says which of these waits ran out,
+and the `timeout` it had: `HTTP request timed out waiting for the response (timeout 30 s)`,
+`... sending the request` or `... connecting`. In a parallel stage with more requests at once
 than [`client.max_connections`](usage/scenarios.md#client-configuration), it can also be that no
-connection came free: the message then ends at `timed out:`. Increase the timeout for slow endpoints (or for every stage of a
+connection came free: the message then reads `... waiting for a free connection`, and the limit
+is the scenario's own, not a slow server. Increase the timeout for slow endpoints (or for every stage of a
 scenario, with [`client.timeout`](usage/scenarios.md#client-configuration)):
 
 ```json

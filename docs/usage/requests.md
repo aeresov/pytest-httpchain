@@ -124,9 +124,11 @@ are compared decoded, so the `params` key `"sort"` also replaces `so%72t=name`. 
 is an empty list is removed from the query. A value that is not a string is turned into text
 first (`true`/`false` for a boolean, nothing for `null`); one that cannot be, such as a
 `"{{ 2 ** 100000 }}"` past the 4300 digits Python converts to text or a fixture's object whose
-`__str__` raises, fails the stage with `Cannot convert query parameter 'n' to text: ...`. The
-HTTP report section and the HAR export show the URL that was sent; the report shows the values of
-credential parameters such as `access_token` as `[REDACTED]` (see
+`__str__` raises, fails the stage with `Cannot convert query parameter 'n' to text: ...`. An
+object, a list inside a list or a set has no text of its own to send, and fails the stage as well
+(`Query parameter 'filter' holds an object: ...`); to send an object as JSON text, write
+`"{{ json_dumps(filter) }}"`. The HTTP report section and the HAR export show the URL that was
+sent; the report shows the values of credential parameters such as `access_token` as `[REDACTED]` (see
 [Secrets in reports](../getting-started.md#secrets-in-reports)).
 
 ## Headers
@@ -150,6 +152,13 @@ the stage sets replaces the client's of the same name, compared case-insensitive
 encoding fixes its type: a [`form`](#form-data-url-encoded) body keeps
 `application/x-www-form-urlencoded`, and a [`multipart` or `files`](#file-uploads-multipart)
 body `multipart/form-data` with the boundary between its parts.
+
+A header's name and value are sent as ASCII. One that holds any other character fails the stage
+before anything is sent, naming the header (`Header 'X-User-Name' in request.headers cannot be
+sent: its value holds 'ë' at position 2, ...`); encode the value as the server reads it, for
+instance percent-encoded with `"{{ quote(user_name) }}"`. A header's value is text, too: a
+template that is the whole value and renders a number fails the stage, saying what to write
+(see [Time](substitutions.md#time)).
 
 A failing stage's report shows the headers it sent, with the values of credential headers such as
 `Authorization` as `[REDACTED]` (see [Secrets in reports](../getting-started.md#secrets-in-reports)).
@@ -201,7 +210,9 @@ A failing stage's report shows the headers it sent, with the values of credentia
 ```
 
 The packet's bytes are percent-encoded in the `application/x-www-form-urlencoded`
-body. List values still send repeated fields.
+body. List values still send repeated fields. A field takes what a
+[query parameter](#query-parameters) takes: an object, a list inside a list or a
+set fails the stage (`Form field 'filter' holds an object: ...`).
 
 ### XML Body
 

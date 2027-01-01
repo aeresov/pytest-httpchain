@@ -23,6 +23,7 @@ from pytest_httpchain.errors import StageExecutionError, VerificationError
 from pytest_httpchain.models import (
     AuthCredentials,
     BearerAuth,
+    ClientConfig,
     ConnectionExpect,
     DigestAuth,
     FilesBody,
@@ -203,6 +204,11 @@ class TestRenderedAwayFields:
             pytest.param("verify", Verify.model_validate({"user_functions": ["{{ x }}"]}), "verify.user_functions[0]", id="function-name-in-a-list"),
             pytest.param("save", RegexSave.model_validate({"regex": {"v": {"pattern": "{{ x }}"}}}), "save.regex.v.pattern", id="regex-save-pattern"),
             pytest.param("save", RegexSave.model_validate({"regex": {"v": {"pattern": "(a)", "all": "{{ x }}"}}}), "save.regex.v.all", id="regex-save-all"),
+            # A header is a dict's value, not a field, but one that is None is
+            # no header: pydantic's "headers.X-Tenant: Input should be a valid
+            # string" named neither the template nor the None.
+            pytest.param("request", Request.model_validate({"url": "http://t/", "headers": {"X-Tenant": "{{ x }}"}}), "request.headers.X-Tenant", id="request-header"),
+            pytest.param("client", ClientConfig.model_validate({"headers": {"X-Tenant": "{{ x }}"}}), "client.headers.X-Tenant", id="client-header"),
         ],
     )
     def test_rendered_away_field_validation_rejects_is_named(self, where, declared, path):
@@ -275,6 +281,41 @@ class TestRenderedAwayFields:
         refusal, report = str(excinfo.value).split("\n", 1)
         assert refusal == f"'{path}' was declared as " + "'{{ x }}' but rendered to None"
         assert {line.split(".")[0] for line in report.splitlines()[1:] if not line.startswith(" ")} == {invalid}
+
+    @pytest.mark.parametrize(("value", "kind"), [(42, "int"), (1.5, "float")])
+    @pytest.mark.parametrize(
+        ("where", "declared"),
+        [
+            pytest.param("request", Request.model_validate({"url": "http://t/", "headers": {"X-Tenant": "{{ tenant_id }}"}}), id="request"),
+            pytest.param("client", ClientConfig.model_validate({"headers": {"X-Tenant": "{{ tenant_id }}"}}), id="client"),
+        ],
+    )
+    def test_header_rendered_to_a_number_is_named_with_what_to_write(self, where, declared, value, kind):
+        """A whole-value template keeps its value's type, and a header is
+        text, so the ids, counts and timestamps headers carry failed as
+        pydantic's "headers.X-Tenant: Input should be a valid string", naming
+        neither the template nor what it rendered. The type is named, never
+        the value: a header can carry a credential."""
+        with pytest.raises(StageExecutionError) as excinfo:
+            render_declared(declared, {"tenant_id": value}, where)
+        assert str(excinfo.value) == f"'{where}.headers.X-Tenant' was declared as '{{{{ tenant_id }}}}' but rendered to {kind}; a header is text: write '{{{{ str(tenant_id) }}}}'"
+        assert isinstance(excinfo.value.__cause__, ValidationError)
+
+    def test_header_rendered_to_a_number_does_not_hide_another_error(self):
+        """As beside a rendered-away field: the first refusal, then pydantic's
+        report on what the templates, put back, do not account for."""
+        declared = Request.model_validate({"url": "{{ u }}", "headers": {"X-Count": "{{ len(items) }}", "X-Tenant": "{{ x }}"}})
+        with pytest.raises(StageExecutionError) as excinfo:
+            render_declared(declared, {"u": "ftp://t/", "items": [1, 2], "x": None}, "request")
+        refusal, report = str(excinfo.value).split("\n", 1)
+        assert refusal == "'request.headers.X-Count' was declared as '{{ len(items) }}' but rendered to int; a header is text: write '{{ str(len(items)) }}'"
+        assert {line.split(".")[0] for line in report.splitlines()[1:] if not line.startswith(" ")} == {"url"}
+
+    @pytest.mark.parametrize("value", [True, ["a"], {"a": 1}], ids=["boolean", "list", "object"])
+    def test_header_rendered_to_anything_else_keeps_the_validation_report(self, value):
+        """str() is what to write for a number alone."""
+        with pytest.raises(ValidationError, match=r"headers\.X-Tenant\n  Input should be a valid string"):
+            render_declared(Request.model_validate({"url": "http://t/", "headers": {"X-Tenant": "{{ x }}"}}), {"x": value}, "request")
 
     def test_invalid_value_other_than_none_keeps_the_validation_report(self):
         """Only a rendered-away field is the guard's to name: any other value

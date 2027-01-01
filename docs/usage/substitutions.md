@@ -477,7 +477,9 @@ defined there.
 
 `timestamp()` and `timestamp_ms()` are numbers, and a header value must be
 text: a header that is the call alone, `"X-Timestamp": "{{ timestamp() }}"`,
-fails the stage ("Input should be a valid string"). Write
+fails the stage (`'request.headers.X-Timestamp' was declared as
+'{{ timestamp() }}' but rendered to int; a header is text: ...`), as any
+header whose template renders a number does. Write
 `"{{ str(timestamp()) }}"`, or put the call inside text
 (`"t={{ timestamp() }}"`), which renders as text. A number is fine as it is in
 `params` and in a JSON body.
@@ -706,7 +708,8 @@ object, even one shaped like a matcher (`{"ne": null}`): a matcher is written
 as an object, never rendered whole.
 
 A required field such as `url`, `timeout` or a built-in auth's credential
-(`request.auth.bearer`, `auth.basic.password`), the `pattern` and `all` of a
+(`request.auth.bearer`, `auth.basic.password`), a header of the request or of
+`client.headers`, the `pattern` and `all` of a
 `save.regex` entry written as an object, and a header matcher whose only
 field rendered to `null`, cannot be switched off, but they fail with the same
 message, naming the field and the template; it just ends at "rendered to None".

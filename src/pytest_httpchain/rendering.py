@@ -19,11 +19,13 @@ from pydantic import BaseModel, RootModel, ValidationError
 
 from pytest_httpchain.errors import SaveError, StageExecutionError, VerificationError
 from pytest_httpchain.models import (
+    ClientConfig,
     FileSpec,
     JMESPathMatcher,
     JsonBody,
     MsgpackBody,
     RegexCapture,
+    Request,
     ResponseBody,
     Verify,
     validate_rendered,
@@ -33,7 +35,7 @@ from pytest_httpchain.models import (
 )
 from pytest_httpchain.redaction import DEFAULT_REDACTION, Redaction
 from pytest_httpchain.response_steps import RenderFailure, RenderOutcome, VerifyRender
-from pytest_httpchain.templates import TemplatesError, needs_rendering, walk, walker
+from pytest_httpchain.templates import TemplatesError, extract_template_expression, needs_rendering, template_form, walk, walker
 from pytest_httpchain.utils import path_segment
 
 
@@ -91,12 +93,14 @@ class _Vanished(NamedTuple):
     """A declared field a template rendered to None: where it sits, the
     template as written, whether None is an operand there
     (`_none_is_compared`), and what it would have done otherwise
-    (`_none_would`)."""
+    (`_none_would`). A header that rendered to a number instead is one too,
+    ``number`` naming its type (`_headers_not_text`)."""
 
     keys: _Keys
     template: str
     compared: bool = False
     would: str = "disable it"
+    number: str | None = None
 
 
 def _rendered_away(declared: Any, substituted: Any, keys: _Keys = ()) -> Iterator[_Vanished]:
@@ -140,6 +144,26 @@ def _rendered_away(declared: Any, substituted: Any, keys: _Keys = ()) -> Iterato
             # Substitution rewrites a sequence element-wise, so the lengths match.
             for i, (declared_value, substituted_value) in enumerate(zip(declared, substituted, strict=True)):
                 yield from _rendered_away(declared_value, substituted_value, (*keys, i))
+
+
+def _headers_not_text(declared: Any, substituted: Any) -> Iterator[_Vanished]:
+    """Each header of a request or of the client that a template rendered to
+    None or to a number, where a header is text.
+
+    A header is a dict's value, which `_rendered_away` hands on, and
+    validation refuses either in pydantic's words ("Input should be a valid
+    string"), naming neither the template nor what it rendered. A whole-value
+    template keeps its value's type, so the ids, counts and timestamps that
+    headers carry render as numbers. Read once validation has failed, as it
+    does on each of these; a header of any other type keeps pydantic's report.
+    """
+    if not (isinstance(declared, Request | ClientConfig) and isinstance(substituted, dict)):
+        return
+    for name, rendered in substituted.get("headers", {}).items():
+        if rendered is None:
+            yield _Vanished(("headers", name), declared.headers[name])
+        elif isinstance(rendered, int | float) and not isinstance(rendered, bool):
+            yield _Vanished(("headers", name), declared.headers[name], number=type(rendered).__name__)
 
 
 def _rendered_whole_away(declared: Any, rendered: Any, keys: _Keys = ()) -> Iterator[_Vanished]:
@@ -259,7 +283,8 @@ def _validate_substituted[M: BaseModel](
     """`render_declared` from the substitution on: ``substituted`` is
     ``declared`` dumped (its declared fields) with its templates rendered,
     validated here as rendered text (by default `validate_rendered`), and
-    refused where a template rendered a field to None.
+    refused where a template rendered a field to None, or a header to None or
+    to a number (`_headers_not_text`).
 
     ``relocate`` maps where a value sits in ``declared`` to where its messages
     say it is, when ``declared`` holds it elsewhere than the scenario does
@@ -271,6 +296,7 @@ def _validate_substituted[M: BaseModel](
     try:
         rendered = validate(substituted)
     except ValidationError as e:
+        vanished += _headers_not_text(declared, substituted)
         if not vanished:
             raise
         refusal = _rendered_to_none(where, vanished[0], relocate)
@@ -473,6 +499,11 @@ def _one_value(whole: Any, name: str, rest: list[str | int]) -> tuple[dict[str, 
 def _rendered_to_none(where: str, vanished: _Vanished, relocate: _Relocation | None = None) -> str:
     keys = vanished.keys if relocate is None else relocate(vanished.keys)
     path = where + "".join(map(path_segment, keys))
+    if vanished.number is not None:
+        # The type alone: a header's value can be a credential. Only a template
+        # that is the whole value keeps a number as one.
+        in_text = template_form(f"str({extract_template_expression(vanished.template)})")
+        return f"'{path}' was declared as {vanished.template!r} but rendered to {vanished.number}; a header is text: write {in_text!r}"
     message = f"'{path}' was declared as {vanished.template!r} but rendered to None"
     return f"{message}; to compare with null, write null" if vanished.compared else message
 

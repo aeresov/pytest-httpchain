@@ -228,6 +228,29 @@ class TestClientWiring:
             assert "s3cret" not in str(excinfo.value)
             assert "'pa'" not in str(excinfo.value)
 
+    @pytest.mark.parametrize(
+        ("redaction", "found"), [(DEFAULT_REDACTION, "a character outside ASCII (not shown"), (NO_REDACTION, "'é' at position 9")], ids=["redacted", "disabled"]
+    )
+    def test_header_httpx_cannot_send_fails_initialization_by_name(self, redaction, found):
+        """httpx refused it as the client was built, with the ASCII codec's
+        error alone. The refusal is the builder's (test_request_builder.py),
+        its value shown as the scenario's redaction shows it."""
+        scenario = Scenario.model_validate({"substitutions": [{"vars": {"key": "clé"}}], "client": {"headers": {"Authorization": "Bearer {{ key }}"}}})
+        cls = _make_carrier_subclass(scenario=scenario, _initialized=False, redaction=redaction)
+        with pytest.raises(StageExecutionError, match="^Failed to initialize scenario: Header 'Authorization' in client.headers cannot be sent: its value holds ") as excinfo:
+            cls._ensure_initialized()
+        assert found in str(excinfo.value)
+
+    def test_request_header_httpx_cannot_send_fails_the_stage_by_name(self):
+        """It failed inside the client, as "Unexpected error during HTTP
+        request: 'ascii' codec can't encode character ...": nothing is sent."""
+        sent = []
+        stage = Stage.model_validate({"name": "s", "request": {"url": "http://mock/", "headers": {"X-User-Name": "{{ name }}"}}})
+        with _answered(lambda request: sent.append(request) or httpx.Response(200)) as cls, pytest.raises(RequestError) as excinfo:
+            cls._execute_single_iteration(stage, ChainMap({"name": "Zoë"}), {})
+        assert str(excinfo.value).startswith("Header 'X-User-Name' in request.headers cannot be sent: its value holds 'ë' at position 2")
+        assert sent == []
+
     @pytest.mark.parametrize(("declared", "timeout"), [({}, 5), ({"timeout": "{{ t }}"}, 60)], ids=["client-default", "stage-declared"])
     def test_templated_request_takes_the_clients_defaults(self, declared, timeout):
         client_config = ClientConfig(base_url="http://mock/v1", timeout=5, follow_redirects=False)
@@ -1209,7 +1232,7 @@ class TestVerifyJmespathRendered:
 @pytest.mark.parametrize(
     ("error", "message"),
     [
-        (httpx.ReadTimeout("slow"), "HTTP request timed out: slow"),
+        (httpx.ReadTimeout("slow"), r"HTTP request timed out waiting for the response \(timeout 5 s\): slow"),
         (httpx.ConnectError("refused"), "HTTP connection error: refused"),
         (httpx.RemoteProtocolError("garbled"), "HTTP request failed: garbled"),
         # User auth flows run inside request() and may raise anything.
@@ -1227,6 +1250,48 @@ def test_transport_errors_become_request_errors(error, message):
 
     with _answered(handler) as cls, pytest.raises(RequestError, match=f"^{message}$"):
         cls._execute_http_request({"method": "GET", "url": "http://t/"})
+
+
+_POOL_IN_USE = "every connection the scenario's client.max_connections allows stayed in use"
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (httpx.ConnectTimeout("handshake"), "HTTP request timed out connecting (timeout 0.4 s): handshake"),
+        (httpx.WriteTimeout("stalled"), "HTTP request timed out sending the request (timeout 0.4 s): stalled"),
+        (httpx.ReadTimeout("slow"), "HTTP request timed out waiting for the response (timeout 0.4 s): slow"),
+        # The scenario's own limit, not a slow server, and httpx gives it no
+        # text: the message ended at the colon.
+        (httpx.PoolTimeout(""), f"HTTP request timed out waiting for a free connection (timeout 0.4 s): {_POOL_IN_USE}"),
+        # None of httpx's four waits: as it was.
+        (httpx.TimeoutException("late"), "HTTP request timed out: late"),
+    ],
+    ids=["connect", "write", "read", "pool", "other"],
+)
+def test_timeout_says_which_wait_expired(error, message):
+    """``timeout`` bounds each wait on its own, and httpx says which one
+    expired by the exception's class alone: "timed out: timed out" told a
+    server that cannot be reached from one that is slow to answer by nothing.
+    The seconds are the request's, which httpx files under each wait."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise error
+
+    with _answered(handler, client_kwargs={"timeout": 0.4}) as cls, pytest.raises(RequestError, match=f"^{re.escape(message)}$") as excinfo:
+        cls._execute_http_request({"method": "GET", "url": "http://t/"})
+    assert excinfo.value.retryable
+
+
+def test_timeout_without_a_request_names_the_wait_alone():
+    """httpx attaches the request to what the transport raises; a timeout an
+    auth flow raises has none, so no seconds to quote."""
+
+    def auth(request: httpx.Request) -> httpx.Request:
+        raise httpx.ReadTimeout("token endpoint")
+
+    with _answered() as cls, pytest.raises(RequestError, match="^HTTP request timed out waiting for the response: token endpoint$"):
+        cls._execute_http_request({"method": "GET", "url": "http://t/", "auth": auth})
 
 
 def test_auth_flow_calling_pytest_exit_stops_the_run():

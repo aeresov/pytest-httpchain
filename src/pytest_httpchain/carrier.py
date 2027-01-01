@@ -278,14 +278,47 @@ def _error_request(e: Exception) -> httpx.Request | None:
 _NETWORK_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
 
 
-def _request_error(what: str, e: Exception, redaction: Redaction) -> RequestError:
+def _request_error(what: str, e: Exception, redaction: Redaction, unsaid: str = "") -> RequestError:
     """``e`` as the stage failure it is, its text shown through ``redaction``:
     the message prints above the request's report section, whose header values
     it may quote (h11 refusing ``b'Bearer <token>\\n'``). Retryable when the
-    network failed it (`_NETWORK_ERRORS`)."""
+    network failed it (`_NETWORK_ERRORS`). ``unsaid`` is the reason to give
+    for an exception that has no text."""
     request = _error_request(e)
     text = str(e) if request is None else redaction.error_text(str(e), request.headers)
-    return RequestError(f"{what}: {text}", request=request, retryable=isinstance(e, _NETWORK_ERRORS))
+    return RequestError(f"{what}: {text or unsaid}", request=request, retryable=isinstance(e, _NETWORK_ERRORS))
+
+
+# The wait each of httpx's timeouts is for: the key the request's ``timeout``
+# extension files its seconds under, how the failure words it, and the reason
+# to give where httpx gives none. A pool timeout has no text, and is the
+# scenario's own doing: without ``client.max_connections`` the pool has no limit.
+_TIMEOUT_WAITS: dict[type[httpx.TimeoutException], tuple[str, str, str]] = {
+    httpx.ConnectTimeout: ("connect", "connecting", ""),
+    httpx.WriteTimeout: ("write", "sending the request", ""),
+    httpx.ReadTimeout: ("read", "waiting for the response", ""),
+    httpx.PoolTimeout: ("pool", "waiting for a free connection", "every connection the scenario's client.max_connections allows stayed in use"),
+}
+
+
+def _timeout_error(e: httpx.TimeoutException, redaction: Redaction) -> RequestError:
+    """A timeout as its stage failure (`_request_error`), saying which wait
+    expired and the seconds it had.
+
+    ``timeout`` bounds each wait on its own, and httpx tells which one ran
+    out by the exception's class alone, its text being the socket's ("timed
+    out"): a server that cannot be reached, one that stopped answering and a
+    pool with no connection free all read the same. The seconds are those of
+    the request the exception names, when it names one.
+    """
+    for kind, (key, wait, unsaid) in _TIMEOUT_WAITS.items():
+        if isinstance(e, kind):
+            request = _error_request(e)
+            timeouts = request.extensions.get("timeout") if request is not None else None
+            seconds = timeouts.get(key) if isinstance(timeouts, dict) else None
+            limit = f" (timeout {seconds:g} s)" if isinstance(seconds, int | float) else ""
+            return _request_error(f"HTTP request timed out {wait}{limit}", e, redaction, unsaid)
+    return _request_error("HTTP request timed out", e, redaction)
 
 
 def _merged_saves(saved: Sequence[Mapping[str, Any]], collect: bool, declared: Iterable[str] = ()) -> dict[str, Any]:
@@ -1231,7 +1264,7 @@ class Carrier:
         """Take ``config`` as the resolved ``client``, and return the client
         arguments made of it and the scenario's parts."""
         assert cls._parts is not None, "_initialize_scenario() sets cls._parts"
-        cls._client_kwargs = build_client_kwargs(config, cls._parts.ssl, cls._parts.auth, cls.scenario_dir)
+        cls._client_kwargs = build_client_kwargs(config, cls._parts.ssl, cls._parts.auth, cls.scenario_dir, cls.redaction)
         cls._client_config = config
         return cls._client_kwargs
 
@@ -1967,7 +2000,7 @@ class Carrier:
             cls._began_exchange = True
             return cls.client.request(**request_kwargs)
         except httpx.TimeoutException as e:
-            raise _request_error("HTTP request timed out", e, cls.redaction) from e
+            raise _timeout_error(e, cls.redaction) from e
         except httpx.ConnectError as e:
             raise _request_error("HTTP connection error", e, cls.redaction) from e
         except httpx.HTTPError as e:

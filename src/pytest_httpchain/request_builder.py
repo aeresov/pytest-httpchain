@@ -15,7 +15,8 @@ import threading
 from collections.abc import Generator, Iterable, Iterator, Mapping
 from functools import partial
 from pathlib import Path
-from typing import Any, override
+from types import SimpleNamespace
+from typing import Any, Never, override
 from urllib.parse import unquote_plus, urlencode
 
 import httpx
@@ -61,6 +62,12 @@ def build_ssl_verify(config: SSLConfig, scenario_dir: Path | None) -> bool | ssl
     scenario-relative CA bundle file or directory; a client cert needs a context
     to load into, so a bool ``verify`` is expanded via
     ``httpx.create_ssl_context``, keeping httpx's own trust-store semantics.
+
+    A client key that is encrypted is refused, naming its file: a scenario has
+    nowhere to give a pass phrase, and OpenSSL, left to ask for one, prompts
+    on the terminal, a wait that neither Ctrl-C nor SIGTERM ends and that
+    names no file, or fails without a terminal as ``[Errno 22] Invalid
+    argument``. Given a callable, it asks that instead.
     """
     verify = config.verify
     if not isinstance(verify, bool):
@@ -72,11 +79,13 @@ def build_ssl_verify(config: SSLConfig, scenario_dir: Path | None) -> bool | ssl
         ctx = httpx.create_ssl_context(verify=verify)
 
     if config.cert is not None:
-        if isinstance(config.cert, list | tuple):
-            certfile, keyfile = (resolve_scenario_path(scenario_dir, p) for p in config.cert)
-            ctx.load_cert_chain(certfile, keyfile)
-        else:
-            ctx.load_cert_chain(resolve_scenario_path(scenario_dir, config.cert))
+        # The certificate's file and the key's, or the one file holding both.
+        cert = config.cert if isinstance(config.cert, list | tuple) else (config.cert,)
+
+        def refuse_pass_phrase() -> Never:
+            raise StageExecutionError(f"ssl.cert's private key in '{cert[-1]}' is encrypted, and a scenario has no setting for its pass phrase: use a key without one")
+
+        ctx.load_cert_chain(*(resolve_scenario_path(scenario_dir, p) for p in cert), password=refuse_pass_phrase)
     return ctx
 
 
@@ -314,10 +323,39 @@ def _checked_auth(built: Any) -> Any:
     raise UserFunctionError(f"the auth function returned a {type(built).__name__}; it must return a (username, password) tuple, an httpx.Auth or a callable")
 
 
-def build_client_kwargs(client: ClientConfig, ssl_config: SSLConfig, auth: Any, scenario_dir: Path | None) -> dict[str, Any]:
+def _require_ascii_headers(headers: Mapping[str, str], where: str, redaction: Redaction) -> None:
+    """Refuse a header of ``where`` (``request.headers`` or
+    ``client.headers``) that httpx cannot send.
+
+    httpx encodes a header's name and value as ASCII, and text holding
+    anything else failed inside the client with the codec's error ("'ascii'
+    codec can't encode character ..."), which names neither the header nor
+    the rule: as an unexpected error of the request, or as the scenario's
+    initialization failure for a client's header. It is refused here, naming
+    the header and where in it the character is. The character itself is part
+    of the value, and is quoted only where the report would show that value
+    (`Redaction.header`).
+    """
+    for name, value in headers.items():
+        if name.isascii() and value.isascii():
+            continue
+        part, text = ("value", value) if name.isascii() else ("name", name)
+        at = next(i for i, character in enumerate(text) if not character.isascii())
+        if part == "value" and redaction.header(name, value) != value:
+            found = "a character outside ASCII (not shown, as the report hides this header's value)"
+        else:
+            found = repr(text[at])
+        message = f"Header {name!r} in {where} cannot be sent: its {part} holds {found} at position {at}, and httpx sends a header as ASCII"
+        # Concatenated: an f-string would collapse the braces.
+        raise RequestError(message + ". Encode it as the server reads it, as in {{ quote(value) }}" if part == "value" else message)
+
+
+def build_client_kwargs(client: ClientConfig, ssl_config: SSLConfig, auth: Any, scenario_dir: Path | None, redaction: Redaction = DEFAULT_REDACTION) -> dict[str, Any]:
     """Arguments for the scenario's shared client, from its resolved
     ``client`` and ``ssl``, and its ``auth`` as built (`build_auth`): a
-    scenario's client may be built more than once, its auth is not.
+    scenario's client may be built more than once, its auth is not. A header
+    httpx cannot send is refused, its value shown through ``redaction``
+    (`_require_ascii_headers`).
 
     ``client.params`` is not among them: httpx would merge it into every URL's
     query by decoding and re-encoding the whole query, which is what
@@ -345,6 +383,7 @@ def build_client_kwargs(client: ClientConfig, ssl_config: SSLConfig, auth: Any, 
         kwargs["proxy"] = _proxy(proxy, ssl_config, scenario_dir)
     if auth is not None:
         kwargs["auth"] = auth
+    _require_ascii_headers(client.headers, "client.headers", redaction)
     return kwargs
 
 
@@ -527,6 +566,37 @@ def _multipart_content(parts: list[_Part], headers: Mapping[str, str]) -> tuple[
     return content, headers
 
 
+def _require_scalars(what: str, name: str, value: Any) -> None:
+    """Refuse what ``what`` (a query parameter, a urlencoded form field) named
+    ``name`` cannot carry: it takes a scalar, or a list of them, each sent
+    under the one name.
+
+    httpx turns whatever it is given into text with ``str()``, so an object, a
+    ``vars`` object a whole-string template rendered, a list inside the list
+    or a set went out as its Python repr, and a method read without its
+    parentheses as ``<built-in method ...>``. They are refused by the rule the
+    ``urlencode()`` helper and a multipart field apply. Anything else has a
+    text form of its own, and is sent as before: None as the empty value,
+    bytes as they are, a fixture's UUID or Decimal as ``str()`` writes it.
+    """
+    for item in value if isinstance(value, list | tuple) else (value,):
+        match item:
+            case Mapping() | SimpleNamespace():
+                held, json_text = "an object", True
+            case list() | tuple():
+                held, json_text = "a list inside its list", True
+            case set() | frozenset():
+                # Its order is arbitrary, and JSON has no set either.
+                held, json_text = "a set", False
+            case _ if callable(item):
+                raise RequestError(f"{what} '{name}' holds a function, not a value: call it for its value")
+            case _:
+                continue
+        message = f"{what} '{name}' holds {held}: a {what.lower()} takes text, a number, a boolean or null, or a list of them"
+        # Concatenated: an f-string would collapse the braces.
+        raise RequestError(message + ". To send its JSON text, write {{ json_dumps(value) }}" if json_text else message)
+
+
 def _encode_param(key: str, value: Any) -> str:
     """``key``'s ``key=value`` segment(s), encoded as httpx encodes params.
 
@@ -534,8 +604,10 @@ def _encode_param(key: str, value: Any) -> str:
     template's raw value can refuse: an int past Python's digit limit, or an
     object whose ``__str__`` raises. That runs before the request is sent, so
     it is caught here and reported against the parameter as a `RequestError`,
-    instead of escaping as the raw exception.
+    instead of escaping as the raw exception. A value with no text form to
+    send is refused first (`_require_scalars`).
     """
+    _require_scalars("Query parameter", key, value)
     try:
         if isinstance(value, list) and any(isinstance(item, bytes | bytearray) for item in value):
             return "&".join(_encode_param(key, item) for item in value)
@@ -686,6 +758,8 @@ def _body_kwargs(request_model: Request, client: ClientConfig, scenario_dir: Pat
             body_kwargs["json"] = {"query": gql.query, "variables": gql.variables} | ({} if gql.operation_name is None else {"operationName": gql.operation_name})
 
         case FormBody(form=data):
+            for name, value in data.items():
+                _require_scalars("Form field", name, value)
             encoded = _encoded_binary_form(data)
             if encoded is None:
                 body_kwargs["data"] = data
@@ -751,11 +825,13 @@ def build_request_kwargs(
     setting only where the stage declared one (``model_fields_set``, which a
     value from ``$include``/``$merge`` is in): the model's defaults would
     override the client's. ``client.params`` is merged here (`_request_url`).
-    A message quoting the URL shows it through ``redaction``, as the report
-    does. ``declared_auth`` is the stage's ``auth`` as written (`build_auth`).
+    A message quoting the URL or a header shows it through ``redaction``, as
+    the report does. ``declared_auth`` is the stage's ``auth`` as written
+    (`build_auth`).
 
     Built in this order, which decides the failure when several apply: the
-    URL, then the auth (a user function runs), then the body (files are read).
+    URL, then the auth (a user function runs), then the body (files are read),
+    and last the headers, for one httpx would refuse (`_require_ascii_headers`).
     """
     client = client if client is not None else _DEFAULT_CLIENT
     request_kwargs: dict[str, Any] = {
@@ -770,4 +846,5 @@ def build_request_kwargs(
         request_kwargs["follow_redirects"] = request_model.allow_redirects
     request_kwargs |= _auth_kwargs(request_model.auth, declared_auth)
     request_kwargs |= _body_kwargs(request_model, client, scenario_dir)
+    _require_ascii_headers(request_kwargs["headers"], "request.headers", redaction)
     return request_kwargs
