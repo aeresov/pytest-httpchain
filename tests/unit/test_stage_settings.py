@@ -123,9 +123,10 @@ class TestResolvedParallelSettings:
         """A template renders ``{{ 10 ** 5000 }}``, an int of more digits than
         Python converts to text (4300): its repr raises ValueError, which is
         no stage failure, so the refusal that quoted it ended as the plugin's
-        traceback. A connection's timeouts bring one here: the carrier
-        renders them alone, where the model refuses one in the other
-        settings."""
+        traceback. A connection's timeouts bring one here, which the carrier
+        renders alone, not through the model, and so does
+        ``parallel.max_rate_limit_delay``, whose model takes any positive
+        whole number."""
         with pytest.raises(StageExecutionError) as excinfo:
             setting_number("connection.expect.timeout", value)
         assert str(excinfo.value) == f"connection.expect.timeout must be a positive number, got {got}"
