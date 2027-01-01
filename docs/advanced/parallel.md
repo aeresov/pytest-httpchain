@@ -459,7 +459,7 @@ What it counts and measures:
   200 ms: with the default client the stage opened a connection for every
   request, and its summary showed a median of 204 to 210 ms at 442 to 465
   iterations a second. With the limit at 100 or `null`, one run of ten
-  matched that; seven showed a median of 0.9 to 1.7 seconds at 45 to 60
+  matched that; seven showed a median of 0.9 to 1.7 seconds at 45 to 59
   iterations a second, about a tenth of the throughput, and two a median
   near 200 ms with a 95th percentile near 4 seconds, at 140 iterations a
   second. At 20 at a time, against a server answering in 50 ms, the three
