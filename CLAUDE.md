@@ -23,7 +23,7 @@ uv run pytest tests/unit/test_foo.py::test_specific -v
 uv run pytest -n auto
 
 # Faster feedback loop while iterating. The unit suite alone is ~7,800 tests in
-# about a minute; `-m "not slow"` then drops the subprocess-spawning and
+# a minute or two; `-m "not slow"` then drops the subprocess-spawning and
 # sleep-bound integration tests (~85 of the ~620).
 # Both are for iterating only — run the whole suite before pushing.
 uv run pytest tests/unit
@@ -67,16 +67,19 @@ uv run pytest-httpchain validate --deep --syspath tests/integration/examples tes
 # Use `coverage run -m pytest` (NOT `pytest --cov`, which is not installed): the
 # plugin is imported via its pytest11 entry point before a pytest plugin could start
 # recording, so `--cov` would count as missed the module-level lines of what loads
-# as pytest starts (plugin.py, scenario_files.py, redaction.py, adapter.py, constants.py, errors.py). CI uses this form.
+# as pytest starts (the package's `__init__.py`, plugin.py, scenario_files.py, redaction.py, adapter.py, constants.py, errors.py, warnings.py). CI uses this form.
 # `parallel` + `patch=subprocess` measure pytester subprocesses too and write
 # pid-suffixed data files — always `combine` before `report`.
-# Run the WHOLE suite: `fail_under = 96` applies to every `coverage report`, and
-# unit tests alone reach ~90, so `tests/unit` here would always exit non-zero.
+# Run the WHOLE suite, as CI does: `fail_under = 96` applies to every `coverage
+# report`, and the whole suite reaches ~99. Unit tests alone reach ~97.5, so a
+# `tests/unit` report clears the floor too, but it says little of the modules
+# only a pytest session runs (selection.py, scenario_hooks.py and chains.py are
+# at 70-80% there).
 uv run coverage run -m pytest tests
 uv run coverage combine
 uv run coverage report --show-missing
 
-# Unit-only variant (faster, but below the project floor — opt out of the gate)
+# Unit-only variant (faster; the floor is the whole suite's, so opt out of the gate)
 uv run coverage run -m pytest tests/unit
 uv run coverage combine
 uv run coverage report --show-missing --fail-under=0
@@ -154,8 +157,8 @@ Per-scenario mutable class state is defined once in `carrier`, in three nested l
 **Unit vs integration.** `tests/unit` owns pure logic — models, templates, jsonref,
 validation, and the error/edge paths of the engine. `tests/integration` owns
 everything that needs a real pytest session and a real socket: collection,
-ordering, fixtures, marks, and the HTTP round trip. Unit tests alone reach ~90%
-coverage in seconds; integration carries the rest to ~98%. When a behavior can
+ordering, fixtures, marks, and the HTTP round trip. Unit tests alone reach ~97.5%
+coverage in a couple of minutes; integration carries the rest to ~99%. When a behavior can
 be pinned in a unit test, pin it there — reach for an integration test when the
 thing under test *is* the pytest or HTTP interaction.
 
