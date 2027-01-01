@@ -335,6 +335,16 @@ def test_message_key_defaults_are_both_lists():
     assert NO_REDACTION.message_keys == frozenset()
 
 
+def _own(base: type, **methods: object) -> type:
+    """A subclass of a JSON type with methods of its own, as an adapter's
+    value in a connection's message may be."""
+    return type(f"Own{base.__name__.title()}", (base,), methods)
+
+
+def _no_length(_: object) -> int:
+    raise RuntimeError("no length")
+
+
 class TestMessage:
     @pytest.mark.parametrize(
         ("message", "expected"),
@@ -630,6 +640,30 @@ class TestMessage:
         assert shown["a"] is shown["b"]
         assert shown["a"] == {"token": REDACTED}
         assert shown["self"] is shown
+
+    @pytest.mark.parametrize(
+        ("value", "written"),
+        [
+            pytest.param(_own(str, __len__=_no_length)("s3cret"), '"[REDACTED]"', id="text-whose-length-raises"),
+            pytest.param(_own(bytes, __len__=_no_length)(b"s3cret"), '"[REDACTED]"', id="bytes-whose-length-raises"),
+            pytest.param(_own(list, __len__=_no_length)(["s3cret"]), '"[REDACTED]"', id="list-whose-length-raises"),
+            pytest.param(_own(dict, __len__=_no_length)(pin="s3cret"), '"[REDACTED]"', id="object-whose-length-raises"),
+            pytest.param(_own(str, __len__=lambda _: 0)("s3cret"), '"[REDACTED]"', id="text-that-says-it-is-empty"),
+            pytest.param(_own(str, __bool__=lambda _: False)("s3cret"), '"[REDACTED]"', id="text-that-says-it-is-false"),
+            pytest.param(_own(list, __len__=lambda _: 0)(["s3cret"]), '"[REDACTED]"', id="list-that-says-it-is-empty"),
+            pytest.param(_own(dict, __len__=lambda _: 0)(pin="s3cret"), '"[REDACTED]"', id="object-that-says-it-is-empty"),
+            pytest.param(_own(str, __len__=_no_length)(""), '""', id="empty-text-whose-length-raises"),
+            pytest.param(_own(list, __len__=lambda _: 3)(), "[]", id="empty-list-that-says-it-is-not"),
+        ],
+    )
+    def test_value_under_a_secret_name_is_empty_as_the_type_it_is_read_as(self, value, written):
+        """A connection's message may hold a subclass of a JSON type, whose
+        ``__len__`` and ``__bool__`` are the adapter's code. Whether its value
+        under a secret's name is empty, and so shown, is asked of the type it
+        is read as, by which the report writes it: asked of the value, one
+        that said it was empty was shown, and one whose length raised ended
+        the stage with pytest's traceback, which prints the value."""
+        assert json.dumps(DEFAULT_REDACTION.message({"password": value})) == f'{{"password": {written}}}'
 
 
 @pytest.mark.parametrize(

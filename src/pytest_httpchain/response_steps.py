@@ -62,7 +62,7 @@ from pytest_httpchain.models import (
     is_status_class,
     regex_group,
 )
-from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, REDACTED, Redaction, cut, is_jwt
+from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, REDACTED, Redaction, base_len, cut, is_jwt
 from pytest_httpchain.templates import TemplatesError, contains_template
 from pytest_httpchain.userfunc import UserFunctionError, call_target, call_user_function
 from pytest_httpchain.utils import optional_as_list, path_segment, process_substitutions
@@ -976,7 +976,8 @@ def _matcher_failure(key: str, operand: Any, actual: Any, expression: str, view:
                 return _Unusable(f": length must resolve to a non-negative integer, got {operand!r}")
             if not isinstance(actual, str | list | dict):
                 return cannot_judge("a string, array or object")
-            return None if len(actual) == operand else f" doesn't match: expected length {operand}, got {got()} (length {len(actual)})"
+            size = base_len(actual)
+            return None if size == operand else f" doesn't match: expected length {operand}, got {got()} (length {size})"
         case _:
             raise RuntimeError(f"Unhandled JMESPath matcher key: {key}")
 
@@ -1230,7 +1231,7 @@ MATCH = Match()
 def _jmespath_false(value: Any) -> bool:
     """JMESPath's own falsiness: false, null, and an empty string, array or
     object. Not 0, which JMESPath holds true, unlike Python."""
-    return value is None or value is False or (isinstance(value, str | list | dict) and not value)
+    return value is None or value is False or (isinstance(value, str | list | dict) and base_len(value) == 0)
 
 
 def message_matches(match: str | Mapping[str, Any] | None, rendered_match: Mapping[str, Any] | None, message: Any) -> Match | NoMatch:

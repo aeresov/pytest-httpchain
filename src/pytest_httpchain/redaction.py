@@ -735,9 +735,24 @@ def _label_name(key: Any) -> str | None:
     return str.lower(key).translate(_SEPARATORS) if issubclass(type(key), str) else None
 
 
+# The types a message's value is read as that have a length.
+_SIZED = (str, bytes, list, tuple, dict)
+
+
+def base_len(value: Any) -> int:
+    """How long a string, bytes, list or object is, as the type it is read as
+    counts it, which is how a report writes it. Not ``len()``: a connection's
+    message may hold a subclass of one of these, whose ``__len__`` is the
+    adapter's code, which may raise, or say of a value that it is empty."""
+    for kind in _SIZED:
+        if isinstance(value, kind):
+            return kind.__len__(value)
+    return len(value)
+
+
 def _empty(value: Any) -> bool:
     """A message value that hides nothing: null, or an empty string, bytes, list or dict."""
-    return value is None or (isinstance(value, str | bytes | Mapping | list | tuple) and not value)
+    return value is None or (isinstance(value, str | bytes | Mapping | list | tuple) and base_len(value) == 0)
 
 
 def _redact_cookie_pair(pair: str) -> str:

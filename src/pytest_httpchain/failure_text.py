@@ -49,8 +49,8 @@ from pytest_httpchain.body_redaction import (
     writings,
 )
 from pytest_httpchain.jsonref import json_equal
-from pytest_httpchain.redaction import REDACTED, SHOWN_BYTES, URL_HEADERS, Redaction, cut, shown_bytes
-from pytest_httpchain.utils import request_content, response_text
+from pytest_httpchain.redaction import REDACTED, SHOWN_BYTES, URL_HEADERS, Redaction, _empty, base_len, cut, shown_bytes
+from pytest_httpchain.utils import INTERRUPTS, request_content, response_text
 from pytest_httpchain.wire_codec import ResponseCodec, selected_codec, timestamp_text, unpack_msgpack
 
 # What evaluating a JMESPath expression, compiled at validation, raises on
@@ -101,8 +101,8 @@ def compared(real: Any, copy: Any) -> Shown:
             if isinstance(other, Mapping) and value.keys() == other.keys():
                 keys = value.keys()
         elif _is_array(value):
-            if _is_array(other) and len(value) == len(other):
-                keys = range(len(value))
+            if _is_array(other) and (size := base_len(value)) == base_len(other):
+                keys = range(size)
         elif type(value) is type(other) and (value == other or (value != value and other != other)):  # NaN is what NaN is
             into[slot] = value
             continue
@@ -112,7 +112,7 @@ def compared(real: Any, copy: Any) -> Shown:
             continue
         pair = (id(value), id(other))
         if pair not in made:
-            made[pair] = dict.fromkeys(keys) if isinstance(value, Mapping) else [None] * len(value)
+            made[pair] = dict.fromkeys(keys) if isinstance(value, Mapping) else [None] * len(keys)
             pending.extend((made[pair], key, value[key], other[key]) for key in keys)
         into[slot] = made[pair]
     return Shown(holder[0], True) if hidden else Shown(real, False)
@@ -126,21 +126,10 @@ def _is_array(value: Any) -> bool:
     return isinstance(value, list) or type(value) is tuple
 
 
-# The types whose empty value is shown whatever its name, each asked for its
-# length by its own method: a connection's message may hold a subclass of
-# one, whose ``__len__`` or ``__bool__`` is the adapter's code.
-_SIZED = (str, bytes, list, tuple, dict)
-
-
 def _hides_nothing(value: Any) -> bool:
     """Whether a value is shown whatever its name: null, a boolean, or an
     empty string, bytes, list or object."""
-    if value is None or isinstance(value, bool):
-        return True
-    for kind in _SIZED:
-        if isinstance(value, kind):
-            return kind.__len__(value) == 0
-    return isinstance(value, Mapping) and not value
+    return isinstance(value, bool) or _empty(value)
 
 
 def _fits(shown: str, real: str) -> bool:
@@ -159,7 +148,7 @@ def _fits(shown: str, real: str) -> bool:
         if (at := real.find(piece, at)) == -1:
             return False
         at += len(piece)
-    return at <= len(real) - len(last)
+    return at + len(last) <= base_len(real)
 
 
 # A secret of fewer characters is searched for in quotes alone: bare, it is as
@@ -589,7 +578,7 @@ class BodyView:
                     return True
             elif isinstance(value, Mapping | list | tuple) and id(value) not in seen:
                 seen.add(id(value))
-                pending.extend(value)
+                pending.extend(iter(value))  # not the value itself, which `extend` asks for its length
                 if isinstance(value, Mapping):
                     pending.extend(value.values())
         return False
@@ -762,7 +751,7 @@ def _sentences(actual: Any, shown: Any) -> _Sentences | None:
         if isinstance(copy, Mapping | list):
             if (pair := (id(real), id(copy))) not in seen:
                 seen.add(pair)
-                pending.extend((real[key], copy[key]) for key in (copy if isinstance(copy, Mapping) else range(len(copy))))
+                pending.extend((real[key], copy[key]) for key in (copy if isinstance(copy, Mapping) else range(base_len(copy))))
         elif isinstance(copy, str) and copy == real:
             plain.add(copy)
         elif isinstance(copy, str):
@@ -874,13 +863,17 @@ def jsonschema_words(error: jsonschema.ValidationError) -> str | None:
     ``repr``. Pretty-printing recurses besides, and stops short of a value
     nested some hundreds of levels deep, which json parses: there is no text
     for one either, nor for an int past Python's digit limit, which a
-    connection's message may hold.
+    connection's message may hold. Nor where printing a value raises anything
+    else: it asks the value for its ``repr()`` and whether it is empty, the
+    adapter's code where a message holds a subclass of a JSON type.
     """
     try:
         if len(error.message) > _VIOLATION_MAX or any(len(repr(part)) > _VIOLATION_MAX for part in (error.schema, error.instance)):
             return None
         text = str(error)
-    except (ValueError, RecursionError):
+    except INTERRUPTS:
+        raise
+    except Exception:
         return None
     return text if len(text) <= _VIOLATION_MAX else None
 
@@ -1100,7 +1093,8 @@ def _members(expected: Any, actual: Any) -> Iterator[_Step] | None:
     if isinstance(expected, dict) and isinstance(actual, dict):
         return itertools.chain(((key, True, key in actual) for key in expected), ((key, False, True) for key in actual if key not in expected))
     if isinstance(expected, list) and isinstance(actual, list):
-        return ((index, index < len(expected), index < len(actual)) for index in range(max(len(expected), len(actual))))
+        sizes = base_len(expected), base_len(actual)
+        return ((index, index < sizes[0], index < sizes[1]) for index in range(max(sizes)))
     return None
 
 
@@ -1110,4 +1104,4 @@ def _shows_members(shown: Any, real: Any) -> bool:
     whole."""
     if isinstance(real, dict):
         return isinstance(shown, dict) and shown.keys() == real.keys()
-    return isinstance(shown, list) and len(shown) == len(real)
+    return isinstance(shown, list) and base_len(shown) == base_len(real)

@@ -77,18 +77,55 @@ class _NeverEmpty(list):
         return 3
 
 
+def _no_length(_: object) -> int:
+    raise RuntimeError("no length")
+
+
+class _NoLengthBytes(bytes):
+    __len__ = _no_length
+
+
+class _NoLengthList(list):
+    __len__ = _no_length
+
+
+class _NoLengthDict(dict):
+    __len__ = _no_length
+
+
 @pytest.mark.parametrize(
     ("real", "copy", "shown"),
     [
         pytest.param(_NoLength("ann"), _NoLength("ann"), Shown("ann", False), id="own-length-raises"),
         pytest.param(_NoLength(""), R, Shown("", False), id="empty-whatever-its-own-length"),
         pytest.param(_NeverEmpty(), R, Shown([], False), id="empty-list-whatever-its-own-length"),
+        pytest.param(_NoLengthBytes(), R, Shown(b"", False), id="empty-bytes-whose-length-raises"),
+        pytest.param(_NoLengthDict(), R, Shown({}, False), id="empty-object-whose-length-raises"),
+        pytest.param(_NoLengthBytes(b"s"), R, Shown(R, True), id="bytes-whose-length-raises"),
+        pytest.param(_NoLengthDict(a="s"), R, Shown(R, True), id="object-whose-length-raises"),
     ],
 )
 def test_compared_asks_the_type_a_value_is_read_as_whether_it_is_empty(real, copy, shown):
     """An empty value is shown whatever its name, and whether it is empty is
     not asked of a subclass's own ``__len__``, which raised out of the step
     for a text of a connection's message."""
+    assert compared(real, copy) == shown
+
+
+@pytest.mark.parametrize(
+    ("real", "copy", "shown"),
+    [
+        pytest.param(_NoLengthList(["ann", "s"]), ["ann", R], Shown(["ann", R], True), id="a-member-hidden"),
+        pytest.param(_NoLengthList(["ann"]), ["ann"], Shown(["ann"], False), id="nothing-hidden"),
+        pytest.param(_NoLengthList(["ann", "bob"]), ["ann"], Shown(R, True), id="another-length"),
+        # One that says it has none is compared by those it has.
+        pytest.param(type("_SaysEmpty", (list,), {"__len__": lambda _: 0})(["ann", "s"]), ["ann", R], Shown(["ann", R], True), id="says-it-is-empty"),
+    ],
+)
+def test_compared_asks_the_type_an_array_is_read_as_how_long_it_is(real, copy, shown):
+    """As it asks whether a value is empty: a list of a subclass whose own
+    ``__len__`` raises ended the stage with that exception where a failure
+    showed what an expression found."""
     assert compared(real, copy) == shown
 
 
@@ -815,10 +852,22 @@ def test_jsonschema_words_with_a_part_too_long_are_not_pretty_printed(monkeypatc
         pytest.param({"items": list(range(150))}, id="pretty-printed-too-long"),
         pytest.param({"deep": _nested(450, [])}, id="too-deep-to-pretty-print"),
         pytest.param({"count": 10**5000}, id="int-past-the-digit-limit"),
+        # jsonschema's pretty-printing asks a value whether it is empty, and
+        # for its ``repr()``: the adapter's code, in a connection's message.
+        pytest.param({"user": _NoLengthDict(name="ann")}, id="object-whose-length-raises"),
+        pytest.param({"names": _NoLengthList(["ann"])}, id="list-whose-length-raises"),
+        pytest.param({"user": type("_NoRepr", (dict,), {"__repr__": _no_length})(name="ann")}, id="object-whose-repr-raises"),
     ],
 )
 def test_jsonschema_words_that_cannot_be_printed(instance):
     assert jsonschema_words(_violation({"required": ["phone"]}, instance)) is None
+
+
+def test_jsonschema_words_let_an_interrupt_of_the_adapters_code_through():
+    """A value's own ``repr()`` that calls ``pytest.exit()`` ends the run, as
+    it does anywhere else: it is not taken for a value that cannot be printed."""
+    with pytest.raises(pytest.exit.Exception, match="enough"):
+        jsonschema_words(_violation({"required": ["phone"]}, {"user": type("_Exits", (dict,), {"__repr__": lambda _: pytest.exit("enough")})(name="ann")}))
 
 
 class _Loud(str):

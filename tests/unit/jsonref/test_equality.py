@@ -79,14 +79,26 @@ def test_json_equal_reads_a_subclass_as_its_json_type(a, b, equal):
     assert json_equal(b, a) is equal
 
 
-def test_json_equal_of_text_asks_no_subclass():
-    """The text is compared, not what a subclass makes of ``==``."""
+def _asked(*_):
+    raise AssertionError("asked")
 
-    class Never(str):
-        def __eq__(self, other):
-            raise AssertionError("asked")
 
-        __hash__ = str.__hash__
+def _never(base: type, *methods: str) -> type:
+    """A subclass of ``base`` whose own ``methods`` are not to be called."""
+    return type("Never", (base,), {"__hash__": base.__hash__, **dict.fromkeys(methods, _asked)})
 
-    assert json_equal(Never("a"), "a") is True
-    assert json_equal("b", Never("a")) is False
+
+@pytest.mark.parametrize(
+    ("value", "same", "other"),
+    [
+        pytest.param(_never(str, "__eq__")("a"), "a", "b", id="text"),
+        pytest.param(_never(bytes, "__eq__")(b"a"), b"a", b"b", id="bytes"),
+        pytest.param(_never(list, "__eq__", "__len__")(["a"]), ["a"], ["a", "b"], id="array"),
+        pytest.param(_never(dict, "__eq__", "__len__")(a=1), {"a": 1}, {"a": 1, "b": 2}, id="object"),
+    ],
+)
+def test_json_equal_asks_no_subclass(value, same, other):
+    """Text, bytes, a list's length are compared, not what a subclass makes
+    of ``==`` or of ``len()``, which may raise."""
+    assert json_equal(value, same) is json_equal(same, value) is True
+    assert json_equal(value, other) is json_equal(other, value) is False

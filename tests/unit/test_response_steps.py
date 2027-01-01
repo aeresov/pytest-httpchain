@@ -2837,6 +2837,14 @@ class _NoLength(str):
         raise RuntimeError("no length")
 
 
+class _NoLengthList(list):
+    __len__ = _NoLength.__len__
+
+
+class _NoLengthDict(dict):
+    __len__ = _NoLength.__len__
+
+
 class TestMessageSubject:
     """A connection stage's message as a step's subject: JMESPath and a body
     schema read the dict as it is, user functions get it as ``message=``, and
@@ -2959,6 +2967,63 @@ class TestMessageSubject:
             '; first difference at name: expected "[REDACTED]", got "ann"',
         ]
 
+    @pytest.mark.parametrize(
+        ("message", "verify", "lines"),
+        [
+            pytest.param(
+                {"password": _NoLength("s3cret"), "name": "ann"},
+                {"jmespath": {"name": "bob", "password": "zz"}},
+                ['  1. JMESPath \'name\' doesn\'t match: expected "bob", got "ann"', '  2. JMESPath \'password\' doesn\'t match: expected "[REDACTED]", got "[REDACTED]"'],
+                id="text-under-a-secret-name",
+            ),
+            pytest.param(
+                {"password": "s3cret", "names": _NoLengthList(["ann"])},
+                {"jmespath": {"names": "bob", "password": "zz"}},
+                ['  1. JMESPath \'names\' doesn\'t match: expected "bob", got ["ann"]', '  2. JMESPath \'password\' doesn\'t match: expected "[REDACTED]", got "[REDACTED]"'],
+                id="list",
+            ),
+            pytest.param(
+                {"password": "s3cret", "names": _NoLengthList(["ann", "bob"])},
+                {"jmespath": {"names": ["ann", "eve"], "@": {"eq": {"password": "s3cret", "names": ["ann", "bob", "eve"]}}}},
+                [
+                    '  1. JMESPath \'names\' doesn\'t match: expected ["ann", "eve"], got ["ann", "bob"]; first difference at [1]: expected "eve", got "bob"',
+                    '  2. JMESPath \'@\' doesn\'t match: expected eq "[REDACTED]", got {"password": "[REDACTED]", "names": ["ann", "bob"]}'
+                    '; first difference at names: expected "[REDACTED]", got ["ann", "bob"]',
+                ],
+                id="first-difference-of-a-list",
+            ),
+            pytest.param(
+                {"password": "s3cret", "user": _NoLengthDict(name="ann")},
+                {"jmespath": {"password": "zz"}, "body": {"schema": {"properties": {"user": {"type": "null"}}}}},
+                [
+                    '  1. JMESPath \'password\' doesn\'t match: expected "[REDACTED]", got "[REDACTED]"',
+                    "  2. Body schema validation failed: {'name': 'ann'} is not of type 'null', at $.user",
+                    '     Value (object): {"name": "ann"}',
+                ],
+                id="object",
+            ),
+            pytest.param(
+                {"password": "s3cret", "names": _NoLengthList(["ann"])},
+                {"jmespath": {"names": {"length": 2}}, "body": {"schema": {"properties": {"names": {"type": "null"}}}}},
+                [
+                    "  1. JMESPath 'names' doesn't match: expected length 2, got [\"ann\"] (length 1)",
+                    "  2. Body schema validation failed: ['ann'] is not of type 'null', at $.names",
+                    '     Value (array): ["ann"]',
+                ],
+                id="length-and-schema-of-a-list",
+            ),
+        ],
+    )
+    def test_value_whose_own_length_raises_where_a_failure_is_worded_fails_the_check(self, message, verify, lines):
+        """The same where the copy the report shows is made, under a secret's
+        name, where what an expression found is held against that copy, where
+        its length is the check, and where jsonschema's own words for a
+        violation are tried, which pretty-print the value: the place and the
+        value as the plugin writes them stand for that."""
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate(verify), MessageSubject(message))
+        assert str(failure.value).splitlines()[1:] == lines
+
     def test_jmespath_schema_and_functions_read_the_message(self):
         verify = Verify.model_validate(
             {
@@ -3043,6 +3108,10 @@ class TestMessageMatches:
             pytest.param("", False, id="empty-string"),
             pytest.param([], False, id="empty-array"),
             pytest.param({}, False, id="empty-object"),
+            pytest.param(b"", True, id="empty-bytes-are-no-json-to-be-empty"),
+            # A subclass is empty as the type it is read as: its own length may raise.
+            pytest.param(_NoLength("x"), True, id="text-whose-length-raises"),
+            pytest.param(_NoLengthList(), False, id="empty-array-whose-length-raises"),
         ],
     )
     def test_string_form_uses_jmespath_truth(self, value, matched):

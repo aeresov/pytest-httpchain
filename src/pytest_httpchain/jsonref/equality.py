@@ -12,7 +12,8 @@ def json_equal(a: Any, b: Any) -> bool:
     connection's message may hold an enum's member or a library's own text
     type, and a ``StrEnum`` member is equal to the text it is, as an
     ``IntEnum`` member is to its number. Text and bytes are compared as
-    ``str`` and ``bytes`` compare them, not as a subclass's ``__eq__`` does.
+    ``str`` and ``bytes`` compare them, not as a subclass's ``__eq__`` does,
+    and a list is as long as ``list`` counts it, not its own ``__len__``.
     Anything else (null, a MessagePack timestamp or extension value) is equal
     to a value of its own type only.
 
@@ -28,7 +29,7 @@ def json_equal(a: Any, b: Any) -> bool:
     if isinstance(a, bytes) and isinstance(b, bytes):
         return bytes.__eq__(a, b)
     if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(json_equal(x, y) for x, y in zip(a, b, strict=True))
+        return list.__len__(a) == list.__len__(b) and all(json_equal(x, y) for x, y in zip(a, b, strict=True))
     if isinstance(a, dict) and isinstance(b, dict):
         return a.keys() == b.keys() and all(json_equal(a[key], b[key]) for key in a)
     return type(a) is type(b) and a == b
