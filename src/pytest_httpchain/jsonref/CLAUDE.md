@@ -94,7 +94,11 @@ keys / list indices from the root). A subtree at a matching position passes
 through **verbatim** — no directive resolution, no merging — even when it
 contains `$ref`/`$include`/`$merge` keys. Positions compose across file
 boundaries: content spliced in via a reference is judged at the reference
-site's position plus its fragment-relative path. The consumer supplies the
+site's position plus its fragment-relative path. An item of a list written
+beside a reference that brings items of the same list is counted after them
+(its index in the merged document), except at or below a position that merges
+atomically, where lists never concatenate. The same positions are what the
+`atomic` predicate and the merge-conflict message receive. The consumer supplies the
 predicate because only it knows which positions hold foreign vocabulary —
 pytest-httpchain's load pipeline (`validation.is_inline_schema_position`)
 uses it for inline `verify.body.schema` values, where `$ref`/`$defs` belong
@@ -138,7 +142,7 @@ All three directives (`$include`, `$merge`, `$ref`) work identically:
 A relative reference path is tried against the referencing file's directory first, then against `root_path`; the first existing file wins. When BOTH exist, the file-relative one is used and `AmbiguousReferenceWarning` (from `pytest_httpchain.warnings`) is emitted — the validator surfaces it as `HTTPCHAIN026`.
 
 ### Deep Merging
-When `$include` (or `$ref`) has sibling properties, they are merged **additively** with the referenced content: sibling keys are added, lists are **concatenated** (except at opaque and atomic positions), and nested dicts are merged recursively. There is **no** last-wins override — a sibling that would override an existing scalar (or conflicts by type) raises `ReferenceResolverError` (`Merge conflict at <path>`) rather than silently winning. Equal is `json_equal`, at any depth, so a position kept whole conflicts on `[true]` against `[1]`. `null` is a value like any other (not an override or a hole): a `null` paired with a different value at the same path is a conflict, while equal values — including two `null`s — merge fine. The whole policy lives in ONE place, `plumbing/reference.py`: `_build_atomic_aware_merger` builds the custom `deepmerge.Merger` every sibling merge goes through, whose fallback and type-conflict strategies raise through `_raise_on_conflict`, and which keeps the opaque and atomic positions whole by that same function (with neither predicate given, no position is kept whole).
+When `$include` (or `$ref`) has sibling properties, they are merged **additively** with the referenced content: sibling keys are added, lists are **concatenated** (except at opaque and atomic positions), and nested dicts are merged recursively. There is **no** last-wins override — a sibling that would override an existing scalar (or conflicts by type) raises `ReferenceResolverError` (`Merge conflict at <position> between <reference> and the keys beside it: a reference adds and never overrides`: the position is the value's in the resolved document, such as `stages[2].request.timeout`; the reference is the directive as written, `$include 'frag.json#/login'`; neither value is printed, since either may be a credential and jsonref has no redaction rules) rather than silently winning. Equal is `json_equal`, at any depth, so a position kept whole conflicts on `[true]` against `[1]`. `null` is a value like any other (not an override or a hole): a `null` paired with a different value at the same path is a conflict, while equal values — including two `null`s — merge fine. The whole policy lives in ONE place, `plumbing/reference.py`: `_build_atomic_aware_merger` builds the custom `deepmerge.Merger` every sibling merge goes through, whose fallback and type-conflict strategies raise through `_raise_on_conflict`, and which keeps the opaque and atomic positions whole by that same function (with neither predicate given, no position is kept whole).
 ```json
 {
   "$include": "base.json",

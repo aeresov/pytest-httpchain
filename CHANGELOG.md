@@ -7,8 +7,165 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `validate` says when pytest would not collect a file you name. It checks such a file whatever it is
+  called, so `validate login.json` printed `OK` for a file that no run picks up. The text report now adds a
+  line under it: `note: pytest would not collect this file: it is not named test_<name>.http.json or
+  test_<name>.http.jsonc`, by `--suffix` or the suffix your configuration sets. Where one run names files of
+  two projects, a file of the second is judged by the suffix its own project sets. A note is no finding: the
+  exit code and the `--format json` output stay as they were.
+- A [Debugging a Scenario](https://aeresov.github.io/pytest-httpchain/debugging/) page in the documentation:
+  how to see what a passing stage sent and received (`-rP`), the HAR export, the curl command of a report,
+  what the `INFO` and `DEBUG` logs print (`DEBUG` prints saved values as they are), `show`, `graph` and
+  `resolve`, and why a failed stage's report can lack its HTTP sections (`--show-capture`).
+- The documentation says what a `save.jmespath` path that matches nothing saves (`null`, and the step
+  passes), where a later template fails on it, and how to fail in the stage that saves instead: a
+  `verify.jmespath` `{"ne": null}` check before the save, which a stage's `retry` retries. See
+  [JMESPath Extraction](https://aeresov.github.io/pytest-httpchain/usage/responses/#jmespath-extraction).
+- The documentation shows how to run a whole scenario once per value in JSON alone: a `parametrize` mark with
+  `scope='class'` and the parameter's name in `fixtures`. It says what happens without either: without the
+  scope the stages vary in place in one chain, and nothing warns of it
+  ([Parametrizing the Whole Scenario](https://aeresov.github.io/pytest-httpchain/advanced/parametrization/#parametrizing-the-whole-scenario)).
+  Parameter values and `foreach` lists can come from a file through `$include`.
+- The documentation has a recipe for
+  [values per environment](https://aeresov.github.io/pytest-httpchain/usage/substitutions/#values-per-environment):
+  each environment's values as an object in one file, taken into `vars` with `$include`, and one
+  `env('TARGET', 'dev')` lookup that picks the object, so `TARGET=staging pytest` runs the same scenarios
+  against another server.
+- The documentation has two recipes for
+  [fetching every page](https://aeresov.github.io/pytest-httpchain/advanced/parallel/#fetching-every-page) of
+  a listing: a `foreach` over a saved page count, and a cursor followed by stages included from one file,
+  each under `skip_if`. It says that a scenario has no loop, and what the cursor recipe costs.
+- The documentation lists
+  [what `Content-Type` each kind of request body sends](https://aeresov.github.io/pytest-httpchain/usage/requests/#request-body-types):
+  `xml`, `text`, `base64`, `binary` and `bytes` send none unless the stage or the client sets one. It also
+  says that a `Cookie` header is sent in place of the cookies the scenario's client keeps, and that
+  `jmespath` and `body.schema` need a MessagePack response's maps keyed by text.
+- The documentation says that a stage's node id holds its index, so a stage added before it renames it, and
+  that a `--deselect` with the old id then matches nothing without a message: a `skip` mark in the stage
+  stays with it. It also says that pytest-repeat repeats each stage in place unless `--repeat-scope class` is
+  given, and that a scenario file named like a mark, such as `test_flaky.http.json`, makes that word a
+  keyword of each of its stages, which pytest-retry and `-k` then act on.
+- The package's PyPI page links to the issue tracker (`Issues` in `[project.urls]`).
+
 ### Changed
 
+- An object in `params`, `client.params` or a `form` body fails the stage, and the message names the
+  parameter: `Query parameter 'filter' holds an object: ...`. It was sent as Python writes it,
+  `filter={'status': 'open'}`, or `namespace(status='open')` for a `vars` object, which no server reads. The
+  same goes for a list inside a list, a set, and anything that can be called, such as a method written
+  without its parentheses. To send an object as JSON text, write `"{{ json_dumps(filter) }}"`. `null`, bytes,
+  an empty list and values such as a fixture's UUID are sent as before. A scenario that relied on the old
+  text now fails; `validate` does not report it yet.
+- The stages that a failure stops say which stage failed: `Flow aborted: the earlier stage 'create' failed`,
+  where the reason was `Flow aborted`. The later instances of a parametrized stage whose own instance failed
+  say `Flow aborted: an earlier instance of stage 'create' failed`. A report that lists skips apart from
+  failures, such as `-rs` or a JUnit file, shows which failure each skip belongs to, and `-rs` groups them by
+  that stage. A filter on `Flow aborted` still matches.
+- A stage that fails because a saved value is `null` inside text says where the null came from, on a second
+  line: `user_id is null: stage 'create' saved it from save.jmespath 'data.usr.id', which matched nothing,
+  or a null`. A `save.jmespath` whose path matches nothing saves `null` and its stage passes, so the failure
+  came from a later stage, and `Null value in expression '{{ user_id }}': ...` named neither the stage to
+  fix nor the path. The line is there where the template is the name alone, in a stage's request, connection
+  step or response steps; not inside `substitutions`, nor among several failures of one verify step. What a
+  save stores has not changed.
+- A `verify.jmespath` check that compares two objects or two arrays now says where they first differ:
+  `JMESPath 'meta' doesn't match: expected eq {"page": 1, "size": 20}, got {"page": 1, "size": 50}; first
+  difference at size: expected 20, got 50`. The message shows the first 200 characters of each value, and
+  two large ones are the same that far, a whole body compared as `"@": {"eq": {...}}` included: nothing in
+  it said where to look. The place is a path from what the expression gave, such as `items[57].price`, and a
+  key or an element that one of the two has not reads `no such key`, `no such element`. It shows no more
+  than the two values before it: what the report hides is hidden there too, and the path stops at a value
+  found that is hidden whole. A path of more than 200 characters is cut as a value is. Where what was
+  expected is hidden whole, a key or an element only one of the two has is not named: the place is the
+  object or the array that holds it, and none is named where that is the whole value compared. See
+  [JMESPath Assertions](https://aeresov.github.io/pytest-httpchain/usage/responses/#jmespath-assertions).
+- A `body.schema` violation no longer prints a body of any size. jsonschema's words hold the value that
+  failed whole, in its sentence and again pretty-printed, so one failed check of a 43 kB body was 2,000
+  lines of report. They are kept while they take no more than 1000 characters, what the report shows of a
+  body. A longer violation reads as the short message a violation about a hidden value already had: the
+  rule, the place, and the start of the value, the place cut at 200 characters as the value is, as in `Body
+  schema validation failed: 'phone' is a required property, at $` and under it `Value (object): {"items":
+  [{"id": 0, ... (12991 characters)`. jsonschema's sentence stays in it where it is no longer than 200
+  characters; a longer one gives way to the rule's name, `the value does not satisfy 'maxItems', at
+  $.items`. That holds beside a hidden value too, where `additionalProperties` listed every name of a wide
+  object.
+- A `verify.expressions` entry that is false names its template: `Expression 1 failed: '{{
+  response.elapsed_ms < 1000 }}' evaluated to False`. It read `Expression 1 failed: evaluated to False`, and
+  the entries had to be counted in the scenario to find it. The template is shown as written, cut at 200
+  characters, never the values it read, which can be credentials.
+- A timeout says which wait ran out, and the `timeout` it had: `HTTP request timed out waiting for the
+  response (timeout 0.2 s)`, `... connecting` or `... sending the request`. Where a parallel stage sends
+  more requests at once than `client.max_connections` allows and no connection comes free, the message says
+  that: it ended at `timed out:`.
+- A header whose template renders a number says so, and what to write: `'request.headers.X-Tenant' was
+  declared as '{{ tenant_id }}' but rendered to int; a header is text: write '{{ str(tenant_id) }}'`. One
+  that renders `null` reads `... but rendered to None`, as other fields do. Both failed with pydantic's
+  `Input should be a valid string`, which named neither the template nor what it rendered. A header is still
+  text: the number is not converted.
+- An unknown key says which field it misspells. `"headerz"` in a request read `Extra inputs are not
+  permitted`, and the field's name had to be looked up. Now the line ends `; did you mean 'headers'?` where
+  a field of that object is close to it: one letter wrong in five, one letter more or less, or another case.
+  A wrong letter in a name of three or four letters, as `uri` or `bady`, gets no hint. A request's `json`
+  and `data`, the keys other HTTP clients take, say to write `body`. A key close to no field reads as before
+  (`HTTPCHAIN000`).
+- A response step or a body without the key that tells its kind says so in plain words. `"response":
+  {"verify": {"status": 200}}` read `Input tag 'status' found using discriminator() does not match any of
+  the expected tags: 'save', 'verify'`. Now: `A response step is an object whose key names its kind (save,
+  verify), and 'status' is not one`, followed by how `response` holds its steps: a list, or an object whose
+  keys are the steps' names. A body of an unknown kind, such as `{"jsn": ...}`, lists the kinds in the same
+  words.
+- A JMESPath expression that does not parse says why. `Invalid JMESPath expression` is now followed by the
+  parser's reason and the column, as in `Invalid JMESPath expression: invalid token: Parse error at column
+  11, token "1" (NUMBER)`. This holds for `save.jmespath`, the keys of `verify.jmespath` and a connection's
+  `expect.match`, for the scenario's own text, at load and in `validate`. An expression a template rendered
+  keeps the short message at run time: the parser's reason quotes a piece of the rendered text, which may be
+  a saved value.
+- A merge conflict of `$include`, `$merge` or `$ref` says where it is and which reference it came by. `Merge
+  conflict at request.timeout` gave a position below the reference, the same for every stage that included
+  the fragment. Now: `Merge conflict at stages[2].request.timeout between $include 'frag.json#/login' and
+  the keys beside it: a reference adds and never overrides`. The position is the value's in the scenario,
+  also for an item of a list written beside a reference that brings items of the same list: it is counted
+  after them. Neither value is printed, as before: either may be a credential.
+- `validate --deep` reads pytest's `pythonpath` setting. It imports your functions and adapters from the
+  directories the setting names, as a run does, so a project that sets it no longer needs a `--syspath` for
+  each of them: without one, `--deep` reported `HTTPCHAIN022` for modules the run finds. The setting is read
+  from the configuration file pytest would read for the same paths, and its directories come after those of
+  `--syspath` and before the current directory. Where one run names files of two projects, each file's
+  functions are imported from its own project's directories, also where both projects name a module alike.
+  A `pythonpath` that pytest would refuse stops `validate --deep` with an `error:` line. `-o` and
+  `PYTEST_ADDOPTS` are not read.
+- `HTTPCHAIN014` for a file that starts with a UTF-16 byte-order mark says that it is UTF-16, which Windows
+  PowerShell's `>` writes, and to save it as UTF-8. It said `'utf-8' codec can't decode byte 0xff in
+  position 0`.
+- `import curl` says so when a command it refuses looks like another copy of the request from a browser's
+  developer tools rather than a curl command for a POSIX shell: a curl command for Windows' cmd.exe ("Copy
+  as cURL (cmd)", with its `^`), a PowerShell `Invoke-WebRequest`, or a JavaScript `fetch()` call, given as
+  text or as the words a shell made of it. It was refused with `Command 2 is not a curl command` or a URL
+  that `is not http or https` alone; the error now names the copy first (`The text looks like a curl command
+  for Windows' cmd.exe ...`) and keeps that reason after it. None of these is read: copy the request as
+  "cURL (bash)".
+- A MessagePack response whose maps have keys that are not text, such as the integer keys of compact
+  protocols, is no longer called invalid. `jmespath` and `body.schema` steps still cannot read it, and the
+  stage now says why: `Cannot check verify.jmespath, response is MessagePack with map keys that are not text
+  (int): JMESPath and JSON Schema address text keys only`. It said `response is not valid MessagePack: int
+  is not allowed for map key when strict_map_key=True`.
+- Long chains run faster. Rendering a stage's templates looked every name of the context up through one
+  layer per stage that had saved something, so the cost of a stage grew with the number of stages before it:
+  a chain of 1200 stages that each save two values took 25 s and now takes 2.5 s, one of 600 stages 4.5 s
+  and now 1.3 s, and a `parallel` stage of 3000 iterations after 60 saving stages 6.7 s and now 3.7 s. What
+  a template sees is unchanged.
+- A verify step decodes the response's body to text only where it has a `contains`, `not_contains`,
+  `matches` or `not_matches` check. Every step did, one that only checks the status too, and the HTTP
+  library keeps that text with the response: each response held took twice its body in memory.
+- A pytest that no longer keeps the scope of a test's parameters where the plugin reads it fails a
+  parametrized scenario's collection with a message that names the pytest version and what is missing, where
+  the plugin raised an `AttributeError` of its own. No released pytest is affected.
+- The examples of [Shared Login and Base URL](https://aeresov.github.io/pytest-httpchain/usage/shared-login/)
+  and [References and Deep Merging](https://aeresov.github.io/pytest-httpchain/advanced/ref-merging/) write
+  `$include` and `$merge`, the recommended keys, where they wrote `$ref`. Each resolves to the same
+  document; `$ref` is still accepted.
 - The [documentation site](https://aeresov.github.io/pytest-httpchain/) is built with Zensical 0.1.8, the
   successor of Material for MkDocs, whose fixes end in May 2027. Its look stays, and links to its pages and
   sections still work. Its search now finds misspelt words, and options such as `--strict`; it no longer
@@ -16,9 +173,130 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The docs build still fails on a menu entry without a page and on a link to a missing file, such as a copy
   of the JSON schema. `zensical build --strict` lets both through, so `scripts/check_site_links.py` looks for
   them.
+- Releases: the publish workflow checks two more things before it publishes. The schema copy under the
+  version's own URL (`docs/schema/v<version>/scenario.schema.json`) must be the schema the models give,
+  under its `$id`: `scripts/generate_schema.py --check` leaves an existing copy alone, so a model change
+  that landed after the version was bumped left the copy behind, and the pinned URL would have served it.
+  And a job of its own, between the build and the publish job, installs the built wheel from the uploaded
+  artifact beside the runtime dependencies at their `uv.lock` versions, with no dev dependency: every module
+  under `src/` must import from it and `pytest-httpchain --help` must run. The tests only ever ran against
+  the editable checkout, with the dev dependencies beside it. The build job still runs nothing downloaded
+  from PyPI.
+- Development tooling: the integration tests take less than half the time. The example server each stage
+  starts took half a second to stop, waiting for werkzeug's shutdown poll; it polls every 10 ms now.
+  `tests/integration` with two workers went from 309 s to 131 s on the same machine.
+- Development tooling: the unit tests validate every complete scenario in `README.md` and the documentation,
+  as `pytest-httpchain validate` would, so an example that a release makes invalid fails the suite. They
+  also hold the module list in `CLAUDE.md` to the package: a new module fails until it is listed.
+- CI: the job that runs the suite against pytest's main branch restores the uv cache and no longer saves it.
+  Its cache key is the one the lint job and the docs build restore, so what it saved could have built the
+  documentation site.
 
 ### Fixed
 
+- A `parallel` stage no longer keeps every iteration's response in memory until the stage ends. Each
+  iteration's response was held until the last one finished, though the report shows one of them: 800
+  iterations answered 1 MB each took the run to 1.7 GB. Without `--httpchain-output-dir` an iteration that
+  passed now gives its response up as it ends, and the same run stays near 320 MB (CPython 3.13). The report
+  shows the exchange it showed before, the passed iteration of the highest index; with
+  `--httpchain-output-dir` every exchange is still kept, for the HAR file.
+- A user function that raises an exception which is its own cause (`raise error from error`), or one of two
+  that cause each other, no longer hangs the run: the stage fails with the function's message. The run hung
+  where a scenario's `auth` that reads a fixture or a saved value could not be built for such an exception,
+  and in a stage added to a picked run that failed with one before sending anything.
+- Picking one stage of a scenario (a node id, `--lf`, `-k`) ended pytest with `INTERNALERROR ... KeyError`
+  where an `always_run` stage after it never runs (a `skip` mark) and names a connection the scenario does
+  not declare. The stage is now added and skipped, as in a run of the whole scenario.
+- A connection stage switched off with `"skip_if": true` was still checked as one that runs. A connection
+  the scenario does not declare (`HTTPCHAIN042`), an HTTP-only setting such as `verify.status`
+  (`HTTPCHAIN041`) or a step that needs a message (`HTTPCHAIN043`) failed `validate` and collection, and a
+  name `message` or `sent` of your own was warned about (`HTTPCHAIN045`). The same stage with a `skip` mark
+  passed. Both pass now: a stage that never runs fails nothing.
+- An encrypted client key in `ssl.cert` fails the scenario at once, and the message names the file:
+  `ssl.cert's private key in 'client.key' is encrypted, ...`. OpenSSL asked for the pass phrase on the
+  terminal, where Ctrl-C did not end the wait, and a run without a terminal failed with `[Errno 22] Invalid
+  argument`. A scenario has no setting for a pass phrase: use a key without one.
+- A header whose name or value holds a character outside ASCII fails the stage with a message that names the
+  header: `Header 'X-User-Name' in request.headers cannot be sent: its value holds 'ë' at position 2, ...`.
+  It failed as `Unexpected error during HTTP request: 'ascii' codec can't encode character ...`, and one in
+  `client.headers` failed the scenario's start with the same text. The character is not shown for a header
+  the report hides, such as `Authorization`.
+- pytest says a stage is in its scenario file, not in the plugin's own source. A `pytest -vv` line no longer
+  ends in `<- .../pytest_httpchain/factory.py`, and a JUnit report written with `junit_family=xunit1` gives
+  each testcase the scenario file as its `file`. Its `line` is `0` for every stage: the plugin does not know
+  yet which line a stage is on. A warning that pytest raises on a stage, as its `record_property` fixture
+  does under `--junitxml`, is listed as `tests/test_orders.http.json:0: PytestWarning: ...`, with no line of
+  the file under it: it named `.../pytest_httpchain/factory.py:37` and quoted a line of the plugin.
+- `pytest -rs` lists the stages the plugin skipped by scenario. It counted them all on one line that named
+  the plugin's source, `SKIPPED [8] .../pytest_httpchain/carrier.py:1098: Flow aborted`, whichever scenarios
+  they were of. Now each scenario has a line of its own, `SKIPPED [2] tests/test_orders.http.json:1: Flow
+  aborted: the earlier stage 'create' failed`, and so has each reason: a `skip_if`, a stage's `skip` mark.
+  The `<skipped>` entry of a JUnit report names the scenario file too. A `pytest.skip()` in a function of
+  yours is still reported on the line that called it.
+- pytest's warnings summary lists a scenario's validation warnings (`HTTPCHAIN003` and the like) under the
+  scenario file. It listed them under a line of pytest's own `runner.py`.
+- `pytest -n 4 --collect-only` lists a multi-stage scenario's tests under any pytest-xdist mode. It refused
+  them under `--dist=load` (what a bare `-n` means), `each` and `worksteal`, though pytest-xdist starts no
+  worker to list tests. The same goes for `--dist loadscope` and a test id with `::` in it.
+- Under a pytest-xdist mode that splits a chain, every refused scenario file is reported, and the message
+  names the file and how many stages it has. A suite of many scenarios showed one error: pytest-xdist
+  reports a collection error once for each text, and the text was the same for every file.
+- `--xfail-tb` no longer has the request and response of every passing stage formatted for the report, which
+  took its time on a large suite and was printed nowhere. pytest prints them for the stages that failed as
+  expected, and for those they are still formatted.
+- The report shows a MessagePack body that holds a timestamp or an application's extension value. A
+  timestamp prints as ISO 8601 text (`"2023-11-14T22:13:20.123456789Z"`) and an extension value as its code
+  and its data (`"<ext 5: 616263>"`); under a secret's name each is `[REDACTED]`, as any other value. One
+  timestamp turned the whole body into `<Binary content: 46 bytes>`, and an extension value printed as a
+  list.
+- A failure message shows a MessagePack timestamp as the report does, `"2023-11-14T22:13:20Z"`, and names
+  its type `timestamp`; an extension value is named `extension`. Both read `(not JSON: holds a JMESPath
+  expression reference)` or `expref`. A map with a binary key, which has no JSON form, reads `(not JSON:
+  holds a map key that is not text)`.
+- In a HAR file, a response's `bodySize` is the size received, and `content.compression` says what its
+  `Content-Encoding` saved, as HAR 1.2 defines them. A gzip answer of 94 bytes that decodes to 10,811 was
+  written as `bodySize: 10811`; it is now `bodySize: 94` beside `content.size: 10811` and
+  `content.compression: 10717`.
+- `validate` no longer ends with a traceback, on Python 3.12 and 3.13, where a path it is given has a name
+  longer than the system takes, or is in a directory you may not search. It is a file not found
+  (`HTTPCHAIN010`), and the other paths are validated. With `--deep` the same held for a file path or a body
+  schema file of a scenario: that is now `HTTPCHAIN020`, with the system's reason on those two Pythons,
+  `Referenced file not found: <path>: File name too long`.
+- An error inside one of `validate --deep`'s checks no longer ends the run. It is one more finding of that
+  file, under the code of the check that raised (`HTTPCHAIN020`, `HTTPCHAIN021`, `HTTPCHAIN022` or
+  `HTTPCHAIN046`): `Cannot finish checking the user functions: RuntimeError: ...`. The files after it are
+  still checked, and `--format json` still prints JSON. Ctrl-C, `sys.exit()` and `pytest.exit()` end
+  `validate` as before.
+- The command line no longer ends in a Python traceback because of the encoding of its output. Where output
+  goes to a pipe or a file in a code page, as on Windows up to Python 3.14, `validate`, `show` and `graph`
+  failed with `UnicodeEncodeError` on a scenario that names a stage in another script, and a valid file
+  failed the gate. A report now keeps that encoding and writes a character it lacks as an escape, such as
+  `\u0441`.
+- What a command prints to be kept as a file is UTF-8 on every platform: `schema`, `resolve`, `graph`,
+  `--format json`, and an `import` without `--output`. `import curl ... > test_login.http.json` wrote the
+  file in the code page, and `validate` then refused it as not UTF-8. `import` reads standard input as UTF-8
+  too: read in a code page, `José` became `JosÃ©` without an error. Input that is not UTF-8 now fails with
+  `error: cannot read stdin`.
+- `import curl` no longer writes `-u`'s user and password as Basic credentials where the command has
+  `--ntlm`, `--negotiate`, `--anyauth` or `--aws-sigv4`. curl does not send them as Basic up front there: it
+  sends them by that scheme or by the one the server asks for (which, with `--anyauth`, may be Basic), or
+  signs the request with them. The scenario sent the password, or an AWS secret key, as Basic, over plain
+  `http://` too. They are now left out with a warning, and so are credentials in the URL
+  (`https://user:password@host`): add the `auth` the server takes yourself, a user function for a scheme
+  other than `basic` and `digest`.
+- `import curl` reads a value spelled `--next` or `-:` as the value it is: `curl --data-raw '-:'
+  https://x.test/a` failed with `The curl option --data-raw needs a value`, since the word was taken for
+  curl's request separator. The curl command of a failing stage's report with such a body now imports back.
+- The `import curl` warning about shell expansions reads `$TOKEN, $BASE are imported as written` for several
+  names; it said `is`.
+- In the documentation: the parallel guide advised raising `client.max_keepalive_connections` to at least
+  `max_concurrency` for a latency that is the server's alone. That does not help. Measured with CPython 3.13
+  and httpx 0.28 at 100 iterations at a time against a server answering in 200 ms, the stage's median went
+  from about 208 ms to 1.3 to 1.7 seconds.
+  [The Parallel Summary](https://aeresov.github.io/pytest-httpchain/advanced/parallel/#the-parallel-summary)
+  now says what is in a duration above 20 iterations at a time, where most requests open a connection of
+  their own, and what to do: run at most 20 at a time, or read a duration as the server's time and a
+  connection's.
 - In the documentation: the labels of the diagram in
   [Context Layering](https://aeresov.github.io/pytest-httpchain/advanced/context-layering/) can be read in
   dark mode, and three lists that showed as running text are lists.

@@ -70,6 +70,17 @@ hiding the input as the outermost validator does (`hide_input_in_errors`,
 which a rebuilt error does not inherit). `validation_error` also rebuilds the
 relocated verify errors of the carrier's renderer (`rendering._relocated`).
 
+`model_at(model, loc)` (`validation_errors`) — the model an error's location
+leads to, found by walking the model's core schema; None where a union leaves
+several or the location leads to no model. The loader reads an unknown key
+against that model's fields, for the field it misspells.
+
+A JMESPath literal's refusal (`types._invalid_jmespath`) carries the first
+line of jmespath's own parse error where the text is the scenario's own. An
+expression a template rendered gets the bare `Invalid JMESPath expression`:
+the parser's reason quotes the token it stopped at, which is then a value's
+text, and a stage's failure prints pydantic's report as it is.
+
 `parse_schema_file_ref(ref)` — a `verify.body.schema` file reference taken
 apart (`SchemaFileRef`): the file path and, after the first `#`, an RFC 6901
 JSON pointer in URI fragment form (percent-decoded, then split at `/`, then
