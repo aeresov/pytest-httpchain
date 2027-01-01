@@ -154,14 +154,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--syspath` and before the current directory. Where one run names files of two projects, each file's
   functions are imported from its own project's directories, also where both projects name a module alike:
   one the first project found in the current directory, or one inside a package without an `__init__.py`,
-  too. A module both projects find in one file, in a directory both list, is imported once, unless it
-  imported a module the next project finds in another file or does not find: then it is imported again, so
-  the next project's functions are not checked against the first project's. The same holds for a module that
-  an editable install gives both projects. The files of one project are checked together, whatever order the
-  paths are given in; the report keeps its order. A module the process loads lazily is not loaded by the
-  comparison, and what one project registers in `sys.modules` that is no module file gives way to the next
-  project's file of that name. A `pythonpath` that pytest would refuse stops `validate --deep` with an
-  `error:` line. `-o` and `PYTEST_ADDOPTS` are not read.
+  too. A module both projects find in one file, in a directory both list, is imported once, unless an
+  `import` statement of it imported a module the next project finds in another file or does not find: then
+  it is imported again, so the next project's functions are not checked against the first project's. What it
+  imports through `importlib.import_module` is not seen, and it stays as the first project imported it. The
+  same holds for a module that an editable install gives both projects. The files of one project are checked
+  together, whatever order the paths are given in; the report keeps its order. A module the process loads
+  lazily is not loaded by the comparison, and what one project registers in `sys.modules` that is no module
+  file gives way to the next project's file of that name. A `pythonpath` that pytest would refuse stops
+  `validate --deep` with an `error:` line. `-o` and `PYTEST_ADDOPTS` are not read.
 - `HTTPCHAIN014` for a file that starts with a UTF-16 byte-order mark says that it is UTF-16, which Windows
   PowerShell's `>` writes, and to save it as UTF-8. It said `'utf-8' codec can't decode byte 0xff in
   position 0`.
@@ -340,11 +341,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (object): [REDACTED]` under it. The place named the keys below (`at $.credentials.nested.apiUser`), and
   jsonschema's sentence could list them (`Additional properties are not allowed ('admin', 'nested', 'pin'
   were unexpected)`).
-- A `body.schema` with `patternProperties` over a MessagePack body that has a binary map key fails the stage
-  for the key, and a `retry` may retry it: `Cannot validate schema, response is MessagePack with map keys
-  that are not text (binary), which a patternProperties of the schema cannot read: JSON Schema addresses
-  text keys only`. It read `Cannot validate against inline body schema, a schema it references is not valid:
-  cannot use a string pattern on a bytes-like object`.
+- A `body.schema` whose `patternProperties` is held to a map of a MessagePack body that has a binary key
+  fails the stage for the key, and a `retry` may retry it: `Cannot validate schema, response is MessagePack
+  with map keys that are not text (binary), which a patternProperties of the schema cannot read: JSON Schema
+  addresses text keys only`. It read `Cannot validate against inline body schema, a schema it references is
+  not valid: cannot use a string pattern on a bytes-like object`.
 - The report shows a MessagePack response that does not decode by its size, `<Binary content: 45 bytes>`,
   also when it quotes a secret of its request. Replacing the quoted value could change a length so that the
   copy decoded, and the report printed it with nothing hidden by name (`"password": "s3cret"`).
