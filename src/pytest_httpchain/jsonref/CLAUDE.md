@@ -28,6 +28,7 @@ data = load_json(path, max_parent_traversal_depth=3, root_path=None, opaque=None
 # Equality as JSON means it: True is not 1, 1 is 1.0, containers compared member by member
 json_equal([True, {"a": 1}], [True, {"a": 1.0}])  # True
 json_equal([True], [1])  # False
+json_equal(Kind.PONG, "pong")  # True: a StrEnum member is the text it is
 
 # JSON with comments: comments and trailing commas blanked out, then json.loads
 loads_jsonc('{"a": [1, 2,], /* note */}')  # {"a": [1, 2]}
@@ -43,6 +44,11 @@ loader will resolve them.
 merge uses it (an equal value keeps, a different one conflicts), and so do
 `verify.jmespath` (`response_steps`) and the validator's contradiction checks
 on it. It lives here, the lowest layer that needs it, so all three agree.
+A value is of the JSON type it is an instance of, whatever its class (a
+connection's message may hold an enum's member): text and bytes are compared
+by isinstance through `str.__eq__` / `bytes.__eq__`, as numbers already were;
+null, a MessagePack timestamp and an extension value are equal to a value of
+their own type only.
 
 ### JSONC
 

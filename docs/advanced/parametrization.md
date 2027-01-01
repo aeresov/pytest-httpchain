@@ -173,7 +173,10 @@ Both parts are needed:
 `pytest --count 2` repeats each stage in place (`login[1-2]`, `login[2-2]`,
 `create[1-2]`, `create[2-2]`, ...), so a scenario that creates and deletes
 creates twice, then deletes twice. `--count 2 --repeat-scope class` runs the
-whole scenario twice, one chain after the other.
+whole scenario twice, one chain after the other. A scenario run once per value
+repeats each stage within each value's run: `create[acme-1-2]`,
+`create[acme-2-2]`, `delete[acme-1-2]`, `delete[acme-2-2]`, then the same for
+`globex`.
 
 The values can come from Python instead: list a `class`-scoped fixture with
 `params` in the scenario's `fixtures`. Listed on only some stages, it varies in

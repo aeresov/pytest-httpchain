@@ -72,9 +72,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matched nothing, or a null`. A `save.jmespath` whose path matches nothing saves `null` and its stage
   passes, so the failure came from a later stage, and `Null value in expression '{{ user_id }}': ...` named
   neither the stage to fix nor the path. The line is there where the template is the name alone, in a
-  stage's request, `parallel.foreach` values, connection step or response steps, and in its connection's
-  `params`; not inside `substitutions` or the scenario's `auth`, nor among several failures of one verify
-  step. What a save stores has not changed.
+  stage's request, `parallel.foreach` values, connection step or response steps, in its connection's
+  `params` and in the scenario's `auth`; not inside `substitutions`, nor among several failures of one
+  verify step. What a save stores has not changed.
+- A scenario run once per value of a `parametrize` mark with `scope='class'` repeats each stage in place
+  under pytest-repeat's `pytest --count N`, within each value's run: `create[acme-1-2]`, `create[acme-2-2]`,
+  `delete[acme-1-2]`, `delete[acme-2-2]`, then the next value. That is what `--count` does to a scenario
+  without the mark, and to one parametrized by a class-scoped fixture's own `params`. Each repeat ran as a
+  run of its own (`create[acme-1-2]`, `delete[acme-1-2]`, `create[acme-2-2]`, ...), so a scenario that
+  creates and deletes passed, and now fails at the second create. `--count N --repeat-scope class` repeats
+  the whole scenario, one run per value and repeat. The same goes for a stage `parametrize` that every stage
+  has, and for a function-scoped value a `pytest_generate_tests` hook gives every stage: they vary within
+  each value's run, as a `parametrize` on one stage does.
 - A `verify.jmespath` check that compares two objects or two arrays now says where they first differ:
   `JMESPath 'meta' doesn't match: expected eq {"page": 1, "size": 20}, got {"page": 1, "size": 50}; first
   difference at size: expected 20, got 50`. The message shows the first 200 characters of each value, and
@@ -96,7 +105,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   characters; a longer one gives way to the rule's name, `the value does not satisfy 'maxItems', at
   $.items`. That holds beside a hidden value too, where `additionalProperties` listed every name of a wide
   object. The place is written by the plugin, whatever jsonschema is installed: `$.items[0].name`, and a key
-  that is no plain name in brackets, `$['content-type']`, which jsonschema 4.18 wrote `$.content-type`.
+  that is no plain name in brackets, `$['content-type']`, which jsonschema before 4.24.1 wrote
+  `$.content-type`.
 - A `verify.expressions` entry that is false names its template: `Expression 1 failed: '{{
   response.elapsed_ms < 1000 }}' evaluated to False`. It read `Expression 1 failed: evaluated to False`, and
   the entries had to be counted in the scenario to find it. The template is shown as written, cut at 200
@@ -105,6 +115,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   response (timeout 0.2 s)`, `... connecting` or `... sending the request`. Where a parallel stage sends
   more requests at once than `client.max_connections` allows and no connection comes free, the message says
   that: it ended at `timed out:`.
+- A connection stage's failure and its report section write the `timeout` of its `expect` as the scenario
+  writes it: `within 1000000 s`, `Timeout: 0.1234567 s`. They wrote six digits of it, and a million as
+  `1e+06`. A value of up to six digits below a million reads as before.
 - A header whose template renders a number says so, and what to write: `'request.headers.X-Tenant' was
   declared as '{{ tenant_id }}' but rendered to int; a header is text: write '{{ str(tenant_id) }}'`. One
   that renders `null` reads `... but rendered to None`, as other fields do. Both failed with pydantic's
@@ -141,9 +154,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--syspath` and before the current directory. Where one run names files of two projects, each file's
   functions are imported from its own project's directories, also where both projects name a module alike:
   one the first project found in the current directory, or one inside a package without an `__init__.py`,
-  too. A module both projects find in one file, in a directory both list, is imported once. A `pythonpath`
-  that pytest would refuse stops `validate --deep` with an `error:` line. `-o` and `PYTEST_ADDOPTS` are not
-  read.
+  too. A module both projects find in one file, in a directory both list, is imported once, unless it
+  imported a module the next project finds in another file or does not find: then it is imported again, so
+  the next project's functions are not checked against the first project's. The same holds for a module that
+  an editable install gives both projects. The files of one project are checked together, whatever order the
+  paths are given in; the report keeps its order. A module the process loads lazily is not loaded by the
+  comparison, and what one project registers in `sys.modules` that is no module file gives way to the next
+  project's file of that name. A `pythonpath` that pytest would refuse stops `validate --deep` with an
+  `error:` line. `-o` and `PYTEST_ADDOPTS` are not read.
 - `HTTPCHAIN014` for a file that starts with a UTF-16 byte-order mark says that it is UTF-16, which Windows
   PowerShell's `>` writes, and to save it as UTF-8. It said `'utf-8' codec can't decode byte 0xff in
   position 0`.
@@ -152,13 +170,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as cURL (cmd)", with its `^`), a PowerShell `Invoke-WebRequest` (or its alias `iwr`), or a JavaScript
   `fetch()` call (one that is assigned too, `const r = await fetch(...)`), given as text or as the words a
   shell made of it; and text for PowerShell in which a `` ` `` continues a line before a line of options, as
-  around `curl.exe`. It was refused with `Command 2 is not a curl command` or a URL that `is not http or
-  https` alone; the error now names the copy first (`The text looks like a curl command for Windows' cmd.exe
-  ...`) and keeps that reason after it. A `^` alone where curl takes a URL is refused as no URL, as curl
-  refuses it: it is what a POSIX shell passes on of a cmd copy with plain quotes (an older browser's,
-  Postman's) after its first line, and it was imported as the URL `http://^`, for validation to refuse the
-  scenario with `invalid international domain name` and nothing said of cmd.exe. None of these is read: copy
-  the request as "cURL (bash)".
+  around `curl.exe`, or ends the text as a word after others, as the first line alone of such a command
+  does. It was refused with `Command 2 is not a curl command` or a URL that `is not http or https` alone;
+  the error now names the copy first (`The text looks like a curl command for Windows' cmd.exe ...`) and
+  keeps that reason after it. A `^` alone where curl takes a URL is refused as no URL, as curl refuses it:
+  it is what a POSIX shell passes on of a cmd copy with plain quotes (an older browser's, Postman's) after
+  its first line, and it was imported as the URL `http://^`, for validation to refuse the scenario with
+  `invalid international domain name` and nothing said of cmd.exe. A `` ` `` alone is refused likewise, as
+  curl refuses it: it is PowerShell's line continuation, and the first line of a `curl.exe` command written
+  for PowerShell was imported, with exit 0, as two stages, the second for the URL ``http://`/``. Among
+  several commands, the refusal of a `^` or a `` ` `` names its command by number alone (`Command 1: The
+  curl command's URL '^' is no URL`): the first 60 characters of the command, which other refusals quote,
+  are the request's URL there, with any key or password in it. None of these is read: copy the request as
+  "cURL (bash)".
+- `import curl` finds a URL's scheme as curl does, and refuses a URL that curl refuses as malformed. curl
+  takes one to three slashes after a scheme alike: `curl https:/user:password@host/a` requests
+  `https://host/a` with the credentials. The import looked for `://`, took the word for a host named
+  `https:`, and wrote the password into the stage's `url` and name instead of an `auth` placeholder. A URL
+  holding a tab or a line break (a quoted URL that a paste broke over two lines) was read without them, so
+  `https:/<TAB>/user:password@host/a` ended the same way, beside `--ntlm` with no warning that credentials
+  were left out; a URL holding a space was imported as written. curl requests none of these (`URL rejected:
+  Malformed input to a URL function`), and the import now refuses them: `The curl command's URL
+  'https://x.test/a b' is no URL: curl refuses one holding a space, %20 in a URL`, or `... a control
+  character ('\t')`. More than three slashes after the scheme are refused too, and a word such as
+  `x.test:/a`, in which curl reads a scheme `x.test`, is refused as not http or https where it was imported
+  as `http://x.test:/a`.
 - A MessagePack response whose maps have keys that are not text, such as the integer keys of compact
   protocols, is no longer called invalid. `jmespath` and `body.schema` steps still cannot read it, and the
   stage now says why: `Cannot check verify.jmespath, response is MessagePack with map keys that are not text
@@ -247,7 +283,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each testcase the scenario file as its `file`. Its `line` is `0` for every stage: the plugin does not know
   yet which line a stage is on. A warning that pytest raises on a stage, as its `record_property` fixture
   does under `--junitxml`, is listed as `tests/test_orders.http.json:0: PytestWarning: ...`, with no line of
-  the file under it: it named `.../pytest_httpchain/factory.py:37` and quoted a line of the plugin.
+  the file under it: it named `.../pytest_httpchain/factory.py:37` and quoted a line of the plugin. A
+  warning raised on the scenario's class or on its file, as a class- or module-scoped fixture's
+  `request.node.warn` does, is listed under the scenario file too, by its whole path: it named
+  `.../pytest_httpchain/factory.py:0`, and for the file no file at all (`:0`).
+- In a run without scenarios, the report of an error in a conftest fixture no longer begins with the
+  plugin's own hook, `in pytest_runtest_setup` under `.../pytest_httpchain/plugin.py`
+  (`pytest_runtest_teardown` for an error after the fixture's `yield`), and with its source under the
+  default `--tb`. pytest prints the functions between it and a fixture that is not in the test's own file,
+  and the hook, which does nothing in such a run, was one of them in every project that has the plugin
+  installed. A run that has scenarios shows that one line as before.
 - `pytest -rs` lists the stages the plugin skipped by scenario. It counted them all on one line that named
   the plugin's source, `SKIPPED [8] .../pytest_httpchain/carrier.py:1098: Flow aborted`, whichever scenarios
   they were of. Now each scenario has a line of its own, `SKIPPED [2] tests/test_orders.http.json:1: Flow
@@ -274,24 +319,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names its type `timestamp`; an extension value is shown as its code and its data, `[5, "0x616263"]`, and
   named `extension`. Both read `(not JSON: holds a JMESPath expression reference)` or `expref`. Neither is
   equal to the JSON it is written as, so a comparison that found one names the type after it, at a first
-  difference too: `expected "2023-11-14T22:13:20Z", got "2023-11-14T22:13:20Z" (timestamp)`. The `Value` line
-  of a `body.schema` violation writes them the same way (`Value (timestamp): "2023-11-14T22:13:20Z"`);
-  jsonschema's own words, where they are printed, keep Python's (`Timestamp(seconds=1700000000,
-  nanoseconds=0) is not of type 'string'`). A map with a binary key, which has no JSON form, reads `(not
-  JSON: holds a map key that is not text)`.
+  difference too: `expected "2023-11-14T22:13:20Z", got "2023-11-14T22:13:20Z" (timestamp)`. That holds
+  where the value found has a part the report hides, and a failed `contains` names the first element that is
+  written as its operand and is not equal to it: `expected contains "2023-11-14T22:13:20Z", got
+  ["2023-11-14T22:13:20Z"] (a timestamp at [0])`, or `(an extension value at [0])`, `(binary at [0])`, and
+  for a value inside an element `(a timestamp at [0].at)`. The `Value` line of a `body.schema` violation
+  writes them the same way (`Value (timestamp): "2023-11-14T22:13:20Z"`); jsonschema's own words, where they
+  are printed, keep Python's (`Timestamp(seconds=1700000000, nanoseconds=0) is not of type 'string'`). A map
+  with a binary key, which has no JSON form, reads `(not JSON: holds a map key that is not text)`.
 - A `body.schema` violation at or below a binary key of a MessagePack map fails the stage with the
   violation. Where the message had to say the place, for a hidden value, the stage failed with jsonschema's
   `TypeError: cannot use a string pattern on a bytes-like object` instead, and pytest's traceback printed
   the parsed body, passwords included. Such a key is written in the place as its bytes in hex: `the value
   does not satisfy 'type', at $[0x726177]`.
+- Of the members an `additionalProperties` schema refuses, a stage reports the first in the body, the same
+  in every run. Which one it named changed from run to run and between pytest-xdist workers: one scenario
+  read `'y' is not of type 'integer'`, then `'w'`, then `'z'`.
+- A `body.schema` violation in an object or a list that a connection's message hides whole under a secret
+  name names no more than that key: `the value does not satisfy 'type', inside $.credentials`, with `Value
+  (object): [REDACTED]` under it. The place named the keys below (`at $.credentials.nested.apiUser`), and
+  jsonschema's sentence could list them (`Additional properties are not allowed ('admin', 'nested', 'pin'
+  were unexpected)`).
+- A `body.schema` with `patternProperties` over a MessagePack body that has a binary map key fails the stage
+  for the key, and a `retry` may retry it: `Cannot validate schema, response is MessagePack with map keys
+  that are not text (binary), which a patternProperties of the schema cannot read: JSON Schema addresses
+  text keys only`. It read `Cannot validate against inline body schema, a schema it references is not valid:
+  cannot use a string pattern on a bytes-like object`.
 - The report shows a MessagePack response that does not decode by its size, `<Binary content: 45 bytes>`,
   also when it quotes a secret of its request. Replacing the quoted value could change a length so that the
   copy decoded, and the report printed it with nothing hidden by name (`"password": "s3cret"`).
+- A value of a save or verify step that a template rendered and that does not validate is no longer printed
+  in the stage's failure. Pydantic's report showed it as `input_value=...`: a `save.jmespath` expression, a
+  regex pattern, a matcher's operand or a status rendered from what an earlier stage saved, a token as
+  readily as an id, beside a report that writes the same value as `[REDACTED]`. The failure now starts with
+  the template as the scenario writes it and the type of what it rendered, such as `'save.jmespath.id' was
+  declared as 'items[?k=={{ token }}]' but rendered to a value that is not valid there (str):`, and the
+  report under it is without its input. A validator whose own message quotes what it refuses still does: a
+  user function's name, a regex group's name, and text where only a whole template is taken. See
+  [Troubleshooting](https://aeresov.github.io/pytest-httpchain/troubleshooting/).
 - A JMESPath function given a MessagePack binary value, timestamp or extension value says what it got,
   `abs() needs number, got 0x00ff (binary)`, where it said `got an array holding 0x00ff (binary)` of a value
   that is no array. `min_by()` and `max_by()` whose expression gives one read `needs its expression to give
-  number or string for every element, got a value of another type for one`, and `sort_by()` the same with
-  the type it sorts by: `string or number`, or the one its first element gave.
+  number or string for every element, got for one a value of a type JMESPath has no name for`, and
+  `sort_by()` the same with the type it sorts by: `string or number`, or the one its first element gave.
+- A connection's message may hold a value of a class that extends a JSON type, such as a member of a
+  `StrEnum` or a library's own text type, and a comparison reads it as that type. A text one was never equal
+  to its text: a `verify` failed with `expected "pong", got "pong"`, and an `expect.match` written as an
+  object waited out its timeout on a message that matched. A JMESPath function does not read such a value,
+  and its failure now says so: `abs() needs number, got 200 (number); JMESPath does not read the class Code
+  as a number`. A value whose own `__len__` raises fails the check that reads it; it ended the stage with
+  that exception and a traceback.
 - A value holding an int past Python's digit limit reads `(an array too long to show)` or `(an object too
   long to show)` in a failure message, which said `(a array too long to show)`.
 - In a HAR file, a response's `bodySize` is the size received, and `content.compression` says what its
@@ -305,10 +382,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Referenced file not found: <path>: File name too long`. A file that a body schema's `$ref` names is
   `HTTPCHAIN020` on them as well (`... which does not exist`), as on Python 3.14; it was an `HTTPCHAIN021`
   that said only that the reference cannot be resolved.
-- `validate` no longer ends with a traceback when the directory it is run from has been deleted. Where the
-  run reads that directory (a relative path, a project without a configuration file, `--deep`) it prints
-  `error: cannot read the current directory: No such file or directory` and exits 1; a run that needs
-  nothing from it goes on.
+- `validate`, `show`, `resolve`, `graph` and `import curl` no longer end with a traceback when the directory
+  they are run from has been deleted. Where the command reads that directory (a relative path, a project
+  without a configuration file, `validate --deep`, and `import curl` always, which reads `@file` data from
+  it) it prints `error: cannot read the current directory: No such file or directory` and exits 1; a run
+  that needs nothing from it goes on. `show` and `graph` given a traversal depth blamed the scenario file
+  there (`cannot load <path>`).
 - An error inside one of `validate --deep`'s checks no longer ends the run. It is one more finding of that
   file, under the code of the check that raised (`HTTPCHAIN020`, `HTTPCHAIN021`, `HTTPCHAIN022` or
   `HTTPCHAIN046`): `Cannot finish checking the user functions: RuntimeError: ...`. The files after it are

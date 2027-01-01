@@ -82,7 +82,8 @@ the parser says and the token it quotes are each cut at 200 characters
 import no plugin module), the column between them kept. An
 expression a template rendered gets the bare `Invalid JMESPath expression`:
 the parser's reason quotes the token it stopped at, which is then a value's
-text, and a stage's failure prints pydantic's report as it is.
+text, and a stage's failure prints a validator's own message as it is (only
+pydantic's `input_value` is kept out of it).
 
 `parse_schema_file_ref(ref)` — a `verify.body.schema` file reference taken
 apart (`SchemaFileRef`): the file path and, after the first `#`, an RFC 6901
@@ -112,8 +113,13 @@ reason, which keeps pydantic's `input_value` out of its errors.
 
 Only the outermost validator's `hide_input_in_errors` counts, so it sits on
 each one the carrier validates on its own once rendered and that can carry a
-credential: `ClientConfig`, `Request` (a request's auth and headers) and the
-adapter behind `validate_rendered_scenario_auth` (a scenario's `auth`).
+credential: `ClientConfig`, `Request` (a request's auth and headers),
+`ConnectionStep`, the adapter behind `validate_rendered_scenario_auth` (a
+scenario's `auth`), and the response steps the carrier renders, `Verify` and
+the save members `JMESPathSave`, `RegexSave` and `UserFunctionsSave`
+(`_RENDERED_STEP`): a response step's template renders what the chain saved.
+`SubstitutionsSave` is not validated again, so it has none. Above a step's
+report the carrier names the template as declared (`rendering._refused`).
 
 `hide_input_in_errors` keeps out only pydantic's `input_value`, not a
 validator's own message. A whole `auth` written as one template renders a
