@@ -428,19 +428,25 @@ _LOGS_IN = stage("login", "/login", request={"method": "POST", "body": {"json": 
 
 
 @pytest.mark.parametrize(
-    ("name", "step", "declared"),
+    ("name", "fields", "declared"),
     named(
-        ("save", {"save": {"jmespath": {"x": "items[?k=={{ token }}]"}}}, "'save.jmespath.x' was declared as 'items[?k=={{ token }}]'"),
-        ("verify", {"verify": {"jmespath": {"token": {"matches": "({{ token }}"}}}}, "'verify.jmespath.token.matches' was declared as '({{ token }}'"),
+        ("save", {"response": [{"save": {"jmespath": {"x": "items[?k=={{ token }}]"}}}]}, "'save.jmespath.x' was declared as 'items[?k=={{ token }}]'"),
+        ("verify", {"response": [{"verify": {"jmespath": {"token": {"matches": "({{ token }}"}}}}]}, "'verify.jmespath.token.matches' was declared as '({{ token }}'"),
+        # Refused by a validator whose own message quotes what it refuses.
+        ("status", {"response": [{"verify": {"status": "{{ token }}"}}]}, "'verify.status' was declared as '{{ token }}'"),
+        ("parallel", {"parallel": {"repeat": "{{ token }}"}}, "'parallel.repeat' was declared as '{{ token }}'"),
+        ("retry", {"retry": {"attempts": "{{ token }}"}}, "'retry.attempts' was declared as '{{ token }}'"),
     ),
 )
-def test_a_saved_token_rendered_into_a_value_that_is_refused_is_not_shown(run_scenario, pytester, name, step, declared):
-    """A response step's template rendered the token the stage before saved,
-    and what it rendered does not validate: the failure names the template as
-    the scenario declares it, and pydantic's report is without its input,
-    which was the token, beside a response body written without it."""
-    use = stage(name, "/login", request={"method": "POST", "body": {"json": {"username": "user", "password": "pass"}}}, response=[step])
-    result = run_scenario({"stages": [_LOGS_IN, use]}, args=("--junitxml=report.xml", "-W", "ignore::pytest_httpchain.ScenarioValidationWarning"))
+def test_a_saved_token_rendered_into_a_value_that_is_refused_is_not_shown(run_scenario, pytester, name, fields, declared):
+    """A stage's template rendered the token the stage before saved, and what
+    it rendered does not validate: the failure names the template as the
+    scenario declares it, and neither pydantic's report nor a validator's
+    message in it shows the token, beside a response body written without
+    it."""
+    use = stage(name, "/login", request={"method": "POST", "body": {"json": {"username": "user", "password": "pass"}}}, **fields)
+    # -rA: a stage whose settings are refused sends nothing, so the response is the login's.
+    result = run_scenario({"stages": [_LOGS_IN, use]}, args=("-rA", "--junitxml=report.xml", "-W", "ignore::pytest_httpchain.ScenarioValidationWarning"))
 
     result.assert_outcomes(passed=1, failed=1)
     output, report = result.stdout.str(), (pytester.path / "report.xml").read_text()

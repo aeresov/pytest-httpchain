@@ -42,6 +42,14 @@ from pydantic import (
 from pytest_httpchain.constants import parse_user_function_name
 from pytest_httpchain.templates import TEMPLATE_PATTERN_ECMA, contains_escape, contains_template, find_templates, is_complete_template, needs_rendering, unescape
 
+
+class UnquotedRefusal(ValueError):
+    """A check's refusal whose message quotes nothing of the value it refuses,
+    at most true or false or how many items there are. What a template rendered
+    can be a credential, so a stage's failure shows a check's message only
+    where the check says so by raising this (`rendering._may_quote`)."""
+
+
 # The validation context of a model the carrier validates again once its
 # templates rendered (`entities.validate_rendered`): it validated as written
 # before, so its text is now what was sent or compared, final. What only the
@@ -67,7 +75,7 @@ def create_string_validator(validation_func: Callable[[str], Any], error_message
     the literal is used as (`as_rendered`), and the value is kept as written.
     A refusal reads ``error_message``, or what it makes of the exception
     ``validation_func`` raised and of whether the value is one a template
-    rendered (`RENDERED`).
+    rendered (`RENDERED`): then it quotes nothing of it (`UnquotedRefusal`).
 
     The validator is called ``name``, the name it is bound to: pydantic tags
     a union's member by its validator's name in an error's location
@@ -77,7 +85,9 @@ def create_string_validator(validation_func: Callable[[str], Any], error_message
         try:
             validation_func(as_rendered(v, info))
         except Exception as e:
-            raise ValueError(error_message(e, info.context is RENDERED) if callable(error_message) else error_message) from e
+            rendered = info.context is RENDERED
+            message = error_message(e, rendered) if callable(error_message) else error_message
+            raise (UnquotedRefusal if rendered else ValueError)(message) from e
         return v
 
     validator.__name__ = validator.__qualname__ = name
@@ -224,8 +234,8 @@ def _invalid_jmespath(e: Exception, rendered: bool = False) -> str:
 
     An expression a template ``rendered`` gets no reason either: the reason
     quotes the token the parser stopped at, which is then a value's text, a
-    saved credential's as well, and the stage's failure shows pydantic's
-    report as it is. The scenario's own text is the author's to see."""
+    saved credential's as well. The scenario's own text is the author's to
+    see."""
     message = "Invalid JMESPath expression"
     if rendered or not isinstance(e, jmespath.exceptions.ParseError | jmespath.exceptions.EmptyExpressionError):
         return message
@@ -929,7 +939,7 @@ def convert_namespace_to_dict(v: Any) -> Any:
             continue
         value, parent, slot = entry
         if id(value) in in_progress:
-            raise ValueError("the value contains itself, so it cannot be converted to JSON")
+            raise UnquotedRefusal("the value contains itself, so it cannot be converted to JSON")
         match value:
             case types.SimpleNamespace() | dict():
                 copy: Any = {}
@@ -1059,7 +1069,7 @@ def refuse_bool(setting: str, kind: str = "a number or a template") -> Callable[
 
     def refuse(v: Any) -> Any:
         if isinstance(v, bool):
-            raise ValueError(f"{setting} is {kind}, got {str(v).lower()}")
+            raise UnquotedRefusal(f"{setting} is {kind}, got {str(v).lower()}")
         return v
 
     return refuse
@@ -1137,7 +1147,7 @@ def _invalid_url(e: httpx.InvalidURL, v: str, quote: bool) -> ValueError:
     """
     if quote or "@" not in v:
         return ValueError(f"Invalid URL: {e}")
-    return ValueError("Invalid URL (httpx's reason is not shown, as it can quote the credentials before the '@')")
+    return UnquotedRefusal("Invalid URL (httpx's reason is not shown, as it can quote the credentials before the '@')")
 
 
 def _check_http_url(v: str, *, quote: bool = True) -> None:
@@ -1164,25 +1174,26 @@ def _check_http_url(v: str, *, quote: bool = True) -> None:
     ``[0:0::1]`` reach the address WHATWG read; ``127.0.0.1.``, which WHATWG
     trims, fails when sent.
 
-    ``quote=False`` keeps the URL out of the messages (see `validate_proxy_url`).
+    ``quote=False`` keeps the URL out of the messages (see `validate_proxy_url`),
+    a request's once a template rendered it.
     """
-    got = f", got: {v!r}" if quote else ""
+    refusal, got = (ValueError, f", got: {v!r}") if quote else (UnquotedRefusal, "")
     _WHATWG_HTTP_URL.validate_python(v)
     if v != v.strip(_C0_CONTROL_OR_SPACE):
-        raise ValueError(f"URL must not start or end with a space or control character{got}")
+        raise refusal(f"URL must not start or end with a space or control character{got}")
     try:
         url = httpx.URL(v)
     except httpx.InvalidURL as e:
         raise _invalid_url(e, v, quote) from e
     if url.scheme not in ("http", "https") or not url.host:
-        raise ValueError(f"URL must start with 'http://' or 'https://' and a host{got}")
+        raise refusal(f"URL must start with 'http://' or 'https://' and a host{got}")
     # httpx found a host, so `v` is `scheme://authority...`; httpx's authority
     # runs to the first `/`, `?` or `#`.
     authority = re.split(r"[/?#]", v.split("://", 1)[1], maxsplit=1)[0]
     if "\\" in authority:
-        raise ValueError(f"URL must not contain '\\' before its path (a browser reads it as '/', httpx as part of the host){got}")
+        raise refusal(f"URL must not contain '\\' before its path (a browser reads it as '/', httpx as part of the host){got}")
     if "%" in url.host:
-        raise ValueError(f"URL host must not be percent-encoded (httpx sends it undecoded){got}")
+        raise refusal(f"URL host must not be percent-encoded (httpx sends it undecoded){got}")
 
 
 def _check_relative_url(v: str) -> None:
@@ -1225,7 +1236,7 @@ def validate_http_url_reference(value: Any, handler: ValidatorFunctionWrapHandle
     if url and is_relative_url(url):
         _check_relative_url(url)
     else:
-        _check_http_url(url)
+        _check_http_url(url, quote=info.context is not RENDERED)
     return v
 
 
@@ -1237,7 +1248,7 @@ def validate_base_url(value: Any, handler: ValidatorFunctionWrapHandler) -> str:
     v = _literal_url(value, handler)
     _check_http_url(v, quote=False)
     if "?" in v or "#" in v:
-        raise ValueError("base_url must not have a query or fragment (the stage's URL would be appended after it; put default query parameters in client.params)")
+        raise UnquotedRefusal("base_url must not have a query or fragment (the stage's URL would be appended after it; put default query parameters in client.params)")
     return v
 
 
@@ -1255,13 +1266,13 @@ def validate_proxy_url(value: Any, handler: ValidatorFunctionWrapHandler) -> str
     """
     v = _literal_url(value, handler)
     if v != v.strip(_C0_CONTROL_OR_SPACE):
-        raise ValueError("URL must not start or end with a space or control character")
+        raise UnquotedRefusal("URL must not start or end with a space or control character")
     try:
         url = httpx.URL(v)
     except httpx.InvalidURL as e:
         raise _invalid_url(e, v, quote=False) from e
     if url.scheme not in _PROXY_SCHEMES or not url.host:
-        raise ValueError("Proxy URL must start with 'http://', 'https://', 'socks5://' or 'socks5h://' and a host")
+        raise UnquotedRefusal("Proxy URL must start with 'http://', 'https://', 'socks5://' or 'socks5h://' and a host")
     return v
 
 
@@ -1341,9 +1352,9 @@ def validate_multipart_field_value(value: Any) -> Any:
     if isinstance(value, list | tuple):
         for i, item in enumerate(value):
             if not _is_form_scalar(item):
-                raise ValueError(f"A multipart field's list holds text, numbers or booleans, got {_form_kind(item)} at [{i}]")
+                raise UnquotedRefusal(f"A multipart field's list holds text, numbers or booleans, got {_form_kind(item)} at [{i}]")
         return list(value)
-    raise ValueError(f"A multipart field is text, a number or a boolean, or a list of them, got {_form_kind(value)}")
+    raise UnquotedRefusal(f"A multipart field is text, a number or a boolean, or a list of them, got {_form_kind(value)}")
 
 
 _FORM_SCALAR_SCHEMA: dict[str, Any] = {"type": ["string", "number", "boolean"]}

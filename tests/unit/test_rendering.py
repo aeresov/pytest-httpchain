@@ -11,12 +11,14 @@ pinned in test_carrier.py.
 
 import warnings
 from collections import ChainMap
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Annotated, Any, get_args
 
 import pytest
-from pydantic import ValidationError
-from pydantic_core import PydanticCustomError
+from pydantic import AfterValidator, BaseModel, ValidationError
+from pydantic_core import PydanticCustomError, PydanticKnownError
 
 import pytest_httpchain.rendering as rendering_module
 from pytest_httpchain.errors import SaveError, StageExecutionError, VerificationError
@@ -29,11 +31,17 @@ from pytest_httpchain.models import (
     FilesBody,
     FileSpec,
     JMESPathSave,
+    ParallelConfig,
+    ParallelForeachConfig,
     ParallelRepeatConfig,
     RegexSave,
     Request,
     ResponseBody,
+    RetryConfig,
+    Save,
     SSLConfig,
+    SubstitutionsSave,
+    UnquotedRefusal,
     UserFunctionKwargs,
     UserFunctionName,
     UserFunctionsSave,
@@ -41,9 +49,15 @@ from pytest_httpchain.models import (
     Verify,
 )
 from pytest_httpchain.redaction import DEFAULT_REDACTION
-from pytest_httpchain.rendering import listed_expectations, render_declared, render_save, rendered_match
+from pytest_httpchain.rendering import _at, _replaced, listed_expectations, render_declared, render_save, rendered_match, verify_renderer
+from pytest_httpchain.response_steps import RenderFailure, _declared_values
+from pytest_httpchain.utils import path_segment
 from tests.unit.helpers import IntAsStr, Proxy
 from tests.unit.models.helpers import GRAPHQL_QUERY_TAG, OBJECT_TAG
+
+# What a failure says in place of a validator's own message, where that can
+# quote the value a template rendered.
+NOT_SHOWN = "Not valid (the check's own message is not shown, as it can quote the value)"
 
 
 class TestClientWiring:
@@ -280,9 +294,12 @@ class TestRenderedAwayFields:
         declared templates back in place."""
         with pytest.raises(StageExecutionError) as excinfo:
             render_declared(declared, context, path.split(".")[0])
-        refusal, report = str(excinfo.value).split("\n", 1)
+        refusal, *report = str(excinfo.value).split("\n")
         assert refusal == f"'{path}' was declared as " + "'{{ x }}' but rendered to None"
-        assert {line.split(".")[0] for line in report.splitlines()[1:] if not line.startswith(" ")} == {invalid}
+        if invalid == "status":
+            # A verify step's failure names the template of the other value too.
+            assert report.pop(0) == "'verify.status' was declared as '{{ u }}' but rendered to a value that is not valid there (int):"
+        assert {line.split(".")[0] for line in report[1:] if not line.startswith(" ")} == {invalid}
 
     @pytest.mark.parametrize(("value", "kind"), [(42, "int"), (1.5, "float")])
     @pytest.mark.parametrize(
@@ -333,7 +350,7 @@ class TestRenderedAwayFields:
                 {"q": "query A { a } query A { b }"},
                 [
                     f"body.graphql.graphql.query.{GRAPHQL_QUERY_TAG}",
-                    "  Value error, Invalid GraphQL query: There can be only one operation named 'A'. [type=value_error]",
+                    f"  {NOT_SHOWN} [type=value_error]",
                 ],
                 id="value-refusal",
             ),
@@ -452,13 +469,14 @@ class TestVerifyObjectsFromVars:
 class TestVerifyRenderedValueByValue:
     """A verify step renders one value at a time, a list item validated alone,
     at index 0: its errors are moved back to the item's place in the step
-    (`rendering._relocated`). The step's failures, one per value that fails,
+    (`rendering._refused`). The step's failures, one per value that fails,
     are pinned in test_carrier.py (TestVerifyRenderedValueByValue)."""
 
     def test_relocated_report_reads_as_pydantic_wrote_it(self):
         """Its own errors rebuilt with their context, link included; a custom
         one, whose template is gone, with its type and message. Without its
-        input, as `Verify` raised it: what a template rendered."""
+        input, as `Verify` raised it. Errors of the scenario's own text, as
+        here, keep their words."""
         custom = PydanticCustomError("custom_kind", "Custom {text}", {"text": "words"})
         error = ValidationError.from_exception_data(
             "Verify",
@@ -469,8 +487,9 @@ class TestVerifyRenderedValueByValue:
             ],
             hide_input=True,
         )
-        moved = rendering_module._relocated(error, rendering_module._relocation(("body", "matches", 0), ("body", "matches", 7)))
-        assert str(moved) == str(error).replace("body.matches.0", "body.matches.7")
+        declared = Verify.model_validate({"body": {"matches": ["a"]}})
+        message, moved = rendering_module._refused("verify", declared, {}, error, rendering_module._relocation(("body", "matches", 0), ("body", "matches", 7)))
+        assert message == str(moved) == str(error).replace("body.matches.0", "body.matches.7")
         assert [(e["type"], e["loc"], e["msg"]) for e in moved.errors()] == [
             ("value_error", ("body", "matches", 7), "Value error, Invalid regular expression"),
             ("custom_kind", ("body", "matches", 7, "x"), "Custom words"),
@@ -542,16 +561,61 @@ class TestRenderedSaveValue:
                 id="pattern-of-an-object",
             ),
             # The template is named, and the type of what it rendered, not of
-            # the value inside it that is refused.
+            # the value inside it that is refused, and the report's location
+            # ends at the template: past it are the keys of what it rendered.
             pytest.param(
                 RegexSave.model_validate({"regex": {"id": "{{ {'pattern': '(' + token} }}"}}),
                 [
                     """'save.regex.id' was declared as "{{ {'pattern': '(' + token} }}" but rendered to a value that is not valid there (dict):""",
                     "1 validation error for RegexSave",
-                    "regex.id.capture.pattern.function-after[validate_regex_pattern(), str]",
+                    "regex.id",
                     "  Value error, Invalid regular expression [type=value_error]",
                 ],
                 id="object-rendered-whole",
+            ),
+            pytest.param(
+                RegexSave.model_validate({"regex": {"id": "{{ {'pattern': 'a', token: 1} }}"}}),
+                [
+                    """'save.regex.id' was declared as "{{ {'pattern': 'a', token: 1} }}" but rendered to a value that is not valid there (dict):""",
+                    "1 validation error for RegexSave",
+                    "regex.id",
+                    "  Extra inputs are not permitted [type=extra_forbidden]",
+                ],
+                id="key-of-an-object-rendered-whole",
+            ),
+            # A validator's own message, where it can quote the value.
+            pytest.param(
+                UserFunctionsSave.model_validate({"user_functions": [{"name": "{{ token }}", "kwargs": {"a": 1}}]}),
+                [
+                    "'save.user_functions[0].name' was declared as '{{ token }}' but rendered to a value that is not valid there (str):",
+                    "3 validation errors for UserFunctionsSave",
+                    "user_functions.0.UserFunctionName.function-after[validate_function_import_name(), str]",
+                    "  Input should be a valid string [type=string_type]",
+                    "user_functions.0.UserFunctionName.function-after[validate_partial_template_str(), str]",
+                    "  Input should be a valid string [type=string_type]",
+                    "user_functions.0.UserFunctionKwargs.name.function-after[validate_function_import_name(), str]",
+                    f"  {NOT_SHOWN} [type=value_error]",
+                ],
+                id="function-name",
+            ),
+            pytest.param(
+                RegexSave.model_validate({"regex": {"id": {"pattern": "(a)", "all": "{{ token }}"}}}),
+                [
+                    "'save.regex.id.all' was declared as '{{ token }}' but rendered to a value that is not valid there (str):",
+                    "2 validation errors for RegexSave",
+                    "regex.id.capture.all.literal[True,False]",
+                    "  Input should be True or False [type=literal_error]",
+                    "regex.id.capture.all.function-after[validate_template_expression(), str]",
+                    f"  {NOT_SHOWN} [type=value_error]",
+                ],
+                id="text-where-only-a-template-is-taken",
+            ),
+            # A group the pattern does not have is refused of the entry, by a
+            # check of its own, which names no one template.
+            pytest.param(
+                RegexSave.model_validate({"regex": {"id": {"pattern": "(?P<id>a)", "group": "{{ token[:6] }}"}}}),
+                ["1 validation error for RegexSave", "regex.id.capture", f"  {NOT_SHOWN} [type=value_error]"],
+                id="group-the-pattern-lacks",
             ),
             # Each template once, whatever the number of its errors.
             pytest.param(
@@ -582,43 +646,212 @@ class TestRenderedSaveValue:
         ]
 
     @pytest.mark.parametrize(
-        "declared",
+        ("loc", "keys", "template", "read"),
         [
-            pytest.param(UserFunctionsSave.model_validate({"user_functions": ["{{ token }}"]}), id="function-name"),
-            pytest.param(UserFunctionsSave.model_validate({"user_functions": [{"name": "{{ token }}", "kwargs": {"a": 1}}]}), id="function-name-of-an-object"),
-            pytest.param(RegexSave.model_validate({"regex": {"id": {"pattern": "(?P<id>a)", "group": "{{ token }}"}}}), id="group"),
-            pytest.param(RegexSave.model_validate({"regex": {"id": {"pattern": "(a)", "all": "{{ token }}"}}}), id="all"),
+            pytest.param(("headers", "A", "str"), ("headers", "A"), "{{ a }}", 2, id="a-member-s-tag-after-it"),
+            pytest.param(("headers", "B", "a-tag", "matches", "x"), ("headers", "B", "matches"), "({{ b }}", 4, id="a-member-s-tag-before-it"),
+            pytest.param(("user_functions", 0, "UserFunctionName", "root"), ("user_functions", 0), "{{ f }}", 2, id="a-function-s-name"),
+            pytest.param(("user_functions", 3), ("user_functions",), None, 1, id="an-index-it-does-not-hold"),
+            pytest.param(("status", "k"), ("status",), None, 1, id="a-field-it-leaves-unset"),
+            pytest.param((), (), None, 0, id="the-step-itself"),
         ],
     )
-    def test_no_value_is_printed_as_the_input(self, declared):
-        """Pydantic's ``input_value`` is out of every value's report. A
-        validator whose own message quotes what it refuses still does: a
-        function's name, a group's, and what is no complete template."""
-        lines = self._failure(declared, {"token": "CANARY-9f8e7d"})
-        assert lines[0].endswith("but rendered to a value that is not valid there (str):")
-        assert [line for line in lines if "input_value" in line or "input_type" in line] == []
+    def test_an_error_s_location_is_read_as_far_as_the_step_declares_it(self, loc, keys, template, read):
+        declared = Verify.model_validate({"headers": {"A": "{{ a }}", "B": {"matches": "({{ b }}"}}, "user_functions": ["{{ f }}"]})
+        found, at, count = rendering_module._declared_at(declared, loc)
+        assert (found, at if isinstance(at, str) else None, count) == (keys, template, read)
 
-    def test_an_error_at_what_the_dump_does_not_hold_names_no_template(self):
-        """Only a field the step sets is dumped, and an error is located by
-        pydantic: one that leads where the dump holds nothing is reported
-        without a template, not by a KeyError in its place."""
-        declared = JMESPathSave.model_validate({"jmespath": {"id": "{{ a }}"}})
-        assert rendering_module._template_at(declared, {"jmespath": {"id": "x"}}, ("jmespath", "id")) == (("jmespath", "id"), "{{ a }}", "x")
-        assert rendering_module._template_at(declared, {"jmespath": {}}, ("jmespath", "id")) is None
-        assert rendering_module._template_at(declared, {"jmespath": None}, ("jmespath", "id")) is None
-        functions = UserFunctionsSave.model_validate({"user_functions": ["{{ a }}"]})
-        assert rendering_module._template_at(functions, {"user_functions": ["x"]}, ("user_functions", 3)) is None
 
-    def test_text_that_holds_nothing_to_render_is_no_template(self):
-        declared = JMESPathSave.model_validate({"jmespath": {"id": "a.b", "name": "{{ a }}"}})
-        assert rendering_module._template_at(declared, {"jmespath": {"id": "a.b", "name": "x"}}, ("jmespath", "id", "a-tag")) is None
+CANARY = "s3cret-CANARY"
 
-    def test_a_check_of_the_entry_whole_names_no_template(self):
-        """A group the rendered pattern does not have is refused of the
-        entry, by its own check: the report alone, its input out of it."""
-        lines = self._failure(RegexSave.model_validate({"regex": {"id": {"pattern": "{{ pattern }}", "group": 2}}}), {"pattern": "(a)"})
-        assert lines[:2] == ["1 validation error for RegexSave", "regex.id.capture"]
-        assert [line for line in lines if "input_value" in line] == []
+# What a template renders where something else is taken: text, text that is no
+# expression of any kind, a list and objects holding it, as a value and as a
+# key, and an object no JSON text holds, refused where any JSON value is taken.
+WRONG = [CANARY, f"({CANARY}[", [CANARY], {"k": CANARY}, {CANARY: 1}, {CANARY: {1}}, SimpleNamespace(k=CANARY)]
+
+_COMBINATIONS = {"combinations": [{"a": 1, "b": "x"}, {"a": 2, "b": "y"}], "ids": ["x", "y"]}
+_THRESHOLDS = {"min_success_ratio": 0.5, "max_mean_ms": 1, "max_p50_ms": 1, "max_p95_ms": 1, "max_p99_ms": 1, "min_rps": 1}
+_PARALLEL = {"max_concurrency": 1, "calls_per_sec": 1, "max_rate_limit_delay": 1, "collect_saves": True, "thresholds": _THRESHOLDS, "stats_as": "stats"}
+_TEXT_CHECKS = {"contains": "a", "not_contains": "b", "matches": "a", "not_matches": "b"}
+_MATCHER = {"eq": {"a": [1]}, "ne": {"a": [1]}, "gt": 1, "ge": 1, "lt": 1, "le": 1, **_TEXT_CHECKS, "type": "string", "length": 1}
+_FUNCTIONS = ["m:f", {"name": "m:f", "kwargs": {"a": {"b": [1]}}}]
+_FILE = {"content": "a", "filename": "f", "content_type": "text/plain"}
+
+# The blocks the guard renders, by the name their messages give them, as a
+# scenario writes them: between a block's rows, each field is set of each
+# model the block can hold (`test_the_blocks_set_every_field`).
+BLOCKS = [
+    ("save", JMESPathSave, {"description": "d", "jmespath": {"a": "b"}}),
+    ("save", RegexSave, {"description": "d", "regex": {"a": "b", "c": {"pattern": "(a)", "group": 1, "all": True}}}),
+    ("save", UserFunctionsSave, {"description": "d", "user_functions": _FUNCTIONS}),
+    (
+        "verify",
+        Verify,
+        {
+            "description": "d",
+            "status": [200, "2xx"],
+            "headers": {"A": "b", "C": _TEXT_CHECKS},
+            "jmespath": {"a": [1, {"b": 1}], "c": _MATCHER},
+            "expressions": ["{{ 1 }}"],
+            "user_functions": _FUNCTIONS,
+            "body": {"schema": {"type": "object", "properties": {"a": {"type": "string"}}}, **{check: [text] for check, text in _TEXT_CHECKS.items()}},
+        },
+    ),
+    ("parallel", ParallelRepeatConfig, {"repeat": 2, **_PARALLEL}),
+    ("parallel", ParallelForeachConfig, {"foreach": [{"individual": {"a": [1, {"b": 1}]}, "ids": ["x", "y"]}, _COMBINATIONS], **_PARALLEL}),
+    ("retry", RetryConfig, {"attempts": 2, "delay": 1, "backoff": 2, "max_delay": 3, "on": ["verify", "save"]}),
+    ("ssl", SSLConfig, {"verify": "ca.pem", "cert": ["c.pem", "k.pem"]}),
+    (
+        "client",
+        ClientConfig,
+        {
+            "base_url": "http://t/",
+            "headers": {"A": "b"},
+            "params": {"a": [1]},
+            "timeout": 1,
+            "follow_redirects": True,
+            "max_redirects": 1,
+            "proxy": "http://t/",
+            "http2": True,
+            "max_connections": 1,
+            "max_keepalive_connections": 1,
+        },
+    ),
+    *(
+        ("request", Request, {"url": "http://t/", "method": "POST", "params": {"a": [1]}, "headers": {"A": "b"}, "timeout": 1, "allow_redirects": True, "auth": auth, "body": body})
+        for auth, body in [
+            ({"basic": {"username": "u", "password": "p"}}, {"json": {"json": "a", "a": [1, {"b": 1}]}}),
+            ({"digest": {"username": "u", "password": "p"}}, {"xml": "<a/>"}),
+            ({"bearer": "t"}, {"form": {"a": [1]}}),
+            ("m:f", {"text": "a"}),
+            ({"name": "m:f", "kwargs": {"a": 1}}, {"base64": "YQ=="}),
+            (False, {"binary": "f.bin"}),
+            (False, {"bytes": "{{ b }}"}),
+            (False, {"msgpack": {"a": [1]}}),
+            (False, {"files": {"a": "f.bin", "b": ["f.bin", _FILE]}}),
+            (False, {"multipart": {"fields": {"a": "b", "c": [1, True]}, "files": {"a": {"path": "f.bin"}, "b": [{"base64": "YQ=="}]}}}),
+            (False, {"graphql": {"query": "query A($v: Int) { a(v: $v) } query B { b }", "variables": {"v": {"w": 1}}, "operation_name": "A"}}),
+        ]
+    ),
+]
+
+
+def _places(value: Any, at: tuple[str | int, ...] = ()) -> Iterator[tuple[str | int, ...]]:
+    """Each place in a block as a scenario writes it, its own first."""
+    yield at
+    for key, inner in value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ():
+        yield from _places(inner, (*at, key))
+
+
+def _models(annotation: Any) -> set[type[BaseModel]]:
+    """The models a value of the type ``annotation`` can hold, itself among them."""
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return {annotation}.union(*(_models(field.annotation) for field in annotation.model_fields.values()))
+    return set().union(*map(_models, get_args(annotation)))
+
+
+def _set_fields(value: Any) -> Iterator[tuple[type[BaseModel], str]]:
+    """Each field set of each model ``value`` holds."""
+    match value:
+        case BaseModel():
+            for name in value.model_fields_set:
+                yield type(value), name
+                yield from _set_fields(getattr(value, name))
+        case dict() | list() | tuple():
+            for inner in value.values() if isinstance(value, dict) else value:
+                yield from _set_fields(inner)
+
+
+class TestNothingRenderedIsShown:
+    """A failure never shows the value a template rendered: denied for every
+    error of pydantic's or a validator's at once (`rendering._refused`), not
+    by each validator's own wording, so that the rule holds for the next one
+    as well."""
+
+    @staticmethod
+    def _failures(where: str, declared: BaseModel, rendered: Any) -> list[BaseException]:
+        """What ``declared`` fails with where ``{{ canary }}`` renders ``rendered``."""
+        context = {"canary": rendered, "b": b"b"}
+        try:
+            if isinstance(declared, Verify):
+                values = verify_renderer(declared, context)(list(_declared_values(declared, http=True)))
+                return [value.error for value in values.values() if isinstance(value, RenderFailure)]
+            render_save(declared, context) if where == "save" else render_declared(declared, context, where)
+        except (StageExecutionError, ValidationError) as e:
+            return [e]
+        return []
+
+    @pytest.mark.parametrize(("where", "model", "block"), [pytest.param(*row, id=f"{row[0]}-{i}") for i, row in enumerate(BLOCKS)])
+    def test_whatever_a_template_renders_in_any_place(self, where, model, block):
+        """Each place of the block that takes a template, which renders each
+        wrong kind of value there, and where the block holds an object or a
+        list, that one with the wrong kind at each place within it."""
+        shown, unnamed, never_fails = set(), set(), set()
+        for at in list(_places(block))[1:]:
+            try:
+                declared = model.model_validate(_replaced(block, at, "{{ canary }}"))
+            except ValidationError:
+                continue  # takes no template
+            written = _at(block, at)
+            failures = [failure for inner in _places(written) for wrong in WRONG for failure in self._failures(where, declared, _replaced(written, inner, wrong))]
+            if not failures:
+                never_fails.add(at)
+            shown |= {(at, text) for failure in failures for text in (str(failure), str(failure.__cause__)) if CANARY in text}
+            line = f"'{where}{''.join(map(path_segment, at))}' was declared as '{{{{ canary }}}}' but rendered to a value that is not valid there ("
+            if not all(str(failure).startswith(line) for failure in failures):
+                unnamed.add(at)
+        assert shown == set()
+        if where not in ("client", "request"):
+            # The template is named, but where the check is of the object that
+            # holds it: a group the pattern has, as many ids as values, the
+            # same names in every combination.
+            assert unnamed <= {("regex", "c", "pattern"), ("foreach", 0, "individual", "a"), ("foreach", 1, "combinations")}
+        # What takes any value: a function's arguments, a parameter set's
+        # values, a query parameter's, a form field's, a body packed as it is,
+        # and an expression, whose value is the check's to judge.
+        takes_any = {"kwargs", "individual", "combinations", "params", "form", "msgpack", "expressions"}
+        assert {at for at in never_fails if takes_any.isdisjoint(at)} == set()
+
+    def test_the_blocks_set_every_field(self):
+        """So a field added to a model is swept once it is written above,
+        which this test asks for. A ``substitutions`` save is rendered entry
+        by entry, and never validated again."""
+        held = {field for _, model, block in BLOCKS for field in _set_fields(model.model_validate(block))}
+        takes = set().union(*map(_models, (Save, Verify, ParallelConfig, RetryConfig, SSLConfig, ClientConfig, Request))) - _models(SubstitutionsSave)
+        missing = {(model.__name__, name) for model in takes for name in model.model_fields} - {(model.__name__, name) for model, name in held}
+        assert missing == set()
+
+    @pytest.mark.parametrize(
+        ("refusal", "shown"),
+        [
+            pytest.param(lambda v: ValueError(f"{v} is no good"), NOT_SHOWN, id="ValueError"),
+            pytest.param(lambda v: AssertionError(f"{v} is no good"), NOT_SHOWN, id="AssertionError"),
+            pytest.param(lambda v: PydanticCustomError("custom_kind", "{v} is no good", {"v": v}), NOT_SHOWN, id="a-custom-error"),
+            pytest.param(lambda v: PydanticCustomError("custom_kind", f"{v} is no good"), NOT_SHOWN, id="a-custom-error-without-context"),
+            pytest.param(
+                lambda v: PydanticKnownError("union_tag_invalid", {"tag": v, "discriminator": "d()", "expected_tags": "'a'"}), NOT_SHOWN, id="one-of-pydantic-s-that-quotes"
+            ),
+            pytest.param(lambda v: PydanticKnownError("greater_than", {"gt": 1}), "Input should be greater than 1", id="one-of-pydantic-s-that-does-not"),
+            pytest.param(lambda v: UnquotedRefusal("The value is no good"), "Value error, The value is no good", id="a-validator-that-says-it-quotes-nothing"),
+        ],
+    )
+    def test_the_message_of_a_validator_yet_to_be_written(self, refusal, shown):
+        """Denied unless it says it quotes nothing (`UnquotedRefusal`), or is
+        pydantic's, written from the model alone."""
+
+        def check(v: str) -> str:
+            if "{{" not in v:
+                raise refusal(v)
+            return v
+
+        class Block(BaseModel):
+            setting: Annotated[str, AfterValidator(check)]
+
+        with pytest.raises(StageExecutionError) as excinfo:
+            render_declared(Block(setting="{{ canary }}"), {"canary": CANARY}, "retry")
+        first, _, place, message, *_ = str(excinfo.value).split("\n")
+        assert first == "'retry.setting' was declared as '{{ canary }}' but rendered to a value that is not valid there (str):"
+        assert (place, message.rpartition(" [type=")[0]) == ("setting", f"  {shown}")
 
 
 class TestEscapedBraces:
@@ -703,7 +936,7 @@ class TestListedExpectations:
         as and raised TypeError in the failure's place."""
         match = ConnectionExpect.model_validate({"match": {"token": "{{ t }}"}, "timeout": 1}).match
         with pytest.raises(VerificationError) as excinfo:
-            rendered_match(match, {"t": Proxy("s3cret")}, DEFAULT_REDACTION)
+            rendered_match(match, {"t": Proxy("s3cret")})
         assert "s3cret" not in str(excinfo.value)
 
     def test_a_refused_operand_whose_class_is_not_its_type_is_the_stage_s_failure(self):
@@ -712,7 +945,7 @@ class TestListedExpectations:
         redaction showing the refusal read it as the string it claims."""
         match = ConnectionExpect.model_validate({"match": {"token": {"matches": "{{ t }}"}}, "timeout": 1}).match
         with pytest.raises(VerificationError) as excinfo:
-            rendered_match(match, {"t": IntAsStr(4111)}, DEFAULT_REDACTION)
+            rendered_match(match, {"t": IntAsStr(4111)})
         assert "4111" not in str(excinfo.value)
 
     def test_operands_are_listed_in_the_matcher_s_order(self):

@@ -352,8 +352,9 @@ class TestRenderedAwayFields:
         ("save", "context", "message"),
         [
             pytest.param({"regex": {"v": "{{ p }}"}}, {"p": "("}, "Invalid regular expression", id="regex-pattern"),
-            pytest.param({"regex": {"v": {"pattern": "{{ p }}", "group": 2}}}, {"p": "(a)"}, r"regex '\(a\)' has no group 2", id="regex-group"),
-            pytest.param({"regex": {"v": {"pattern": "(a)", "group": "{{ g }}"}}}, {"g": "b"}, "has no group named 'b'", id="regex-group-name"),
+            # Its own message quotes the pattern, or the group a template rendered.
+            pytest.param({"regex": {"v": {"pattern": "{{ p }}", "group": 2}}}, {"p": "(a)"}, r"\nregex\.v\.capture\n  Not valid \(", id="regex-group"),
+            pytest.param({"regex": {"v": {"pattern": "(a)", "group": "{{ g }}"}}}, {"g": "b"}, r"\nregex\.v\.capture\n  Not valid \(", id="regex-group-name"),
             # The same for every save kind: it failed as a bare stage error.
             pytest.param({"jmespath": {"v": "{{ p }}"}}, {"p": "[bad"}, "Invalid JMESPath expression", id="jmespath-expression"),
         ],
@@ -514,7 +515,8 @@ class TestScenarioAuthRenderedWhole:
     @pytest.mark.parametrize(
         ("auth", "message"),
         [
-            pytest.param("{{ leaked }}", "1 validation error for auth\nbearer.bearer\n  Input should be a valid string [type=string_type]", id="refused-credential"),
+            # The location ends at the template: past it are the keys of what it rendered.
+            pytest.param("{{ leaked }}", "1 validation error for auth\n  Input should be a valid string [type=string_type]", id="refused-credential"),
             # As when declared: the message says where false belongs.
             pytest.param("{{ False }}", "1 validation error for auth\n  Value error, false turns the scenario's auth off for one stage", id="false"),
             # A token for {"bearer": ...} written as the whole auth: a string,
@@ -546,6 +548,95 @@ class _Locked(SystemExit):
 class _Refused(pytest.fail.Exception):  # ty: ignore[unsupported-base]
     def __init__(self, user, why):
         super().__init__(why)
+
+
+class TestRenderedSettingsAreNotShown:
+    """A value a template of a stage's ``parallel`` or ``retry``, or of the
+    scenario's ``ssl``, rendered that does not validate: the failure printed it
+    as pydantic's input, and text in a validator's message too, beside a
+    report that hides it in the response it was saved from. It names the
+    template and the type of what it rendered, as a response step's does.
+    Every place of the three is in test_rendering.py
+    (TestNothingRenderedIsShown)."""
+
+    TOKEN = "CANARY-9f8e7d"
+
+    @classmethod
+    def _check(cls, message: str, declared: str, kind: str, errors: str) -> None:
+        assert message.split("\n")[:2] == [f"{declared} but rendered to a value that is not valid there ({kind}):", errors]
+        assert [word for word in ("CANARY", "input_value", "input_type") if word in message] == []
+
+    @pytest.mark.parametrize(
+        ("settings", "declared", "kind", "errors"),
+        [
+            pytest.param(
+                {"parallel": {"repeat": "{{ token }}"}}, "'parallel.repeat' was declared as '{{ token }}'", "str", "2 validation errors for ParallelRepeatConfig", id="repeat"
+            ),
+            pytest.param(
+                {"parallel": {"foreach": [{"individual": {"item": "{{ {'k': token} }}"}}]}},
+                """'parallel.foreach[0].individual.item' was declared as "{{ {'k': token} }}\"""",
+                "dict",
+                "2 validation errors for ParallelForeachConfig",
+                id="foreach-individual",
+            ),
+            pytest.param(
+                {"parallel": {"foreach": [{"combinations": "{{ [token] }}"}]}},
+                "'parallel.foreach[0].combinations' was declared as '{{ [token] }}'",
+                "list",
+                "2 validation errors for ParallelForeachConfig",
+                id="foreach-combinations",
+            ),
+            # The tag pydantic puts before `ids` is the name of a field too.
+            pytest.param(
+                {"parallel": {"foreach": [{"individual": {"item": [1]}, "ids": ["{{ [token] }}"]}]}},
+                "'parallel.foreach[0].ids[0]' was declared as '{{ [token] }}'",
+                "list",
+                "1 validation error for ParallelForeachConfig",
+                id="foreach-ids",
+            ),
+            pytest.param(
+                {"parallel": {"repeat": 1, "thresholds": {"max_mean_ms": "{{ [token] }}"}}},
+                "'parallel.thresholds.max_mean_ms' was declared as '{{ [token] }}'",
+                "list",
+                "2 validation errors for ParallelRepeatConfig",
+                id="threshold",
+            ),
+            pytest.param({"retry": {"attempts": "{{ token }}"}}, "'retry.attempts' was declared as '{{ token }}'", "str", "2 validation errors for RetryConfig", id="attempts"),
+            pytest.param(
+                {"retry": {"attempts": 2, "delay": "{{ {'s': token} }}"}},
+                """'retry.delay' was declared as "{{ {'s': token} }}\"""",
+                "dict",
+                "2 validation errors for RetryConfig",
+                id="delay",
+            ),
+        ],
+    )
+    def test_of_a_stage(self, settings, declared, kind, errors):
+        stage = Stage.model_validate({"name": "s", "request": {"url": "http://mock/ok"}, **settings})
+        with _answered(global_context=ChainMap({"token": self.TOKEN})) as carrier, pytest.raises(pytest.fail.Exception) as failed:
+            carrier.execute_stage(stage, {})
+        self._check(failed.value.msg or "", declared, kind, errors)
+
+    @pytest.mark.parametrize(
+        ("ssl_config", "declared", "kind", "errors"),
+        [
+            pytest.param(
+                {"cert": "{{ ['c.pem', 'k.pem', token] }}"},
+                """'ssl.cert' was declared as "{{ ['c.pem', 'k.pem', token] }}\"""",
+                "list",
+                "3 validation errors for SSLConfig",
+                id="cert",
+            ),
+            pytest.param({"verify": "{{ {token: 1} }}"}, "'ssl.verify' was declared as '{{ {token: 1} }}'", "dict", "3 validation errors for SSLConfig", id="verify"),
+        ],
+    )
+    def test_of_the_scenario_s_ssl(self, ssl_config, declared, kind, errors):
+        cls = _make_carrier_subclass(scenario=Scenario.model_validate({"substitutions": [{"vars": {"token": self.TOKEN}}], "ssl": ssl_config}), _initialized=False)
+        with pytest.raises(StageExecutionError) as excinfo:
+            cls._ensure_initialized()
+        prefix = "Failed to initialize scenario: "
+        assert str(excinfo.value).startswith(prefix)
+        self._check(str(excinfo.value).removeprefix(prefix), declared, kind, errors)
 
 
 class TestScenarioAuthReadingFixtures:
@@ -1053,33 +1144,74 @@ class TestVerifyRenderedValueByValue:
                 "1 validation error for Verify",
                 id="body-pattern",
             ),
+            # Each refused by a validator whose own message quotes it.
+            pytest.param({"status": "{{ token }}"}, """'verify.status' was declared as '{{ token }}'""", "str", "5 validation errors for Verify", id="status"),
+            pytest.param(
+                {"jmespath": {"id": {"gt": "{{ token }}"}}}, """'verify.jmespath.id.gt' was declared as '{{ token }}'""", "str", "3 validation errors for Verify", id="number"
+            ),
+            pytest.param(
+                {"user_functions": ["{{ token }}"]}, """'verify.user_functions[0]' was declared as '{{ token }}'""", "str", "2 validation errors for Verify", id="function-name"
+            ),
+            pytest.param(
+                {"user_functions": ["{{ token[:6] }}"]},
+                """'verify.user_functions[0]' was declared as '{{ token[:6] }}'""",
+                "str",
+                "2 validation errors for Verify",
+                id="function-name-without-a-module",
+            ),
+            pytest.param(
+                {"body": {"schema": "https://127.0.0.1/s.json?access_token={{ token }}"}},
+                """'verify.body.schema' was declared as 'https://127.0.0.1/s.json?access_token={{ token }}'""",
+                "str",
+                "2 validation errors for Verify",
+                id="schema-reference",
+            ),
+            pytest.param(
+                {"body": {"schema": "user.json#{{ token }}"}},
+                """'verify.body.schema' was declared as 'user.json#{{ token }}'""",
+                "str",
+                "2 validation errors for Verify",
+                id="schema-pointer",
+            ),
+            pytest.param(
+                {"body": {"schema": "{{ {'type': token} }}"}},
+                """'verify.body.schema' was declared as "{{ {'type': token} }}\"""",
+                "dict",
+                "2 validation errors for Verify",
+                id="inline-schema",
+            ),
+            pytest.param(
+                {"headers": {"content-type": "{{ {token: 1} }}"}},
+                """'verify.headers.content-type' was declared as '{{ {token: 1} }}'""",
+                "dict",
+                "2 validation errors for Verify",
+                id="key-of-a-header-matcher-rendered-whole",
+            ),
         ],
     )
     def test_a_value_that_does_not_validate_is_not_shown(self, verify, declared, kind, errors):
         """A template of a verify step renders what the chain saved, a token
         as readily as a count, and a value that does not validate was printed
         as pydantic's input beside a report that hides it in the response:
-        the failure names the template and the type of what it rendered."""
+        the failure names the template and the type of what it rendered.
+        Nor is it in a validator's own message, whose place a sentence takes
+        where it can quote the value, or in the report's location, which held
+        the keys of an object a template rendered."""
         message = str(self._failure(verify, {"token": "CANARY-9f8e7d", "pattern": "(CANARY-9f8e7d"}))
         assert message.split("\n")[:2] == [f"{declared} but rendered to a value that is not valid there ({kind}):", errors]
         assert [word for word in ("CANARY", "input_value", "input_type") if word in message] == []
 
-    @pytest.mark.parametrize(
-        "verify",
-        [
-            pytest.param({"status": "{{ token }}"}, id="status"),
-            pytest.param({"jmespath": {"id": {"gt": "{{ token }}"}}}, id="number"),
-            pytest.param({"user_functions": ["{{ token }}"]}, id="function-name"),
-        ],
-    )
-    def test_no_value_is_printed_as_the_input(self, verify):
-        """Out of every value's report, the several errors of a union's
-        members included. A validator whose own message quotes what it
-        refuses still does: a function's name, and what is no complete
-        template."""
-        message = str(self._failure(verify, {"token": "CANARY-9f8e7d"}))
-        assert message.split("\n")[0].endswith("but rendered to a value that is not valid there (str):")
-        assert [word for word in ("input_value", "input_type") if word in message] == []
+    def test_each_template_has_its_line_where_one_rendered_to_none(self):
+        """Two operands of one header's matcher, one rendered to None and one
+        to no regular expression: the line of the second was missing, over a
+        report that says only where the value is."""
+        message = str(self._failure({"headers": {"content-type": {"contains": "{{ gone }}", "matches": "({{ token }}"}}}, {"gone": None, "token": "CANARY-9f8e7d"}))
+        assert message.split("\n")[:3] == [
+            "'verify.headers.content-type.contains' was declared as '{{ gone }}' but rendered to None",
+            "'verify.headers.content-type.matches' was declared as '({{ token }}' but rendered to a value that is not valid there (str):",
+            "2 validation errors for Verify",
+        ]
+        assert "CANARY" not in message
 
     @staticmethod
     def _spy_validation(monkeypatch) -> list:
@@ -1752,6 +1884,11 @@ class TestCollectSaves:
         cls = self._run({"foreach": [{"individual": {"n": [0, 1]}}], "collect_saves": "{{ keep_all }}"}, carrier=carrier)
         assert cls.global_context["ids"] == ids
 
+    _NOT_A_BOOL = (
+        r"^'parallel\.collect_saves' was declared as '\{{\{{ flag \}}\}}' but rendered to a value that is not valid there \({}\):\n"
+        r"\d+ validation errors for ParallelRepeatConfig\ncollect_saves\.literal\[True,False\]\n  Input should be True or False"
+    )
+
     @pytest.mark.parametrize(
         ("value", "message"),
         [
@@ -1761,9 +1898,9 @@ class TestCollectSaves:
             # with the template named, not pydantic's literal error.
             pytest.param(None, r"^'parallel\.collect_saves' was declared as '\{\{ flag \}\}' but rendered to None$", id="none"),
             # Text is no bool, even the text of one.
-            pytest.param("true", r"(?s)^\d+ validation errors for ParallelRepeatConfig\ncollect_saves\.literal\[True,False\]\n  Input should be True or False", id="text"),
+            pytest.param("true", _NOT_A_BOOL.format("str"), id="text"),
             # Only 1 and 0 of the numbers count as a bool.
-            pytest.param(2, r"(?s)^\d+ validation errors for ParallelRepeatConfig\ncollect_saves\.literal\[True,False\]\n  Input should be True or False", id="other-number"),
+            pytest.param(2, _NOT_A_BOOL.format("int"), id="other-number"),
         ],
     )
     def test_unusable_value_fails_before_any_request(self, value, message):
@@ -4855,20 +4992,20 @@ class TestConnectionStages:
         snapshot = kept[0][0]
         assert (snapshot.full, snapshot.debug_info, snapshot.result) == (True, "buffer: 00ff", "taken")
 
-    def test_a_match_that_does_not_validate_once_rendered_hides_a_listed_keys_operand(self):
-        """The validation error quotes the operand a template rendered: on a
-        listed key that is the secret itself."""
+    @pytest.mark.parametrize("expression", ["user.token", "n"])
+    def test_a_match_that_does_not_validate_once_rendered_shows_no_operand(self, expression):
+        """The validator's message quoted the operand a template rendered: on
+        a listed key that is the secret itself, and on any other it can be."""
         from tests.unit import connections_test_helpers as helpers
 
         helpers.peer("carrier")
         carrier, scenario = self._carrier(
-            [{"name": "bad", "connection": {"name": "dev", "send": {"op": "x"}, "expect": {"match": {"user.token": {"gt": "{{ secret }}"}}, "timeout": 1}}}],
+            [{"name": "bad", "connection": {"name": "dev", "send": {"op": "x"}, "expect": {"match": {expression: {"gt": "{{ secret }}"}}, "timeout": 1}}}],
             substitutions=[{"vars": {"secret": "s3cret-VALUE"}}],
         )
         [failed] = self._run(carrier, scenario)
-        assert failed.startswith("failed: ")
+        assert failed.startswith("failed: 3 validation errors for match\n")
         assert "s3cret-VALUE" not in failed
-        assert "[REDACTED]" in failed
 
     @pytest.mark.parametrize(
         ("match", "reply"),
@@ -5443,7 +5580,7 @@ class TestConnectionStages:
         """A template-looking rendered operand passes model validation, then
         raises while matching: that error needs the same redaction as misses."""
         match = Verify.model_validate({"jmespath": {"user.token": {key: "{{ secret }}"}}}).jmespath
-        rendered = rendering_module.rendered_match(match, {"secret": secret}, redaction)
+        rendered = rendering_module.rendered_match(match, {"secret": secret})
         listed = rendering_module.listed_expectations(rendered, redaction)
 
         with pytest.raises(VerificationError, match=problem) as caught:
@@ -5481,7 +5618,7 @@ class TestConnectionStages:
         listed key, which the Connection Exchange section shows as
         ``[REDACTED]`` right under the reason. The reason says no place."""
         match = Verify.model_validate({"jmespath": {"@": {"eq": expected}}}).jmespath
-        rendered = rendering_module.rendered_match(match, {}, DEFAULT_REDACTION)
+        rendered = rendering_module.rendered_match(match, {})
         found = carrier_module._message_miss(match, rendered, DEFAULT_REDACTION, rendering_module.listed_expectations(rendered, DEFAULT_REDACTION), message)
         assert found is not None
         assert "CANARY" not in found.reason

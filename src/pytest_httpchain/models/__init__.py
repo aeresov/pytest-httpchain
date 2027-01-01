@@ -18,6 +18,7 @@ Key models:
 
 from pytest_httpchain.models.entities import (
     RETRY_ON,
+    TOLD_BY_A_KEY,
     Auth,
     AuthCredentials,
     Base64Body,
@@ -93,6 +94,7 @@ from pytest_httpchain.models.entities import (
 from pytest_httpchain.models.types import (
     JSON_TYPE_NAMES,
     SchemaFileRef,
+    UnquotedRefusal,
     VarsNamespace,
     check_json_schema,
     is_relative_url,
@@ -117,6 +119,7 @@ __all__ = [
     "ParallelRepeatConfig",
     "ParallelThresholds",
     "RETRY_ON",
+    "TOLD_BY_A_KEY",
     "RetryConfig",
     "RetryOn",
     "Parameters",
@@ -172,6 +175,7 @@ __all__ = [
     "ClientConfig",
     "JSON_TYPE_NAMES",
     "SchemaFileRef",
+    "UnquotedRefusal",
     "VarsNamespace",
     "check_json_schema",
     "is_relative_url",

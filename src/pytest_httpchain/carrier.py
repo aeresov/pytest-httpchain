@@ -2650,7 +2650,7 @@ class Carrier:
         assert expect is not None, "only a step that expects waits"
         context = connection_step_context(iter_context, connection_bindings(**{name: bound[name] for name in (SENT_NAME,) if name in bound}))
         timeout = setting_number("connection.expect.timeout", walk(expect.timeout, context) if isinstance(expect.timeout, str) else expect.timeout)
-        rendered = rendered_match(expect.match, context, cls.redaction) if isinstance(expect.match, dict) else None
+        rendered = rendered_match(expect.match, context) if isinstance(expect.match, dict) else None
         mode = "closed" if expect.closed else "absent" if expect.absent else "message"
         record.match, record.timeout, record.mode = expect.match, timeout, mode
         predicate = functools.partial(_message_miss, expect.match, rendered, cls.redaction, listed_expectations(rendered, cls.redaction)) if expect.match is not None else None
