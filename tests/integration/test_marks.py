@@ -71,9 +71,10 @@ def test_skips_are_reported_in_their_scenario_file(pytester, run_scenario):
     other = write_scenario(pytester.path, broken, "test_other.http.json")
     result = run_scenario(broken, args=("-rs", "--junitxml=report.xml"))
     result.assert_outcomes(failed=2, skipped=4)
-    result.stdout.fnmatch_lines(["SKIPPED [[]2[]] test_inline.http.json:1: Flow aborted", "SKIPPED [[]2[]] test_other.http.json:1: Flow aborted"])
+    reason = "Flow aborted: the earlier stage 'fails' failed"
+    result.stdout.fnmatch_lines([f"SKIPPED [[]2[]] test_inline.http.json:1: {reason}", f"SKIPPED [[]2[]] test_other.http.json:1: {reason}"])
     skipped = [skip.text for skip in ElementTree.parse(pytester.path / "report.xml").iter("skipped")]
-    assert skipped == [f"{path}:1: Flow aborted" for path in (other.with_name("test_inline.http.json"), other) for _ in range(2)]
+    assert skipped == [f"{path}:1: {reason}" for path in (other.with_name("test_inline.http.json"), other) for _ in range(2)]
 
 
 def test_always_run_template_error(run_scenario):
