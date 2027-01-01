@@ -212,18 +212,38 @@ class TestCallsNumberedByPosition:
         result.stdout.fnmatch_lines(["test_sizes.http.json::sizes::test 0 - login", "test_sizes.http.json::sizes::test 1 - create?s?", *self.REFUSED])
         result.assert_outcomes(errors=1)
 
-    @pytest.mark.parametrize(("scope", "errors"), [("class", 1), ("function", 0)])
-    def test_a_call_made_after_the_hooks_have_run_fails_a_scenario_run_once_per_value(self, pytester, scope, errors):
-        """A wrapper around every ``pytest_generate_tests``, the plugin's
-        too, that parametrizes once they have returned: its calls are not
-        among those read. Where they split the scenario into runs, its
-        collection fails and says so; where they repeat a stage in place, as
-        its own ``parametrize`` does, nothing hangs on them."""
+    @pytest.mark.parametrize(
+        ("hookimpl", "scope", "collected"),
+        [
+            # Inside the plugin's hook, which is tryfirst: its calls are read, and each region is a run.
+            pytest.param(
+                "wrapper=True",
+                "class",
+                ["login[eu]", "create[s-eu]", "create[l-eu]", "read[eu]", "login[us]", "create[s-us]", "create[l-us]", "read[us]"],
+                id="inside-the-plugin-s",
+            ),
+            # Around it: they split the scenario into runs, and none was read.
+            pytest.param("wrapper=True, tryfirst=True", "class", None, id="around-it-for-the-class"),
+            # Around it, repeating each stage in place as its own ``parametrize`` does: nothing hangs on them.
+            pytest.param(
+                "wrapper=True, tryfirst=True",
+                "function",
+                ["login[eu]", "login[us]", "create[s-eu]", "create[s-us]", "create[l-eu]", "create[l-us]", "read[eu]", "read[us]"],
+                id="around-it-for-the-function",
+            ),
+        ],
+    )
+    def test_a_call_made_once_the_other_hooks_have_returned(self, pytester, hookimpl, scope, collected):
+        """A wrapper around ``pytest_generate_tests`` that parametrizes after
+        its ``yield``. A call that is not among those read, of a parameter
+        above function scope, fails the scenario's collection, which says
+        so: pytest's index was all there was for it, and ``create[l-eu]`` a
+        chain of its own."""
         pytester.makeconftest(
             f"""
             import pytest
 
-            @pytest.hookimpl(wrapper=True, tryfirst=True)
+            @pytest.hookimpl({hookimpl})
             def pytest_generate_tests(metafunc):
                 result = yield
                 metafunc.parametrize("region", ["eu", "us"], scope="{scope}")
@@ -232,11 +252,12 @@ class TestCallsNumberedByPosition:
         )
         pytester.path.joinpath("test_orders.http.json").write_text(json.dumps(_regions("['eu', 'us']") | {"marks": []}))
         result = pytester.runpytest("--collect-only", "-q")
-        result.assert_outcomes(errors=errors)
-        if errors:
+        if collected is None:
+            result.assert_outcomes(errors=1)
             result.stdout.fnmatch_lines(self.REFUSED)
         else:
-            result.stdout.fnmatch_lines(["test_orders.http.json::orders::test 0 - login?eu?", "8 tests collected*"])
+            result.assert_outcomes()
+            assert re.findall(r"^test_orders\.http\.json::orders::test \d - (.+)$", result.stdout.str(), re.MULTILINE) == collected
 
     def test_a_python_test_s_calls_are_not_read(self, pytester):
         """Those of a test class beside the scenarios are pytest's alone:

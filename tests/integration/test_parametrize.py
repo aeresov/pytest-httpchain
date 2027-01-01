@@ -125,9 +125,8 @@ def test_a_stage_picked_for_one_value_gets_every_instance_before_it(run_scenario
 
 STAGES = ("login", "create", "read")
 
-# Which of `STAGES` have a ``parametrize`` of their own (a, b), by file name:
-# none, a middle one, and two of them, the first and the last.
-PLACEMENTS = {"none": (), "middle": (1,), "two": (0, 2)}
+# Which of `STAGES` have a ``parametrize`` of their own (a, b), by file name.
+PLACEMENTS = {"none": (), "first": (0,), "middle": (1,), "last": (2,), "two": (0, 2)}
 
 
 def _chain(region: str, repeated: tuple[int, ...] = (1,), *, marks: tuple[str, ...] = (), fixtures: tuple[str, ...] = ("region",), **stage_fields: dict) -> dict:
@@ -268,6 +267,25 @@ def test_a_failure_in_one_run_of_a_value_listed_twice_leaves_the_other_run_alone
     result = run_scenario(scenario, args="-v")
     one_run = ["login[{}] PASSED", "create[a-{}] FAILED", "create[b-{}] SKIPPED", "read[{}] SKIPPED", "cleanup[{}] PASSED"]
     assert outcomes(result) == [stage.format(region) for region in ("e0", "e1") for stage in one_run]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("dist", ["loadgroup", "loadscope"])
+def test_the_runs_of_a_value_listed_twice_stay_whole_under_xdist(pytester, dist):
+    """Each scenario on one worker, and its two runs one after the other
+    there. Every worker collects for itself, and tells a parameter set by
+    where it stands in its ``parametrize``, which is the same in each."""
+    pytester.copy_example("conftest.py")
+    scenarios = ("first", "second", "third")
+    for name in scenarios:
+        write_scenario(pytester.path, _chain("region", marks=(_mark("['e', 'e']"),)), f"test_{name}.http.json")
+    result = pytester.runpytest_subprocess("-n", "2", "--dist", dist, "-v")
+    result.assert_outcomes(passed=24)
+    ran = re.findall(r"^\[(gw\d+)\] \[ *\d+%\] PASSED test_(\w+)\.http\.json::\w+::test \d - (\w+\[[\w-]+\])", result.stdout.str(), re.MULTILINE)
+    one_run = ["login[{}]", "create[a-{}]", "create[b-{}]", "read[{}]"]
+    for name in scenarios:
+        assert len({worker for worker, scenario, _ in ran if scenario == name}) == 1
+        assert [stage for _, scenario, stage in ran if scenario == name] == [stage.format(region) for region in ("e0", "e1") for stage in one_run]
 
 
 def test_a_value_listed_twice_on_some_stages_draws_the_warning(run_scenario):

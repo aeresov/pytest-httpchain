@@ -156,6 +156,8 @@ The scenario's `client` and `auth` can read the parameter, as they read a
 [fixture](../usage/shared-login.md#login-in-python). A stage may have a
 `parametrize` of its own as well, which repeats it within each run:
 `create[s-acme]`, `create[l-acme]`, `read[acme]`, then the same for `globex`.
+A value listed twice is two runs: `['acme', 'acme']` runs `create[acme0]`,
+`read[acme0]`, then `create[acme1]`, `read[acme1]`.
 
 Both parts are needed:
 
