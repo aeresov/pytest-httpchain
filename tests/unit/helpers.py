@@ -70,6 +70,21 @@ def on_bounded_stack[T](fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
     return future.result()
 
 
+class RecordingLayer(dict):
+    """A layer of a ChainMap context that notes on ``missed`` each name it is
+    asked for and does not hold. A name resolved through the chain asks every
+    layer above the one that holds it; a layer copied whole is asked for
+    nothing it lacks."""
+
+    def __init__(self, missed: list[str], /, **names: Any) -> None:
+        super().__init__(names)
+        self.missed = missed
+
+    def __missing__(self, key: str) -> Any:
+        self.missed.append(key)
+        raise KeyError(key)
+
+
 class _StrictMarkersConfig:
     """What `pytest.mark` reads of a session's config, for a session run with
     strict markers that registers pytest's own marks only: pytest 9.0 and 9.1

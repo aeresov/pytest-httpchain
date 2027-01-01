@@ -30,7 +30,7 @@ import pytest
 from pytest_httpchain.errors import INTERRUPTS as INTERRUPTS
 from pytest_httpchain.errors import StageExecutionError
 from pytest_httpchain.models import FunctionsSubstitution, Substitution, VarsSubstitution
-from pytest_httpchain.templates import needs_rendering, walk, walker
+from pytest_httpchain.templates import flattened, needs_rendering, walk, walker
 from pytest_httpchain.userfunc import call_target, wrap_function
 
 logger = logging.getLogger(__name__)
@@ -212,6 +212,8 @@ def process_substitutions(
     for step in substitutions:
         # Flattened per step, deliberately: a snapshot taken before the step
         # seeds anything, which keeps a step's own names out of its own scope.
+        # Layer by layer (`flattened`): copied as a mapping, a ChainMap context
+        # resolves every name through its layers.
         # A vars step renders through one `walker()` over it, built at the first
         # value that holds a template or an escape (so `result` may already hold
         # the step's earlier names by then), and pays the evaluator's pass over
@@ -219,7 +221,7 @@ def process_substitutions(
         # nothing to render skip the walk entirely and are stored as they are:
         # the scenario model's own objects, not copies, as such namespace values
         # already were.
-        current_context = {**(context or {}), **result}
+        current_context = {**flattened(context or {}), **result}
         match step:
             case FunctionsSubstitution():
                 for alias, func_def in step.functions.items():

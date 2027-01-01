@@ -1,3 +1,5 @@
+from collections import ChainMap
+
 import httpx
 import pytest
 
@@ -6,7 +8,7 @@ from pytest_httpchain.errors import StageExecutionError
 from pytest_httpchain.models import FunctionsSubstitution, UserFunctionKwargs, UserFunctionName, VarsNamespace, VarsSubstitution
 from pytest_httpchain.templates import TemplatesError
 from pytest_httpchain.utils import describe_exception, exception_text, make_marker, parse_marker, path_segment, process_substitutions, request_content, xdist_group_names
-from tests.unit.helpers import strict_markers
+from tests.unit.helpers import RecordingLayer, strict_markers
 
 # The functions these tests import live in a module of their own; see its
 # docstring for why they are not defined here.
@@ -51,6 +53,23 @@ class TestProcessSubstitutions:
 
         assert type(result) is dict
         assert result == {"name": "inner", "echo": "inner", "passthrough": "kept"}
+
+    def test_layered_context_is_read_layer_by_layer(self):
+        """The runtime's context is a ChainMap of a layer per passed stage.
+        Each step's snapshot of it takes the layers as they are, the first to
+        hold a name winning: copied as a mapping, every name was looked up in
+        each layer above the one holding it, once per step."""
+        missed: list[str] = []
+        context = ChainMap(RecordingLayer(missed, name="top"), ChainMap(RecordingLayer(missed, name="shadowed", other="kept"), RecordingLayer(missed, base=1)))
+        substitutions = [
+            VarsSubstitution(vars={"echo": "{{ name }}"}),
+            FunctionsSubstitution(functions={"add": UserFunctionName("{{ module }}:add_numbers")}),
+            VarsSubstitution(vars={"seen": "{{ [echo, other, base] }}"}),
+        ]
+        result = process_substitutions(substitutions, ChainMap({"module": HELPERS}, context))
+
+        assert (result["echo"], result["seen"], result["add"](1, 2)) == ("top", ["top", "kept", 1], 3)
+        assert missed == []
 
     def test_step_does_not_see_its_own_names(self):
         """A step sees PRIOR steps only — the boundary `scoping` validates

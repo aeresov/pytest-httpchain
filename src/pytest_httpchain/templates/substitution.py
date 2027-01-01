@@ -1,6 +1,7 @@
 import ast
 import inspect
 import os
+from collections import ChainMap
 from collections.abc import Callable, Mapping
 from types import MethodType, SimpleNamespace
 from typing import Any, override
@@ -325,6 +326,26 @@ def parse_expression(expr: str) -> ast.expr:
     return expression
 
 
+def flattened(context: Mapping[str, Any]) -> Mapping[str, Any]:
+    """A ChainMap ``context`` as one plain dict: the names it iterates, in
+    that order, each with the value of the first layer that holds it. Any
+    other mapping is handed back as it is.
+
+    The runtime context is a ChainMap that gains a layer per passed stage,
+    another ChainMap among its layers. Read as a mapping (``items()``,
+    ``{**context}``) it resolves every name through the chain, asking each
+    layer above the one that holds it: names times layers. Here each layer is
+    read once, the last first, as the chain iterates them: a name keeps its
+    place from the deepest layer holding it, and takes the value of the first.
+    """
+    if not isinstance(context, ChainMap):
+        return context
+    flat: dict[str, Any] = {}
+    for layer in reversed(context.maps):
+        flat.update(flattened(layer))
+    return flat
+
+
 def _build_evaluator(context: Mapping[str, Any]) -> _Evaluator:
     """Build one evaluator for a ``walker()``, which every ``walk()`` binds.
 
@@ -332,18 +353,18 @@ def _build_evaluator(context: Mapping[str, Any]) -> _Evaluator:
     derive purely from ``context``, so each walker builds its own — which also
     keeps parallel iterations sharing nothing, as long as none shares a walker.
     """
-    # One traversal, not three. ``context`` is a ChainMap that gains a layer per
-    # stage and per save step, so every pass over it resolves each name through
-    # the whole chain — and a stage repeats this once per iteration. Iterating
-    # ``items()`` keeps first-layer-wins (it resolves each key through the chain,
-    # so a name is classified by the value that actually wins) while filling all
-    # three maps at once.
+    # One traversal, not three, and of the context flattened. ``context`` is a
+    # ChainMap that gains a layer per stage and per save step, so every pass
+    # over it resolves each name through the whole chain — and a stage repeats
+    # this once per iteration. `flattened` reads each layer once and keeps
+    # first-layer-wins (a name is classified by the value that actually wins),
+    # and its ``items()`` fill all three maps at once.
     # simpleeval keeps callables and data in separate maps; exists()/get() must
     # see the whole context, callables included, so they get a full copy.
     callables: dict[str, Any] = {}
     names: dict[str, Any] = {}
     context_dict: dict[str, Any] = {}
-    for key, value in context.items():
+    for key, value in flattened(context).items():
         context_dict[key] = value
         if callable(value):
             callables[key] = value
