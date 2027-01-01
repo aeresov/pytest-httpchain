@@ -2,8 +2,10 @@
 scenario (`scenario_hooks`)."""
 
 import inspect
+import json
 import logging
 import sys
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -425,3 +427,31 @@ def test_collect_file_matches(suffix, filename, expected_name):
 )
 def test_collect_file_ignores(suffix, filename):
     assert pytest_collect_file(Path("/some/path") / filename, _collect_parent(suffix)) is None
+
+
+def test_a_warning_on_a_scenario_s_file_is_in_the_scenario_file(pytester):
+    """A module-scoped fixture's ``request.node.warn`` is raised on the
+    scenario's file (`JsonModule.warn`). pytest raises it where the node's
+    Python object is, and the file's is a stand-in module, in no file, so
+    the warnings summary listed it under ``:0``. It is raised in the
+    scenario file, by its whole path as for a Python test's module, on no
+    line of it; and with a filter that makes it an error, the report ends on
+    the line that raised it. What is no warning, pytest still refuses. The
+    scenario's class does the same (`scenario_hooks.JsonClass.warn`, pinned
+    in test_scenario_hooks.py)."""
+    path = pytester.path / "test_orders.http.json"
+    path.write_text(json.dumps({"stages": [{"name": "login", "request": {"url": "https://x.test/login"}, "response": [{"verify": {"status": 200}}]}]}))
+    items, _ = pytester.inline_genitems()
+    node = items[0].getparent(pytest.Module)
+    assert node is not None
+    with pytest.warns(UserWarning, match="recorded twice") as caught:
+        node.warn(UserWarning("recorded twice"))
+    assert [(warning.filename, warning.lineno) for warning in caught] == [(str(path), 0)]
+    with pytest.raises(ValueError, match="warning must be an instance of Warning"):
+        node.warn("recorded twice")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(UserWarning, match="recorded twice") as raised:
+            node.warn(UserWarning("recorded twice"))
+    assert [entry.name for entry in raised.traceback.filter(raised)] == ["test_a_warning_on_a_scenario_s_file_is_in_the_scenario_file"]

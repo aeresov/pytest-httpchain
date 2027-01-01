@@ -103,20 +103,18 @@ def test_a_warning_on_a_stage_is_on_no_line_of_its_scenario_file(pytester):
     assert [entry.name for entry in raised.traceback.filter(raised)] == ["test_a_warning_on_a_stage_is_on_no_line_of_its_scenario_file"]
 
 
-@pytest.mark.parametrize("node_type", [pytest.Class, pytest.Module], ids=["class", "file"])
-def test_a_warning_on_a_scenario_s_class_or_file_is_in_the_scenario_file(pytester, node_type):
-    """A class- or module-scoped fixture's ``request.node.warn`` is raised on
-    the scenario's class or on its file. pytest raises it where the node's
-    Python object is: for the class the plugin's factory.py, which makes
-    every scenario's, and for the file nowhere, its module being a stand-in,
-    so the warnings summary listed it under ``:0``. It is raised in the
-    scenario file, by its whole path as for a Python test's class or module,
-    on no line of it; and with a filter that makes it an error, the report
-    ends on the line that raised it."""
+def test_a_warning_on_a_scenario_s_class_is_in_the_scenario_file(pytester):
+    """A class-scoped fixture's ``request.node.warn`` is raised on the
+    scenario's class. pytest raises it where the node's Python object is:
+    for the class the plugin's factory.py, which makes every scenario's. It
+    is raised in the scenario file, by its whole path as for a Python test's
+    class, on no line of it; and with a filter that makes it an error, the
+    report ends on the line that raised it. The file's node does the same
+    (`plugin.JsonModule.warn`, pinned in test_plugin.py)."""
     path = pytester.path / "test_orders.http.json"
     path.write_text(json.dumps({"stages": [{"name": "login", "request": {"url": "https://x.test/login"}, "response": [{"verify": {"status": 200}}]}]}))
     items, _ = pytester.inline_genitems()
-    node = items[0].getparent(node_type)
+    node = items[0].getparent(pytest.Class)
     assert node is not None
     with pytest.warns(UserWarning, match="recorded twice") as caught:
         node.warn(UserWarning("recorded twice"))
@@ -128,7 +126,7 @@ def test_a_warning_on_a_scenario_s_class_or_file_is_in_the_scenario_file(pyteste
         warnings.simplefilter("error")
         with pytest.raises(UserWarning, match="recorded twice") as raised:
             node.warn(UserWarning("recorded twice"))
-    assert [entry.name for entry in raised.traceback.filter(raised)] == ["test_a_warning_on_a_scenario_s_class_or_file_is_in_the_scenario_file"]
+    assert [entry.name for entry in raised.traceback.filter(raised)] == ["test_a_warning_on_a_scenario_s_class_is_in_the_scenario_file"]
 
 
 class TestFixtureScopes:
