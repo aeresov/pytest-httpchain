@@ -1357,3 +1357,26 @@ def test_additional_properties_that_allows_none_names_them_all_in_one_violation(
     with pytest.raises(jsonschema.ValidationError) as failure:
         _inline({"additionalProperties": False}, None).validate({"b": 1, "a": 2})
     assert failure.value.message == "Additional properties are not allowed ('a', 'b' were unexpected)"
+
+
+@pytest.mark.parametrize("keyword", ["additionalProperties", "patternProperties"])
+@pytest.mark.parametrize("refused_first", [True, False])
+def test_additional_properties_validates_a_member_when_its_turn_comes(tmp_path, keyword, refused_first):
+    """As ``patternProperties`` does: a member that is refused is the
+    violation though the schema of one after it cannot be reached, and the
+    reference is the failure where its member comes first. All the members
+    were validated before the first violation was told, so the later
+    member's reference failed the stage in either order."""
+    each = {"if": {"type": "object"}, "then": {"$ref": "missing.json"}, "else": {"type": "integer"}}
+    schema = _inline({keyword: each if keyword == "additionalProperties" else {"": each}}, tmp_path, tmp_path)
+    if refused_first:
+        with pytest.raises(jsonschema.ValidationError) as failure:
+            schema.validate({"a": "x", "b": {}})
+        assert (list(failure.value.absolute_path), failure.value.message) == (["a"], "'x' is not of type 'integer'")
+    else:
+        assert _unresolved(schema, {"b": {}, "a": "x"}) == (f"$ref 'missing.json' names {tmp_path / 'missing.json'}, which does not exist", True)
+
+
+def test_additional_properties_of_what_is_no_object_is_not_asked():
+    """The keyword is an object's: a list's elements are no members."""
+    _inline({"additionalProperties": {"type": "integer"}}, None).validate(["x", "y"])

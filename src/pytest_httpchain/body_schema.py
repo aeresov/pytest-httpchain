@@ -858,18 +858,19 @@ def _in_the_body_order(additional: Any, validator: Any, value: Any, instance: An
     (Python seeds the hash of text anew), and a stage reports the first
     violation: of several members that failed, each run named another.
 
-    The violations of one member stay in jsonschema's order, and each is one
-    that could have come first before. All of the keyword's are taken before
-    the first is given, where jsonschema stopped at it: what it costs a body
-    that fails, which a body that passes is walked through anyway."""
-    errors = list(additional(validator, value, instance, schema))
-    if len(errors) > 1:
-        # Each is of a member, whose name its path starts with
-        # (`validator.descend`); the one violation of a schema that allows
-        # none has no path, and is alone.
-        place = {name: at for at, name in enumerate(instance)}
-        errors.sort(key=lambda error: place.get(error.path[0], len(place)) if error.path else len(place))
-    yield from errors
+    So jsonschema's keyword is asked of one member at a time, each an object
+    of its own: which members it is held to it tells from a name and the
+    schema alone. A member is validated when its turn comes, as under
+    ``properties`` and ``patternProperties``, and none after the one a stage
+    reports. What it costs is a call of the keyword for each member.
+
+    Where the keyword is no schema but ``false``, its one violation lists
+    every name, sorted, and it is asked of the whole object as before."""
+    if validator.is_type(value, "object") and validator.is_type(instance, "object"):
+        for name in instance:
+            yield from additional(validator, value, {name: instance[name]}, schema)
+    else:
+        yield from additional(validator, value, instance, schema)
 
 
 # The dialects in which a `$ref` stands alone, its sibling keywords ignored,
