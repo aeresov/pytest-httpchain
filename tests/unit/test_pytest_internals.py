@@ -122,6 +122,8 @@ def test_config_known_args_namespace(pytester):
         (("--full-trace",), "fulltrace", True),
         (("--xfail-tb",), "xfail_tb", True),
         (("--lf",), "lf", True),
+        (("--sw",), "stepwise", True),
+        (("--sw-skip",), "stepwise_skip", True),
         (("-k", "read"), "keyword", "read"),
         (("-m", "not slow"), "markexpr", "not slow"),
         (("--deselect", "a.py::test_a"), "deselect", ["a.py::test_a"]),

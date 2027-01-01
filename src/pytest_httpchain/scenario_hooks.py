@@ -162,14 +162,28 @@ def _place_in_scenario_file(item: pytest.Item) -> None:
     loader keeps no positions: 0, which pytest's own example of a non-Python
     test reports. The name, which heads a failure, stays the one pytest made.
 
-    Set on the item, as pytest makes a class's items itself, of its own class.
+    A warning raised on the item (``item.warn``: pytest's ``record_property``
+    under ``--junitxml``, a fixture's ``request.node.warn``) pytest puts on
+    the line after the item's, taken for a real one, and its warnings summary
+    quotes that line of the file. So it is raised here, in the file as pytest
+    names it and on no line of it, as a scenario's validation warnings are
+    (`collect_scenario`): the first line may be the whole file.
+
+    Both set on the item, as pytest makes a class's items itself, of its own
+    class.
     """
-    python_reportinfo = item.reportinfo
+    python_reportinfo, python_warn = item.reportinfo, item.warn
 
     def reportinfo() -> tuple[os.PathLike[str] | str, int | None, str]:
         return item.path, 0, python_reportinfo()[2]
 
+    def warn(warning: Warning) -> None:
+        if not isinstance(warning, Warning):
+            return python_warn(warning)  # pytest's to refuse, in its words
+        warnings.warn_explicit(warning, category=None, filename=item.location[0], lineno=0)
+
     item.reportinfo = reportinfo
+    item.warn = warn
 
 
 class JsonClass(pytest.Class):

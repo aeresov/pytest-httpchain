@@ -164,9 +164,11 @@ def complete_chain(scenario: Scenario, raw: dict[str, Any], picked: Collection[i
 
 def _finds_connection(scenario: Scenario, stage: int, run: Collection[int]) -> bool:
     """Whether a stage that uses a connection an earlier one opened may find it
-    open when only the stages in ``run`` go before it."""
+    open when only the stages in ``run`` go before it. A stage that never runs
+    (`scoping.never_runs`) uses none, and may name one the scenario does not
+    declare."""
     step = scenario.stages[stage].connection
-    if step is None or not connection_lifecycles(scenario)[step.name].sessions.get(stage):
+    if step is None or step.name not in scenario.connections or not connection_lifecycles(scenario)[step.name].sessions.get(stage):
         return True
     before = [scenario.stages[earlier] for earlier in sorted(run) if earlier < stage]
     cut = scenario.model_copy(update={"stages": [*before, scenario.stages[stage]]})

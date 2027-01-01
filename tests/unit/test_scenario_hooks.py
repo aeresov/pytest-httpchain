@@ -74,6 +74,24 @@ def test_a_stage_reports_its_scenario_file_as_where_it_is(pytester):
     assert [item.location for item in items] == [("test_orders.http.json", 0, name) for name in names]
 
 
+def test_a_warning_on_a_stage_is_on_no_line_of_its_scenario_file(pytester):
+    """pytest raises a warning on an item (``Node.warn``: its own
+    ``record_property`` under ``--junitxml``, a fixture's
+    ``request.node.warn``) on the line after the one the item reports, and its
+    warnings summary quotes that line of the file. For a stage that would be
+    the scenario's first line, which may be the whole file, with the
+    credentials a report hides: the warning is raised in the file, as pytest
+    names it, on no line of it. What is no warning, pytest still refuses."""
+    path = pytester.path / "test_orders.http.json"
+    path.write_text(json.dumps({"stages": [{"name": "login", "request": {"url": "https://x.test/login"}, "response": [{"verify": {"status": 200}}]}]}))
+    items, _ = pytester.inline_genitems()
+    with pytest.warns(UserWarning, match="recorded twice") as caught:
+        items[0].warn(UserWarning("recorded twice"))
+    assert [(warning.filename, warning.lineno) for warning in caught] == [("test_orders.http.json", 0)]
+    with pytest.raises(ValueError, match="warning must be an instance of Warning"):
+        items[0].warn("recorded twice")
+
+
 class TestFixtureScopes:
     def test_closest_definition_without_parametrize(self):
         item = SimpleNamespace(_fixtureinfo=SimpleNamespace(name2fixturedefs={"resource": [SimpleNamespace(scope="session"), SimpleNamespace(scope="class")], "missing": []}))

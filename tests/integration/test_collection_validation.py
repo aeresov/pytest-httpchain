@@ -256,3 +256,24 @@ def test_a_stage_is_located_in_its_scenario_file(pytester, run_scenario):
     result.stdout.fnmatch_lines(["test_inline.http.json::inline::test 0 - a PASSED*", "test_inline.http.json::inline::test 1 - b PASSED*"])
     testcases = ElementTree.parse(pytester.path / "report.xml").iter("testcase")
     assert [(case.get("name"), case.get("file"), case.get("line")) for case in testcases] == [(name, "test_inline.http.json", "0") for name in ("test 0 - a", "test 1 - b")]
+
+
+def test_a_warning_on_a_stage_quotes_no_line_of_its_scenario(run_scenario):
+    """A warning pytest raises on a test, as its ``record_property`` does under
+    ``--junitxml`` with the default ``junit_family``, is shown with the line of
+    the file it says the test is on. A stage is on no line of its scenario
+    file, so none is quoted: the first may be all of it, as it is here, with
+    the credential that the report of the same run hides."""
+    recorded = stage(
+        "recorded",
+        fixtures=["server", "record_property"],
+        request={"headers": {"Authorization": "Bearer s3cret-token"}},
+        response=[{"verify": {"status": 200, "expressions": ["{{ record_property('order', 7) is None }}"]}}],
+    )
+    # -W: this suite's own runs make a warning an error, the run under test too.
+    result = run_scenario({"stages": [recorded]}, args=("-rA", "--junitxml=report.xml", "-W", "default"))
+    result.assert_outcomes(passed=1, warnings=1)
+    warning = "PytestWarning: record_property is incompatible with junit_family 'xunit2' (use 'legacy' or 'xunit1')"
+    result.stdout.fnmatch_lines(["test_inline.http.json::inline::test 0 - recorded", f"  test_inline.http.json:0: {warning}", ""], consecutive=True)
+    result.stdout.fnmatch_lines(["authorization: [[]REDACTED[]]"])
+    assert "s3cret" not in result.stdout.str()
