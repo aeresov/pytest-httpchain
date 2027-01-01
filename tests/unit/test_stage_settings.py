@@ -22,6 +22,7 @@ from pytest_httpchain.stage_settings import (
     build_iteration_substitutions,
     rate_settings,
     retry_policy,
+    setting_number,
     threshold_limits,
 )
 
@@ -108,6 +109,27 @@ class TestResolvedParallelSettings:
             threshold_limits(ParallelThresholds.model_construct(min_success_ratio=value))
         assert str(excinfo.value) == f"parallel.thresholds.min_success_ratio must be a number from 0 to 1, got {value!r}"
 
+    @pytest.mark.parametrize(
+        ("value", "got"),
+        [
+            # Past a float's range and written all the same: 401 digits.
+            pytest.param(10**400, repr(10**400), id="past-a-float"),
+            pytest.param(10**5000, "a number too long to show", id="past-the-digit-limit"),
+            pytest.param(-(10**5000), "a number too long to show", id="below-zero"),
+            pytest.param([10**5000], "a value too long to show", id="what-holds-one"),
+        ],
+    )
+    def test_a_refused_value_python_has_no_text_for_is_said_to_be_too_long(self, value, got):
+        """A template renders ``{{ 10 ** 5000 }}``, an int of more digits than
+        Python converts to text (4300): its repr raises ValueError, which is
+        no stage failure, so the refusal that quoted it ended as the plugin's
+        traceback. A connection's timeouts bring one here: the carrier
+        renders them alone, where the model refuses one in the other
+        settings."""
+        with pytest.raises(StageExecutionError) as excinfo:
+            setting_number("connection.expect.timeout", value)
+        assert str(excinfo.value) == f"connection.expect.timeout must be a positive number, got {got}"
+
 
 class TestRetryPolicy:
     """A stage's ``retry`` resolved: the wait before each attempt after the
@@ -149,6 +171,18 @@ class TestIterationCapBeforeMaterialization:
         config = ParallelRepeatConfig(repeat=10**9)
         with pytest.raises(StageExecutionError, match="exceeds maximum"):
             build_iteration_substitutions(config, max_parallel_iterations=10)
+
+    def test_a_repeat_python_has_no_text_for_is_refused_all_the_same(self):
+        """``repeat`` is a `PositiveInt`, which has no upper bound, so a
+        template's ``{{ 10 ** 5000 }}`` gets this far, and the refusal
+        writes the count: as `setting_number`'s, it says of one past the
+        digits Python converts to text that it is too long to show."""
+        config = ParallelRepeatConfig(repeat=10**5000)
+        with pytest.raises(StageExecutionError) as excinfo:
+            build_iteration_substitutions(config, max_parallel_iterations=10)
+        assert str(excinfo.value) == (
+            "Parallel iteration count (a number too long to show) exceeds maximum (10). Set 'httpchain_max_parallel_iterations' in pytest.ini to increase the limit."
+        )
 
     def test_huge_foreach_product_rejected_before_expansion(self):
         config = ParallelForeachConfig(

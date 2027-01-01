@@ -26,6 +26,19 @@ from pytest_httpchain.models import (
 )
 
 
+def _got(value: Any) -> str:
+    """The value a refusal quotes: its repr, or, of one that has none, that
+    it is too long to show. A template renders ``{{ 10 ** 5000 }}``, an int
+    of more digits than Python converts to text (4300): repr raises
+    ValueError for it, and for what holds it, which is no stage failure, so
+    the refusal itself ended as the plugin's traceback. `failure_text` says
+    the same of such a value where a check compares one."""
+    try:
+        return repr(value)
+    except ValueError:
+        return f"a {'number' if isinstance(value, int) else 'value'} too long to show"
+
+
 def setting_number(setting: str, value: Any, must_be: str = "a positive number", accepts: Callable[[float], bool] = lambda number: number > 0) -> float:
     """A walk()-resolved numeric ``parallel`` or ``retry`` setting as a float,
     or a stage failure saying the ``setting`` ``must_be`` what ``accepts`` takes.
@@ -44,13 +57,13 @@ def setting_number(setting: str, value: Any, must_be: str = "a positive number",
         # settings brings one here. A connection's timeouts can: the carrier
         # renders their templates alone, not through the model, and a
         # template rendering a flag there is refused here.
-        raise StageExecutionError(f"{setting} must be {must_be}, got {value!r}")
+        raise StageExecutionError(f"{setting} must be {must_be}, got {_got(value)}")
     try:
         number = float(value)
     except (TypeError, ValueError, ArithmeticError):
-        raise StageExecutionError(f"{setting} must be {must_be}, got {value!r}") from None
+        raise StageExecutionError(f"{setting} must be {must_be}, got {_got(value)}") from None
     if not math.isfinite(number) or not accepts(number):
-        raise StageExecutionError(f"{setting} must be {must_be}, got {value!r}")
+        raise StageExecutionError(f"{setting} must be {must_be}, got {_got(value)}")
     return number
 
 
@@ -205,7 +218,8 @@ def build_iteration_substitutions(parallel_config: ParallelConfig | None, max_pa
     def check_cap(count: int) -> None:
         if count > max_parallel_iterations:
             raise StageExecutionError(
-                f"Parallel iteration count ({count}) exceeds maximum ({max_parallel_iterations}). Set 'httpchain_max_parallel_iterations' in pytest.ini to increase the limit."
+                f"Parallel iteration count ({_got(count)}) exceeds maximum ({max_parallel_iterations}). "
+                "Set 'httpchain_max_parallel_iterations' in pytest.ini to increase the limit."
             )
 
     iteration_substitutions: list[dict[str, Any]] = [{}]
