@@ -152,13 +152,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (int): JMESPath and JSON Schema address text keys only`. It said `response is not valid MessagePack: int
   is not allowed for map key when strict_map_key=True`.
 - Long chains run faster. Rendering a stage's templates looked every name of the context up through one
-  layer per stage that had saved something, so the cost of a stage grew with the number of stages before it:
-  a chain of 1200 stages that each save two values took 25 s and now takes 2.5 s, one of 600 stages 4.5 s
-  and now 1.3 s, and a `parallel` stage of 3000 iterations after 60 saving stages 6.7 s and now 3.7 s. What
-  a template sees is unchanged.
+  layer per stage that had passed, so the cost of a stage grew with the number of stages before it: a
+  chain of 1200 stages that each render a template and save two values now takes a tenth of the time or
+  less, one of 600 stages less than a third, and a `parallel` stage of 3000 iterations after 60 saving
+  stages about a half to two thirds. What a template sees is unchanged.
 - A verify step decodes the response's body to text only where it has a `contains`, `not_contains`,
   `matches` or `not_matches` check. Every step did, one that only checks the status too, and the HTTP
-  library keeps that text with the response: each response held took twice its body in memory.
+  library keeps that text with the response: each response held took at least twice its body in memory.
 - A pytest that no longer keeps the scope of a test's parameters where the plugin reads it fails a
   parametrized scenario's collection with a message that names the pytest version and what is missing, where
   the plugin raised an `AttributeError` of its own. No released pytest is affected.
@@ -182,9 +182,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under `src/` must import from it and `pytest-httpchain --help` must run. The tests only ever ran against
   the editable checkout, with the dev dependencies beside it. The build job still runs nothing downloaded
   from PyPI.
-- Development tooling: the integration tests take less than half the time. The example server each stage
-  starts took half a second to stop, waiting for werkzeug's shutdown poll; it polls every 10 ms now.
-  `tests/integration` with two workers went from 309 s to 131 s on the same machine.
+- Development tooling: the integration tests run faster. The example server each stage starts took half a
+  second to stop, waiting for werkzeug's shutdown poll; it polls every 10 ms now. `tests/integration` with
+  two workers went from 362 s to 204 s on the same machine.
 - Development tooling: the unit tests validate every complete scenario in `README.md` and the documentation,
   as `pytest-httpchain validate` would, so an example that a release makes invalid fails the suite. They
   also hold the module list in `CLAUDE.md` to the package: a new module fails until it is listed.
@@ -197,14 +197,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `parallel` stage no longer keeps every iteration's response in memory until the stage ends. Each
   iteration's response was held until the last one finished, though the report shows one of them: 800
   iterations answered 1 MB each took the run to 1.7 GB. Without `--httpchain-output-dir` an iteration that
-  passed now gives its response up as it ends, and the same run stays near 320 MB (CPython 3.13). The report
+  passed now gives its response up as it ends, and the same run stays under 400 MB (CPython 3.13). The report
   shows the exchange it showed before, the passed iteration of the highest index; with
   `--httpchain-output-dir` every exchange is still kept, for the HAR file.
 - A user function that raises an exception which is its own cause (`raise error from error`), or one of two
   that cause each other, no longer hangs the run: the stage fails with the function's message. The run hung
   where a scenario's `auth` that reads a fixture or a saved value could not be built for such an exception,
-  and in a stage added to a picked run that failed with one before sending anything.
-- Picking one stage of a scenario (a node id, `--lf`, `-k`) ended pytest with `INTERNALERROR ... KeyError`
+  and in a stage added to a picked run, `always_run` or after a stage an option rules out, that failed with
+  one before sending anything.
+- Picking a stage after the first (a node id, `--lf`, `-k`) ended pytest with `INTERNALERROR ... KeyError`
   where an `always_run` stage after it never runs (a `skip` mark) and names a connection the scenario does
   not declare. The stage is now added and skipped, as in a run of the whole scenario.
 - A connection stage switched off with `"skip_if": true` was still checked as one that runs. A connection
@@ -219,8 +220,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A header whose name or value holds a character outside ASCII fails the stage with a message that names the
   header: `Header 'X-User-Name' in request.headers cannot be sent: its value holds 'ë' at position 2, ...`.
   It failed as `Unexpected error during HTTP request: 'ascii' codec can't encode character ...`, and one in
-  `client.headers` failed the scenario's start with the same text. The character is not shown for a header
-  the report hides, such as `Authorization`.
+  `client.headers` failed the scenario's start with the same codec error. The character is not shown for a
+  header the report hides, such as `Authorization`.
 - pytest says a stage is in its scenario file, not in the plugin's own source. A `pytest -vv` line no longer
   ends in `<- .../pytest_httpchain/factory.py`, and a JUnit report written with `junit_family=xunit1` gives
   each testcase the scenario file as its `file`. Its `line` is `0` for every stage: the plugin does not know
@@ -266,7 +267,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file, under the code of the check that raised (`HTTPCHAIN020`, `HTTPCHAIN021`, `HTTPCHAIN022` or
   `HTTPCHAIN046`): `Cannot finish checking the user functions: RuntimeError: ...`. The files after it are
   still checked, and `--format json` still prints JSON. Ctrl-C, `sys.exit()` and `pytest.exit()` end
-  `validate` as before.
+  `validate` as before; a module that exits as it is imported is still reported as a failed import.
 - The command line no longer ends in a Python traceback because of the encoding of its output. Where output
   goes to a pipe or a file in a code page, as on Windows up to Python 3.14, `validate`, `show` and `graph`
   failed with `UnicodeEncodeError` on a scenario that names a stage in another script, and a valid file
@@ -292,7 +293,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In the documentation: the parallel guide advised raising `client.max_keepalive_connections` to at least
   `max_concurrency` for a latency that is the server's alone. That does not help. Measured with CPython 3.13
   and httpx 0.28 at 100 iterations at a time against a server answering in 200 ms, the stage's median went
-  from about 208 ms to 1.3 to 1.7 seconds.
+  from about 210 ms to more than a second.
   [The Parallel Summary](https://aeresov.github.io/pytest-httpchain/advanced/parallel/#the-parallel-summary)
   now says what is in a duration above 20 iterations at a time, where most requests open a connection of
   their own, and what to do: run at most 20 at a time, or read a duration as the server's time and a
