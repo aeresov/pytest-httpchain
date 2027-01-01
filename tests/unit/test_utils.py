@@ -343,6 +343,12 @@ def test_exception_text(error, text):
         pytest.param(1000000.0, "1000000", id="a-million-as-a-float"),
         pytest.param(100000.5, "100000.5", id="seven-digits"),
         pytest.param(0.1234567, "0.1234567", id="seven-decimals"),
+        # From 1e16 up Python writes a float by its exponent, the shortest
+        # text that reads back as it. The float's own digits are not the
+        # scenario's number: those of 1e23 are 99999999999999991611392.
+        pytest.param(9999999999999998.0, "9999999999999998", id="the-last-in-digits"),
+        pytest.param(1e16, "1e+16", id="ten-to-the-sixteenth"),
+        pytest.param(1e23, "1e+23", id="a-power-of-ten-meant-as-for-ever"),
     ],
 )
 def test_seconds_are_written_as_the_scenario_writes_them(seconds, written):

@@ -270,5 +270,9 @@ def seconds_text(seconds: float) -> str:
     """The seconds of a timeout as a failure or a report section quotes them,
     an HTTP request's and a connection stage's wait alike: as the scenario
     writes them, 30 and not 30.0, and every digit of 100000.5. ``:g`` keeps
-    six, and writes a million as 1e+06."""
-    return str(int(seconds)) if seconds.is_integer() else repr(seconds)
+    six, and writes a million as 1e+06.
+
+    It is the float's repr, the shortest text that reads back as it, without
+    the ``.0`` of a whole one. From 1e16 up that is by its exponent, 1e+23:
+    the float's own digits there are not the number the scenario wrote."""
+    return repr(float(seconds)).removesuffix(".0")
