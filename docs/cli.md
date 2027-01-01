@@ -341,8 +341,10 @@ quoting: single and double quotes, `$'...'`, a `\` before a line break (or a
 CRLF), `#` comments. A `$VAR` is not expanded, with a warning. What a browser
 copies a request as for another shell or language is not read: a curl command
 for Windows' cmd.exe ("Copy as cURL (cmd)", with its `^`), a PowerShell
-`Invoke-WebRequest` or a JavaScript `fetch()` call is refused, saying which it
-is. Copy the request as "cURL (bash)". Text holding
+`Invoke-WebRequest` or a JavaScript `fetch()` call. Where a command that is
+refused looks like one of them, given as text or as the words a shell made of
+it, the error says which, before what the reading refused it for. Copy the
+request as "cURL (bash)". Text holding
 several commands, one per line or after `;` or `&&`, each with `curl`, makes
 a stage of each. A line that is not one (`which curl`, `apt-get install -y
 curl`: a `curl` with nothing after it names no curl command) is refused by its
@@ -420,7 +422,7 @@ The options that shape the request are mapped as curl would send it:
 | `-d`/`--data`, `--data-ascii`, `--data-raw`, `--data-binary`, `--data-urlencode`, `--json` | the body, joined and encoded as curl does (a `&` before each piece but the first, none before a `--json` one), with the type curl gives it: `application/x-www-form-urlencoded` unless `-H` says otherwise, `application/json` (and an `Accept` of it) when a `--json` gives any of it, also where the import leaves that data out. The file `--data-binary @file` and `--json @file` send as it is is a `binary` body, read when the stage runs. From `-d @file` and `--data-ascii @file` curl strips the line breaks (and NUL bytes), so the import reads that file now, from the directory it runs in, and writes its content as any other data; one it cannot read is a `binary` body, sent as it is, with a warning. `@-` reads standard input, where the text gives it (see above) |
 | `-F`/`--form`, `--form-string` | a `multipart` body: `name=value` a field, `name=@path` a file (the path as written, with its `;type=` and `;filename=`), `name=<path` a part holding the file's content |
 | `--url-query` | `params` |
-| `-u`/`--user` (`--basic`, `--digest`), `--oauth2-bearer` | `auth` (see [Secrets](#secrets)); beside `--ntlm`, `--negotiate`, `--anyauth` or `--aws-sigv4`, with which curl does not send `-u`'s credentials (or the URL's) as Basic, they are left out with a warning |
+| `-u`/`--user` (`--basic`, `--digest`), `--oauth2-bearer` | `auth` (see [Secrets](#secrets)); beside `--ntlm`, `--negotiate`, `--anyauth` or `--aws-sigv4`, with which curl does not send `-u`'s credentials (or the URL's) as Basic up front (it sends them by that scheme or by the one the server asks for, which may be Basic, or signs the request with them), they are left out with a warning: add the `auth` the server takes |
 | `-A`/`--user-agent`, `-e`/`--referer`, `-b`/`--cookie` | the `User-Agent`, `Referer` and `Cookie` headers; `-A ''`, which removes curl's `User-Agent`, writes none (httpx sends its own); a `Cookie` header given with `-H` replaces `-b`'s cookies, as curl sends it, with a warning |
 | `-L`/`--location` | redirects followed; without it, as with curl, they are not (`client.follow_redirects: false`, and `allow_redirects: true` on the requests that had `-L`) |
 | `-k`/`--insecure` | `ssl.verify: false`, which is the scenario's: for every request, with a note when only some had `-k` |

@@ -40,7 +40,7 @@ import itertools
 import math
 import re
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
@@ -1054,14 +1054,18 @@ def parse_curl_words(words: list[str], *, data_dir: Path | None = None) -> tuple
 
     Raises `ImportSourceError` for a command that is no curl command or
     sends no request: no URL, a URL that is not http(s), an option missing
-    its value.
+    its value; where the words look like another copy of the request
+    (`_OTHER_COPIES`), the error says which.
     """
-    found = _curl_words(words, nameless=True)
-    if found is None:
-        raise ImportSourceError(f"The command is not a curl command: {shlex.join(words)[:60]!r}")
-    arguments, before = found
-    warnings = [f"Ignored what comes before curl: {' '.join(before)}"] if before else []
-    requests, more = _arguments_requests(arguments, data_dir, None)
+    try:
+        found = _curl_words(words, nameless=True)
+        if found is None:
+            raise ImportSourceError(f"The command is not a curl command: {shlex.join(words)[:60]!r}")
+        arguments, before = found
+        warnings = [f"Ignored what comes before curl: {' '.join(before)}"] if before else []
+        requests, more = _arguments_requests(arguments, data_dir, None)
+    except ImportSourceError as e:
+        raise _refusal(e, "The command", " ".join(words), words) from None
     return requests, warnings + more
 
 
@@ -1126,8 +1130,8 @@ def _requests(options: _Options, warnings: list[str], data_dir: Path | None, sou
         cookies = []
 
     user = None
-    # The credentials curl does not send as Basic (see `_OTHER_AUTH`), which
-    # is what a scenario would make of them: left out, with a warning.
+    # The credentials curl does not send as Basic up front (see `_OTHER_AUTH`),
+    # which is what a scenario would make of them: left out, with a warning.
     left_out = None
     if options.user is not None and options.schemes:
         left_out = "the -u credentials"
@@ -1180,8 +1184,8 @@ def _requests(options: _Options, warnings: list[str], data_dir: Path | None, sou
     if left_out is not None:
         schemes = ", ".join(dict.fromkeys(options.schemes))
         warnings.append(
-            f"Left out {left_out}, which curl does not send as Basic authentication with {schemes}: "
-            "add the auth to the scenario, a user function for a scheme other than basic and digest"
+            f"Left out {left_out}, which curl does not send as Basic authentication up front with {schemes}: "
+            "add the auth the server takes to the scenario, a user function for a scheme other than basic and digest"
         )
     return requests
 
@@ -1190,12 +1194,37 @@ def _requests(options: _Options, warnings: list[str], data_dir: Path | None, sou
 # for a POSIX shell, each with what shows it in the text: a line starting
 # with PowerShell's command, the call the text starts with, and cmd.exe's ^
 # ending a line (its continuation) or before a word's quote (its escape).
-# None is read (see `parse_curl`).
+# None is read (see `_refusal`).
+_CMD_COPY = """a curl command for Windows' cmd.exe (a browser's "Copy as cURL (cmd)")"""
 _OTHER_COPIES: list[tuple[str, re.Pattern[str]]] = [
     ("""a PowerShell command (a browser's "Copy as PowerShell")""", re.compile(r"^[ \t]*Invoke-(?:WebRequest|RestMethod)\b", re.MULTILINE | re.IGNORECASE)),
     ("""a JavaScript fetch() call (a browser's "Copy as fetch")""", re.compile(r"\A\s*(?:await\s+)?fetch\(")),
-    ("""a curl command for Windows' cmd.exe (a browser's "Copy as cURL (cmd)")""", re.compile(r'(?:^|[ \t])\^(?:"|[ \t]*\r?$)', re.MULTILINE)),
+    (_CMD_COPY, re.compile(r'(?:^|[ \t])\^(?:"|[ \t]*\r?$)', re.MULTILINE)),
 ]
+
+
+def _refusal(error: ImportSourceError, subject: str, text: str, words: Sequence[str] = ()) -> ImportSourceError:
+    """The error for a command the reading refused with ``error``: one
+    saying which of `_OTHER_COPIES` its ``text`` looks like, or ``error``
+    itself where it looks like none. ``words`` are the command's where a
+    shell split it: one that is not cmd.exe takes a cmd copy's quotes and
+    leaves the ``^`` before each, and the one that ended its line, so a
+    word starts with it.
+
+    The error keeps the reading's own: text for a POSIX shell that is
+    refused for its own reason can hold what shows another copy (a ``^"``
+    in a value, a line of another command), and its reason is then the
+    one to read.
+    """
+    what = next((what for what, shown in _OTHER_COPIES if shown.search(text)), None)
+    if what is None and any(word.startswith("^") for word in words):
+        what = _CMD_COPY
+    if what is None:
+        return error
+    return ImportSourceError(
+        f"{subject} looks like {what}, not a curl command for a POSIX shell such as bash, which is what the import reads: "
+        f'copy the request as "cURL (bash)" (read as one for a POSIX shell: {error})'
+    )
 
 
 def parse_curl(text: str, *, data_dir: Path | None = None) -> tuple[list[RecordedRequest], list[str]]:
@@ -1212,20 +1241,15 @@ def parse_curl(text: str, *, data_dir: Path | None = None) -> tuple[list[Recorde
     with a warning.
 
     Raises `ImportSourceError` for text that does not read as that; where it
-    is what a browser copies a request as for another shell or language
-    (`_OTHER_COPIES`), none of which is read, the error says which.
+    looks like what a browser copies a request as for another shell or
+    language (`_OTHER_COPIES`), none of which is read, the error says which.
     """
     try:
         return _text_requests(text, data_dir)
-    except ImportSourceError:
+    except ImportSourceError as e:
         # Looked for once the text did not read, no sooner: in a command
         # that reads, what looks like one of them is a value's text.
-        for what, shown in _OTHER_COPIES:
-            if shown.search(text):
-                raise ImportSourceError(
-                    f'The text is {what}, not a curl command for a POSIX shell such as bash, which is what the import reads: copy the request as "cURL (bash)"'
-                ) from None
-        raise
+        raise _refusal(e, "The text", text) from None
 
 
 def _text_requests(text: str, data_dir: Path | None) -> tuple[list[RecordedRequest], list[str]]:

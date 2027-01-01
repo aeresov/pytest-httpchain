@@ -213,40 +213,129 @@ def test_unreadable_commands_fail_cleanly(text, message):
 _CMD = """a curl command for Windows' cmd.exe (a browser's "Copy as cURL (cmd)")"""
 _POWERSHELL = """a PowerShell command (a browser's "Copy as PowerShell")"""
 _FETCH = """a JavaScript fetch() call (a browser's "Copy as fetch")"""
+_OTHER_COPY = (
+    '{} looks like {}, not a curl command for a POSIX shell such as bash, which is what the import reads: copy the request as "cURL (bash)" (read as one for a POSIX shell: {})'
+)
+_CMD_LINE_2 = """Command 2 is not a curl command: '-H "accept: application/json" ^'"""
+_CMD_URL = "The curl command's URL '^https://x.test/a^' is not http or https"
 
 
 @pytest.mark.parametrize(
-    ("text", "what"),
+    ("text", "what", "read"),
     [
         # cmd.exe continues a line with a ^, and a newer browser escapes each
         # quote with one too.
-        pytest.param('curl "https://x.test/a" ^\n  -H "accept: application/json" ^\r\n  --compressed', _CMD, id="cmd-continuations"),
-        pytest.param('curl ^"https://x.test/a^" ^\n  -H ^"accept: application/json^" ^\n  --data-raw ^"^{^\\^"sku^\\^":1^}^"', _CMD, id="cmd-escaped-quotes"),
-        pytest.param('curl ^"https://x.test/a^"', _CMD, id="cmd-one-line"),
+        pytest.param('curl "https://x.test/a" ^\n  -H "accept: application/json" ^\r\n  --compressed', _CMD, _CMD_LINE_2, id="cmd-continuations"),
+        # Every line ending as the Windows clipboard holds it.
+        pytest.param('curl "https://x.test/a" ^\r\n  -H "accept: application/json" ^\r\n  --compressed', _CMD, _CMD_LINE_2, id="cmd-crlf-continuations"),
         pytest.param(
-            'Invoke-WebRequest -UseBasicParsing -Uri "https://x.test/a" `\n-Headers @{\n"accept"="application/json"\n} `\n-Body "{`"sku`":1}"', _POWERSHELL, id="powershell"
+            'curl ^"https://x.test/a^" ^\n  -H ^"accept: application/json^" ^\n  --data-raw ^"^{^\\^"sku^\\^":1^}^"',
+            _CMD,
+            f"""Command 1 ('curl ^"https://x.test/a^" ^'): {_CMD_URL}""",
+            id="cmd-escaped-quotes",
+        ),
+        pytest.param('curl ^"https://x.test/a^"', _CMD, _CMD_URL, id="cmd-one-line"),
+        pytest.param(
+            'Invoke-WebRequest -UseBasicParsing -Uri "https://x.test/a" `\n-Headers @{\n"accept"="application/json"\n} `\n-Body "{`"sku`":1}"',
+            _POWERSHELL,
+            """Command 1 is not a curl command: 'Invoke-WebRequest -UseBasicParsing -Uri "https://x.test/a" `'""",
+            id="powershell",
         ),
         # A browser's newer copy sets up a session before the request.
         pytest.param(
             '$session = New-Object Microsoft.PowerShell.Commands.WebRequestSession\n$session.UserAgent = "Mozilla/5.0"\n'
             'Invoke-WebRequest -UseBasicParsing -Uri "https://x.test/a" `\n-WebSession $session',
             _POWERSHELL,
+            "Command 1 is not a curl command: '$session = New-Object Microsoft.PowerShell.Commands.WebReque'",
             id="powershell-session",
         ),
-        pytest.param("invoke-restmethod -Uri https://x.test/a -Method Get", _POWERSHELL, id="powershell-rest-method"),
-        pytest.param('fetch("https://x.test/a", {\n  "headers": {\n    "accept": "application/json"\n  },\n  "body": null,\n  "method": "GET"\n});', _FETCH, id="fetch"),
-        pytest.param('await fetch("https://x.test/a", {\n    "credentials": "include",\n    "method": "GET"\n});', _FETCH, id="fetch-awaited"),
+        pytest.param(
+            "invoke-restmethod -Uri https://x.test/a -Method Get",
+            _POWERSHELL,
+            "The command is not a curl command: 'invoke-restmethod -Uri https://x.test/a -Method Get'",
+            id="powershell-rest-method",
+        ),
+        pytest.param(
+            'fetch("https://x.test/a", {\n  "headers": {\n    "accept": "application/json"\n  },\n  "body": null,\n  "method": "GET"\n});',
+            _FETCH,
+            """Command 1 is not a curl command: 'fetch("https://x.test/a", {'""",
+            id="fetch",
+        ),
+        pytest.param(
+            'await fetch("https://x.test/a", {\n    "credentials": "include",\n    "method": "GET"\n});',
+            _FETCH,
+            """Command 1 is not a curl command: 'await fetch("https://x.test/a", {'""",
+            id="fetch-awaited",
+        ),
+        # Text for a POSIX shell that fails for its own reason, and holds
+        # what shows another copy in a value or in another of its commands:
+        # the reason, with its command's number, is there to read.
+        pytest.param(
+            'curl -s https://x.test/a -o out.json\ngrep ^"id" out.json', _CMD, """Command 2 is not a curl command: 'grep ^"id" out.json'""", id="posix-caret-in-another-command"
+        ),
+        pytest.param(
+            """curl 'wss://x.test/socket' -H 'x-filter: name ^"a"'""", _CMD, "The curl command's URL 'wss://x.test/socket' is not http or https", id="posix-caret-in-a-header"
+        ),
+        pytest.param(
+            "curl https://x.test/a\nInvoke-WebRequest https://x.test/a",
+            _POWERSHELL,
+            "Command 2 is not a curl command: 'Invoke-WebRequest https://x.test/a'",
+            id="posix-then-powershell",
+        ),
     ],
 )
-def test_another_copy_of_the_request_is_named(text, what):
+def test_another_copy_of_the_request_is_named(text, what, read):
     """Beside a curl command for a POSIX shell, a browser's developer tools
     copy a request as one for Windows' cmd.exe, as PowerShell and as a
     ``fetch()`` call. None is read: each was refused as some fault of a curl
     command (``Command 2 is not a curl command``, a URL that ``is not http
-    or https``), which sent its user looking for one."""
+    or https``), which sent its user looking for one.
+
+    The error says what the text looks like and keeps what the reading
+    refused it for. It named the copy alone, as what the text is: untrue of
+    a POSIX shell's text that only holds a ``^"`` or an ``Invoke-WebRequest``
+    line, whose own reason was lost."""
     with pytest.raises(ImportSourceError) as excinfo:
         parse_curl(text)
-    assert str(excinfo.value) == f'The text is {what}, not a curl command for a POSIX shell such as bash, which is what the import reads: copy the request as "cURL (bash)"'
+    assert str(excinfo.value) == _OTHER_COPY.format("The text", what, read)
+
+
+@pytest.mark.parametrize(
+    ("words", "what", "read"),
+    [
+        # bash takes a cmd copy's quotes and leaves the ^ before each, and
+        # the one ending the line is a word.
+        pytest.param(["curl", "^https://x.test/a^", "^"], _CMD, _CMD_URL, id="cmd"),
+        pytest.param(["curl", "^https://x.test/a^", "-H", "^accept: application/json^"], _CMD, _CMD_URL, id="cmd-one-line"),
+        pytest.param(
+            ["Invoke-WebRequest", "-UseBasicParsing", "-Uri", "https://x.test/a"],
+            _POWERSHELL,
+            "The command is not a curl command: 'Invoke-WebRequest -UseBasicParsing -Uri https://x.test/a'",
+            id="powershell",
+        ),
+        pytest.param(
+            ["invoke-restmethod", "https://x.test/a"], _POWERSHELL, "The command is not a curl command: 'invoke-restmethod https://x.test/a'", id="powershell-rest-method"
+        ),
+        pytest.param(["fetch(https://x.test/a,", "{"], _FETCH, """The command is not a curl command: "'fetch(https://x.test/a,' '{'\"""", id="fetch"),
+    ],
+)
+def test_words_of_another_copy_are_named(words, what, read):
+    """Another copy pasted after ``import curl`` in a shell that is not its
+    own arrives as words, and is named as the text is. It got the errors
+    the naming replaced: a URL ``'^https://x.test/a^'`` that ``is not http
+    or https``, ``The command is not a curl command``."""
+    with pytest.raises(ImportSourceError) as excinfo:
+        parse_curl_words(words)
+    assert str(excinfo.value) == _OTHER_COPY.format("The command", what, read)
+
+
+def test_words_that_are_no_other_copy():
+    """Words that read are a curl command's, a ``^`` starting one too, and
+    those refused with nothing of another copy keep their error as it is."""
+    [request], warnings = parse_curl_words(["curl", "-d", "^a", "https://x.test/a"])
+    assert (request.body, warnings) == (TextData("^a"), [])
+    with pytest.raises(ImportSourceError, match=r"^The curl command has no URL$"):
+        parse_curl_words(["curl", "-sS"])
 
 
 @pytest.mark.parametrize(
@@ -618,7 +707,11 @@ def test_what_is_not_imported_is_named(command, fields, warnings):
     assert _one(command) == (fields, warnings)
 
 
-_NOT_BASIC = "Left out {}, which curl does not send as Basic authentication with {}: add the auth to the scenario, a user function for a scheme other than basic and digest"
+_NOT_BASIC = (
+    "Left out {}, which curl does not send as Basic authentication up front with {}: "
+    "add the auth the server takes to the scenario, a user function for a scheme other than basic and digest"
+)
+_ALICE = {"basic": {"username": "alice", "password": "{{ api_password }}"}}
 _BOB = {"basic": {"username": "bob", "password": "{{ api_password }}"}}
 
 
@@ -652,12 +745,25 @@ _BOB = {"basic": {"username": "bob", "password": "{{ api_password }}"}}
             ["--ntlm", _NOT_BASIC.format("the URL's credentials", "--ntlm")],
             id="url-credentials",
         ),
+        # ... and left out beside a -u, which curl sends in their place:
+        # they would be the scenario's Basic auth.
+        pytest.param(
+            "curl --ntlm -u alice:pw https://bob:pw2@x.test/a", [{"url": "/a"}], ["--ntlm", _NOT_BASIC.format("the -u credentials", "--ntlm")], id="url-credentials-beside--u"
+        ),
         # The option is its own request's: the next one's -u is Basic.
         pytest.param(
             "curl --ntlm -u alice:pw https://x.test/a --next -u bob:pw https://x.test/b",
             [{"url": "/a"}, {"url": "/b", "auth": _BOB}],
             ["--ntlm", _NOT_BASIC.format("the -u credentials", "--ntlm")],
             id="its-own-request",
+        ),
+        # The proxy's options say how curl authenticates to the proxy: -u's
+        # credentials are the server's, sent as Basic.
+        pytest.param(
+            "curl --proxy-ntlm --proxy-anyauth --proxy-negotiate --proxy-digest --proxy-basic -U p:q -x http://proxy:3128 -u alice:pw https://x.test/a",
+            [{"url": "/a", "auth": _ALICE}],
+            ["--proxy-ntlm, --proxy-anyauth, --proxy-negotiate, --proxy-digest, --proxy-basic, -U, -x"],
+            id="proxy-options",
         ),
     ],
 )
@@ -667,7 +773,11 @@ def test_credentials_curl_does_not_send_as_basic_are_left_out(command, requests,
     scheme, by the one the server asks for, or signs the request with them:
     never as Basic up front. They were written as the ``basic`` auth all the
     same, a request curl does not send, and one that puts the password on
-    the wire where NTLM does not."""
+    the wire where NTLM does not.
+
+    The warning says "up front": to a server that asks for Basic, curl with
+    ``--anyauth`` (or ``--ntlm --basic``) does send them as Basic, in answer
+    to its challenge."""
     recorded, found = parse_curl(command)
     stages = build_scenario(recorded, description="credentials").scenario["stages"]
     ignored, *left_out = warnings
