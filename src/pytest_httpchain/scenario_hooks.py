@@ -29,6 +29,7 @@ from pytest_httpchain.chains import (
     apply_xdist_group_nodeids,
     carrier_class,
     chain_args,
+    param_scopes,
     regroup_carrier_items,
     scenario_nodeid,
     stage_index,
@@ -82,6 +83,7 @@ def _dist_mode(config: pytest.Config) -> str:
     """The pytest-xdist ``--dist`` mode of this run: "no" without xdist, and
     when it distributes nothing, as xdist decides it, by its workers (``tx``,
     which ``-n`` sets): a mode in `addopts` says nothing of a run without ``-n``.
+    Nor does one under ``--collect-only``, for which xdist starts no worker.
 
     Inside a worker the real mode is only visible via workerinput, seeded by
     `pytest_configure_node`.
@@ -89,7 +91,8 @@ def _dist_mode(config: pytest.Config) -> str:
     workerinput = getattr(config, "workerinput", None)
     if workerinput is not None:
         return workerinput.get("httpchain_dist", "no")
-    return config.getoption("dist", default="no") if config.getoption("tx", default=None) else "no"
+    distributes = config.getoption("tx", default=None) and not config.getoption("collectonly", default=False)
+    return config.getoption("dist", default="no") if distributes else "no"
 
 
 # Collection order, recorded before any sorter runs: the regroup tiebreaker.
@@ -174,13 +177,14 @@ class JsonClass(pytest.Class):
         return collected
 
 
-def _reject_chain_splitting_dist_mode(config: pytest.Config, scenario: Scenario) -> None:
+def _reject_chain_splitting_dist_mode(config: pytest.Config, scenario: Scenario, path: Path) -> None:
     """Fail collection when pytest-xdist would scatter a stage chain.
 
     Modes that distribute tests individually would break a multi-stage
     chain silently: no in-worker ordering can reunite a scattered chain.
     Class-preserving modes are fine, and single-stage scenarios have no
-    chain to break.
+    chain to break. The message names the scenario's file, ``path``: xdist
+    reports a collection error once for each text, whichever file it is of.
     """
     if len(scenario.stages) <= 1:
         return
@@ -188,7 +192,7 @@ def _reject_chain_splitting_dist_mode(config: pytest.Config, scenario: Scenario)
     if dist_mode in {"load", "each", "worksteal"}:
         raise pytest.Collector.CollectError(
             f"pytest-httpchain scenarios cannot run under pytest-xdist --dist={dist_mode}: "
-            f"a multi-stage scenario's stages must run in order on a single worker. "
+            f"a multi-stage scenario's stages must run in order on a single worker, and {path} has {len(scenario.stages)} stages. "
             f"Use --dist loadscope, loadfile, or loadgroup (scenario classes are grouped automatically), "
             f"or deselect scenario files when running with -n."
         )
@@ -209,12 +213,15 @@ def collect_scenario(module: pytest.Module) -> Iterator[JsonClass]:
     )
     if loaded is not None:
         scenario, test_data = loaded
-        _reject_chain_splitting_dist_mode(module.config, scenario)
+        _reject_chain_splitting_dist_mode(module.config, scenario, module.path)
         diagnostics += check_scenario(scenario, test_data)
 
     for diagnostic in diagnostics:
         if diagnostic.severity == "warning":
-            warnings.warn(ScenarioValidationWarning(f"{module.path}: [{diagnostic.code}] {diagnostic.message}"), stacklevel=2)
+            # Raised in the scenario file, as far as pytest's warnings summary
+            # can tell. On no line of it, as a diagnostic has no position:
+            # pytest then quotes none, where line 1 may be the whole file.
+            warnings.warn_explicit(ScenarioValidationWarning(f"{module.path}: [{diagnostic.code}] {diagnostic.message}"), ScenarioValidationWarning, str(module.path), 0)
     error_diagnostics = [d for d in diagnostics if d.severity == "error"]
     if error_diagnostics:
         detail = "\n".join(f"  - [{d.code}] {d.message}" for d in error_diagnostics)
@@ -466,16 +473,14 @@ def _fixture_scopes(item: pytest.Item) -> dict[str, str]:
     """Each fixture ``item`` requests, by name, with its effective scope:
     a connection's params must read none narrower than the class
     (`Carrier._open_connection`). An indirect parametrize's scope overrides
-    the fixture definition's, as pytest records on the callspec. pytest keeps
-    the definitions on the item's fixture info, which is not public API:
-    without it, no scope is known and nothing is checked."""
+    the fixture definition's, as pytest records on the callspec
+    (`param_scopes`). pytest keeps the definitions on the item's fixture info,
+    which is not public API: without it, no scope is known and nothing is
+    checked."""
     definitions = getattr(getattr(item, "_fixtureinfo", None), "name2fixturedefs", None)
     if not isinstance(definitions, Mapping):
         return {}
-    scopes = {name: str(defs[-1].scope) for name, defs in definitions.items() if defs}
-    if (callspec := getattr(item, "callspec", None)) is not None:
-        scopes.update({name: scope.value for name, scope in callspec._arg2scope.items()})
-    return scopes
+    return {name: str(defs[-1].scope) for name, defs in definitions.items() if defs} | param_scopes(item)
 
 
 def _given_parameters(item: pytest.Item) -> dict[str, GivenParameter]:
@@ -515,21 +520,25 @@ def _sections_will_be_shown(config: pytest.Config, report: pytest.TestReport) ->
 
     Formatting an exchange re-parses and re-serializes its whole body, which on a
     suite of passing stages nobody ever reads: the terminal renders sections from
-    the FAILURES block, and from the PASSES block only under -rP/-rA (XFAILURES
-    needs --xfail-tb). An xdist worker unregisters the terminal reporter and ships
-    its sections to the controller, which does the rendering — so there, yes.
+    the FAILURES block, from the PASSES block only under -rP/-rA, and from the
+    XFAILURES block, which holds the expected failures alone, only under
+    --xfail-tb. An xdist worker unregisters the terminal reporter and ships its
+    sections to the controller, which does the rendering — so there, yes.
     """
-    return report.failed or _passed_sections_shown(config)
+    # As pytest's skipping plugin tells an expected failure: its report is
+    # `skipped`, and has the reason.
+    xfailed = report.skipped and hasattr(report, "wasxfail")
+    return report.failed or _passed_sections_shown(config) or (xfailed and bool(config.option.xfail_tb))
 
 
 def _passed_sections_shown(config: pytest.Config) -> bool:
-    """Whether pytest prints the sections of a report that did not fail (see
+    """Whether pytest prints the sections of a report that passed (see
     `_sections_will_be_shown`): a connection stage that passes then takes its
     full snapshot (`Carrier.snapshot_passed_exchanges`)."""
     terminal_reporter = config.pluginmanager.get_plugin("terminalreporter")
     if terminal_reporter is None:
         return True
-    return terminal_reporter.hasopt("P") or bool(config.option.xfail_tb)
+    return terminal_reporter.hasopt("P")
 
 
 def _earlier_hops(history: list[httpx.Response]) -> str:

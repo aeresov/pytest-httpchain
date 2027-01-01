@@ -77,6 +77,16 @@ CHAIN_SCENARIOS = [
 ]
 
 
+def test_each_refused_scenario_is_reported(run_scenario):
+    """The refusal names its scenario file: xdist drops a collection error
+    whose text it has seen, from another worker as from another file, and
+    reported one for a whole suite."""
+    result = run_scenario(*CHAIN_SCENARIOS, args=("-n", "2"), subprocess=True)
+    result.assert_outcomes(errors=3)
+    for scenario in CHAIN_SCENARIOS:  # in the order the workers reported them
+        result.stdout.fnmatch_lines([f"*cannot run under pytest-xdist --dist=load: *, and *{scenario.partition('/')[2]} has 6 stages. Use --dist loadscope*"])
+
+
 @pytest.mark.parametrize("mode", ["loadscope", "loadfile", "loadgroup"])
 def test_stage_order_strict_across_scenarios(run_scenario, mode):
     """Ordering stress: the plugin's collection hooks must sequence stages inside each worker.
@@ -160,6 +170,23 @@ def test_separator_in_parametrize_id_runs_outside_loadscope(run_scenario, mode):
     """Only loadscope cuts a node id at its last '::'; the other modes run the chain."""
     result = run_scenario(_chain(BY_HOST), args=("-n", "2", "--dist", mode), subprocess=True)
     result.assert_outcomes(passed=4)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "dist_args", "collected"),
+    [
+        pytest.param(SCENARIO, (), 2, id="bare-n"),
+        pytest.param(SCENARIO, ("--dist", "worksteal"), 2, id="worksteal"),
+        # Nor is there a stage for loadscope to run apart from its scenario.
+        pytest.param(_chain(BY_HOST), ("--dist", "loadscope"), 4, id="loadscope-separator-in-parametrize-id"),
+    ],
+)
+def test_collect_only_distributes_nothing(run_scenario, scenario, dist_args, collected):
+    """Under ``--collect-only`` xdist starts no worker and the run lists the
+    tests itself: there is no chain to split, so no mode refuses a scenario."""
+    result = run_scenario(scenario, args=("-n", "2", *dist_args, "--collect-only", "-q"), subprocess=True)
+    assert result.ret == 0
+    result.stdout.fnmatch_lines([f"{collected} tests collected*"])
 
 
 def test_scenarios_sharing_a_declared_xdist_group_run_on_one_worker(pytester, run_scenario):

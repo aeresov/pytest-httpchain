@@ -18,6 +18,7 @@ from pytest_httpchain.scenario_hooks import (
     _CALLERS,
     _CONNECTION_CLEANUP_INTERRUPT,
     _LAST_ITEM,
+    _dist_mode,
     _earlier_hops,
     _fixture_scopes,
     _format_section,
@@ -35,6 +36,23 @@ from pytest_httpchain.scenario_hooks import (
 )
 
 
+@pytest.mark.parametrize(
+    ("args", "mode"),
+    [
+        pytest.param((), "no", id="no-xdist-option"),
+        # A mode in `addopts`, meant for the runs with -n.
+        pytest.param(("--dist", "worksteal"), "no", id="mode-without-workers"),
+        pytest.param(("--tx", "popen", "--dist", "worksteal"), "worksteal", id="workers"),
+        # xdist starts no worker to list the tests.
+        pytest.param(("--tx", "popen", "--dist", "worksteal", "--collect-only"), "no", id="collect-only"),
+    ],
+)
+def test_dist_mode_is_the_one_xdist_distributes_by(pytester, args, mode):
+    """``--tx`` is what ``-n`` becomes once pytest's main has run, which
+    `parseconfigure` stops short of."""
+    assert _dist_mode(pytester.parseconfigure(*args)) == mode
+
+
 class TestFixtureScopes:
     def test_closest_definition_without_parametrize(self):
         item = SimpleNamespace(_fixtureinfo=SimpleNamespace(name2fixturedefs={"resource": [SimpleNamespace(scope="session"), SimpleNamespace(scope="class")], "missing": []}))
@@ -49,6 +67,12 @@ class TestFixtureScopes:
 
     def test_missing_fixture_info_is_unknown(self):
         assert _fixture_scopes(SimpleNamespace()) == {}
+
+    def test_a_callspec_without_its_scopes_is_refused(self):
+        """Read as the chains' are (`chains.param_scopes`)."""
+        item = SimpleNamespace(_fixtureinfo=SimpleNamespace(name2fixturedefs={}), callspec=SimpleNamespace())
+        with pytest.raises(pytest.Collector.CollectError, match="'_arg2scope', which SimpleNamespace does not have"):
+            _fixture_scopes(item)
 
 
 class TestGivenParameters:
@@ -357,23 +381,37 @@ class TestReportSectionsBuiltOnlyWhenShown:
     suite of thousands of passing stages nothing ever prints the result — but
     -rA/-rP do print it, so the guard must not cost those runs their output."""
 
+    @staticmethod
+    def _report(outcome: str, *, wasxfail: bool = False) -> pytest.TestReport:
+        """A stage's report as pytest's skipping plugin leaves it: an expected
+        failure's is ``skipped`` and has the reason."""
+        report = pytest.TestReport("t::s", ("t", 0, "s"), {}, outcome, None, "call")
+        if wasxfail:
+            report.wasxfail = "known bug"
+        return report
+
     @pytest.mark.parametrize(
-        ("args", "failed", "expected"),
+        ("args", "outcome", "wasxfail", "expected"),
         [
-            pytest.param((), True, True, id="failed"),
+            pytest.param((), "failed", False, True, id="failed"),
             # Default reportchars ('fE') renders no PASSES block at all.
-            pytest.param((), False, False, id="passed-default"),
-            pytest.param(("-rA",), False, True, id="passed-rA"),
-            pytest.param(("-rP",), False, True, id="passed-rP"),
-            pytest.param(("-rfEP",), False, True, id="passed-rfEP"),
-            # --xfail-tb renders the XFAILURES block, whose reports are 'skipped'.
-            pytest.param(("--xfail-tb",), False, True, id="xfail-tb"),
+            pytest.param((), "passed", False, False, id="passed-default"),
+            pytest.param(("-rA",), "passed", False, True, id="passed-rA"),
+            pytest.param(("-rP",), "passed", False, True, id="passed-rP"),
+            pytest.param(("-rfEP",), "passed", False, True, id="passed-rfEP"),
+            # --xfail-tb renders the XFAILURES block, whose reports are
+            # 'skipped', and no other report's sections.
+            pytest.param(("--xfail-tb",), "skipped", True, True, id="xfailed-xfail-tb"),
+            pytest.param((), "skipped", True, False, id="xfailed-default"),
+            pytest.param(("--xfail-tb",), "passed", False, False, id="passed-xfail-tb"),
+            pytest.param(("--xfail-tb",), "skipped", False, False, id="skipped-xfail-tb"),
+            pytest.param(("--xfail-tb",), "passed", True, False, id="xpassed-xfail-tb"),
         ],
     )
-    def test_sections_will_be_shown(self, pytester, args, failed, expected):
-        assert _sections_will_be_shown(pytester.parseconfigure(*args), MagicMock(failed=failed)) is expected
+    def test_sections_will_be_shown(self, pytester, args, outcome, wasxfail, expected):
+        assert _sections_will_be_shown(pytester.parseconfigure(*args), self._report(outcome, wasxfail=wasxfail)) is expected
 
-    @pytest.mark.parametrize(("args", "shown"), [((), False), (("-rP",), True), (("-rA",), True), (("--xfail-tb",), True)], ids=["default", "rP", "rA", "xfail-tb"])
+    @pytest.mark.parametrize(("args", "shown"), [((), False), (("-rP",), True), (("-rA",), True), (("--xfail-tb",), False)], ids=["default", "rP", "rA", "xfail-tb"])
     def test_passed_sections_shown(self, pytester, args, shown):
         """What a connection stage that passes goes by for its snapshot
         (`Carrier.snapshot_passed_exchanges`): in full only where pytest
@@ -418,14 +456,15 @@ class TestReportSectionsBuiltOnlyWhenShown:
         tell what will be shown, so it must not drop anything."""
         config = pytester.parseconfigure()
         config.pluginmanager.unregister(name="terminalreporter")
-        assert _sections_will_be_shown(config, MagicMock(failed=False))
+        assert _sections_will_be_shown(config, self._report("passed"))
 
     @staticmethod
     def _run_hook(
-        config, *, failed: bool, request: httpx.Request | None = None, history: list[httpx.Response] | None = None, stats: ParallelStats | None = None
+        config, *, failed: bool, xfailed: bool = False, request: httpx.Request | None = None, history: list[httpx.Response] | None = None, stats: ParallelStats | None = None
     ) -> list[tuple[str, str]]:
         """Drive the report hook over one recorded exchange, and a parallel
-        stage's ``stats`` when given, returning the sections it attached."""
+        stage's ``stats`` when given, returning the sections it attached.
+        ``xfailed`` makes the report an expected failure's."""
         if request is None:
             request = httpx.Request("GET", "https://example.com/")
         response = httpx.Response(200, json={"a": 1}, request=request, history=history)
@@ -437,7 +476,9 @@ class TestReportSectionsBuiltOnlyWhenShown:
             last_parallel_stats = stats
 
         _start_scenario_hooks(config)
-        report = MagicMock(failed=failed, skipped=False, sections=[])
+        report = MagicMock(failed=failed, skipped=xfailed, sections=[])
+        if not xfailed:
+            del report.wasxfail
         # `cls` is reserved by Mock's own constructor, so it is set afterwards.
         item = MagicMock(config=config, nodeid="t::s")
         item.cls = _Scenario
@@ -453,10 +494,16 @@ class TestReportSectionsBuiltOnlyWhenShown:
             pytest.param((), False, [], id="passed"),
             pytest.param((), True, ["HTTP Request", "HTTP Request (curl)", "HTTP Response"], id="failed"),
             pytest.param(("-rA",), False, ["HTTP Request", "HTTP Request (curl)", "HTTP Response"], id="passed-with-rA"),
+            # pytest prints an expected failure's sections then, no passing stage's.
+            pytest.param(("--xfail-tb",), False, [], id="passed-with-xfail-tb"),
         ],
     )
     def test_hook_formats_only_when_the_sections_will_be_read(self, pytester, args, failed, expected):
         assert [title for title, _ in self._run_hook(pytester.parseconfigure(*args), failed=failed)] == expected
+
+    @pytest.mark.parametrize(("args", "expected"), [((), []), (("--xfail-tb",), ["HTTP Request", "HTTP Request (curl)", "HTTP Response"])], ids=["default", "xfail-tb"])
+    def test_hook_formats_an_expected_failure_under_xfail_tb(self, pytester, args, expected):
+        assert [title for title, _ in self._run_hook(pytester.parseconfigure(*args), failed=False, xfailed=True)] == expected
 
     @pytest.mark.parametrize(
         ("args", "shown"),

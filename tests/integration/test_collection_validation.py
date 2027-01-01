@@ -61,6 +61,23 @@ def test_undefined_variable_warns_at_collection(pytester):
     result.stdout.fnmatch_lines(["*ghost*"])
 
 
+def test_a_warning_is_attributed_to_its_scenario_file(pytester):
+    """pytest's warnings summary says where each warning was raised: in the
+    scenario file, not on the line of pytest's own code that collects it. On
+    no line of the file, which pytest would quote: here that is all of it."""
+    _write(
+        pytester,
+        "test_undef.http.json",
+        {"stages": [{"name": "s", "request": {"url": "https://x.test/{{ ghost }}"}, "response": [{"verify": {"status": 200}}]}]},
+    )
+    result = pytester.runpytest("--collect-only")
+    assert result.ret == 0
+    path = pytester.path / "test_undef.http.json"
+    result.stdout.fnmatch_lines(["test_undef.http.json:0", f"  {path}:0: ScenarioValidationWarning: {path}: [[]HTTPCHAIN003[]] Stage 's': *ghost*", ""], consecutive=True)
+    result.stdout.no_fnmatch_line("*runner.py*")
+    result.stdout.no_fnmatch_line('*"stages"*')
+
+
 def test_toplevel_schema_key_collects_clean(pytester):
     # The documented editor-integration key is stripped by the loader.
     _write(

@@ -104,3 +104,15 @@ def test_active_xfail_does_not_abort(run_scenario, marks):
     """An active xfail's failure is expected and must not abort the chain
     (matching test_xfail_continues for the plain form)."""
     _run_with_marks(run_scenario, marks).assert_outcomes(passed=1, xfailed=1)
+
+
+def test_xfail_tb_formats_the_expected_failure_alone(run_scenario, pytester):
+    """--xfail-tb has pytest print the sections of the stages that failed as
+    expected, and of no stage that passed: only the former's exchange is
+    formatted, which for every passing stage of a suite took its time."""
+    pytester.syspathinsert()
+    exchange = "sum(title.startswith('HTTP') for title, _ in report.sections)"
+    pytester.makepyfile(report_sections=f"def pytest_runtest_logreport(report):\n    if report.when == 'call':\n        print('SECTIONS', report.outcome, {exchange})\n")
+    result = run_scenario({"stages": [stage("known_bug", "/bad", marks=["xfail"]), stage("healthy")]}, args=("-s", "--xfail-tb", "-p", "report_sections"))
+    result.assert_outcomes(xfailed=1, passed=1)
+    result.stdout.fnmatch_lines(["*SECTIONS skipped 3", "*SECTIONS passed 0", "*= XFAILURES =*", "*- HTTP Request -*", "*- HTTP Request (curl) -*", "*- HTTP Response -*"])

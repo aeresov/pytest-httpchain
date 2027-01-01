@@ -5,7 +5,15 @@ from typing import Any
 import pytest
 
 from pytest_httpchain.carrier import Carrier
-from pytest_httpchain.chains import CHAIN_KEY, apply_xdist_group_nodeids, chain_args, join_xdist_group, regroup_carrier_items, warn_on_params_varying_across_stages
+from pytest_httpchain.chains import (
+    CHAIN_KEY,
+    apply_xdist_group_nodeids,
+    chain_args,
+    high_scoped_params,
+    join_xdist_group,
+    regroup_carrier_items,
+    warn_on_params_varying_across_stages,
+)
 from pytest_httpchain.models import Scenario
 
 
@@ -44,6 +52,24 @@ class _ParamItem:
                 indices={name: index for name, (index, _) in params.items()},
                 _arg2scope={name: SimpleNamespace(value=scope) for name, (_, scope) in params.items()},
             )
+
+
+def test_a_pytest_without_the_param_scopes_is_refused_by_name():
+    """pytest keeps them on the callspec under a private name. One that
+    renames it fails a parametrized scenario's collection with what is
+    missing, where an AttributeError from inside the plugin said nothing of
+    pytest."""
+
+    class CallSpec:
+        indices = {"tenant": 0}
+
+    item: Any = SimpleNamespace(callspec=CallSpec())
+    with pytest.raises(pytest.Collector.CollectError) as refused:
+        high_scoped_params(item)
+    assert str(refused.value) == (
+        f"With pytest {pytest.__version__}, pytest-httpchain cannot tell the scope of a test's parameters: "
+        "it reads them from the callspec's '_arg2scope', which CallSpec does not have"
+    )
 
 
 @pytest.mark.parametrize("scope", ["class", "module", "package", "session"])

@@ -44,15 +44,37 @@ type ChainKey = tuple[tuple[str, int], ...]
 CHAIN_KEY: pytest.StashKey[ChainKey] = pytest.StashKey()
 
 
-def high_scoped_params(item: pytest.Item) -> dict[str, int]:
-    """The param index of each parametrized fixture above function scope in the
-    item's closure, read the way pytest's own param-major reordering reads them
-    (``_arg2scope`` is private, but it is what pytest keys that reordering by).
-    Stage ``parametrize`` is function-scoped, so it never appears here."""
+def param_scopes(item: pytest.Item) -> dict[str, str]:
+    """The scope of each name ``item`` has a param for, a fixture's own
+    ``params`` and a ``parametrize`` alike: an indirect parametrize's in place
+    of its fixture's. An item without params has none.
+
+    Read the way pytest's own param-major reordering reads them: the
+    callspec's ``_arg2scope`` is private, but it is what pytest keys that
+    reordering by. Nothing public tells them, and a scenario's chains hang on
+    them, so a pytest without it is refused by name.
+    """
     callspec = getattr(item, "callspec", None)
     if callspec is None:
         return {}
-    return {name: index for name, index in callspec.indices.items() if callspec._arg2scope[name].value != "function"}
+    scopes = getattr(callspec, "_arg2scope", None)
+    if scopes is None:
+        raise pytest.Collector.CollectError(
+            f"With pytest {pytest.__version__}, pytest-httpchain cannot tell the scope of a test's parameters: "
+            f"it reads them from the callspec's '_arg2scope', which {type(callspec).__name__} does not have"
+        )
+    return {name: scope.value for name, scope in scopes.items()}
+
+
+def high_scoped_params(item: pytest.Item) -> dict[str, int]:
+    """The param index of each parametrized fixture above function scope in the
+    item's closure (`param_scopes`). Stage ``parametrize`` is function-scoped,
+    so it never appears here."""
+    callspec = getattr(item, "callspec", None)
+    if callspec is None:
+        return {}
+    scopes = param_scopes(item)
+    return {name: index for name, index in callspec.indices.items() if scopes[name] != "function"}
 
 
 def chain_args(items: Iterable[pytest.Item]) -> dict[type[Carrier], frozenset[str]]:
@@ -210,13 +232,12 @@ def warn_on_params_varying_across_stages(cls: type[Carrier], items: list[pytest.
     params: dict[str, set[int]] = {}
     scopes: dict[str, str] = {}
     for item in items:
-        if (callspec := getattr(item, "callspec", None)) is None:
-            continue
+        item_scopes = param_scopes(item)
         for name, index in high_scoped_params(item).items():
             if name not in split_by:
                 stages.setdefault(name, set()).add(stage_index(item))
                 params.setdefault(name, set()).add(index)
-                scopes[name] = callspec._arg2scope[name].value
+                scopes[name] = item_scopes[name]
     scenario = cls.scenario
     for name, indices in stages.items():
         if scenario is None or len(indices) < 2 or len(params[name]) < 2:

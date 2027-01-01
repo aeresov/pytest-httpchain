@@ -586,9 +586,11 @@ A scenario's stages form an ordered chain over shared state, so they must all
 run on the same worker, in order. Modes that distribute tests individually —
 `--dist load` (the default when only `-n` is given), `--dist each`, and
 `--dist worksteal` — would scatter the chain across workers and are rejected
-at collection time (the error names the supported modes). Different scenarios
-never share state, so scenario-level distribution is safe under the supported
-modes.
+at collection time (each scenario file's error names it and the supported
+modes). A run that starts no workers has no chain to scatter, so
+`pytest -n 4 --collect-only` lists the tests under any mode. Different
+scenarios never share state, so scenario-level distribution is safe under the
+supported modes.
 
 The supported modes decide what runs together from each test's node id (plus,
 under `--dist loadgroup`, its `xdist_group` marks), so a few things a scenario
