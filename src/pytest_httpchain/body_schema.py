@@ -1249,9 +1249,11 @@ class _LocalFiles:
             raise _Refused(f"names {shown}, which is not a local file path: {e}") from e
         # As a scenario's $include has it: a file that is not there is not
         # found, wherever it would be, and one that is there but outside the
-        # root is refused.
+        # root is refused. By os.path: a name the system refuses to look for
+        # (one too long) is not there, where Path.exists() raises up to
+        # Python 3.13.
         named = _shown(str(path))
-        if not path.exists():
+        if not os.path.exists(path):
             raise _Refused(f"names {named}, which does not exist", missing=True)
         if self._root is not None and not path.resolve().is_relative_to(self._root):
             raise _Refused(f"names {named}, outside the reference root {self._root}: a schema's references must stay within it, as a scenario's $include must")

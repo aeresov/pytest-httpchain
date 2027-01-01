@@ -196,6 +196,19 @@ def validate_schema_file_ref(value: Any, handler: ValidatorFunctionWrapHandler) 
 # What some of jmespath's messages start with, before the reason: the
 # refusal's own words over again.
 _JMESPATH_LEAD_IN = re.compile(r"^(?:Invalid|Bad) jmespath expression: ", re.IGNORECASE)
+# The parser's reason: what it says, which may name the token it stopped at,
+# then the column and that token, whole.
+_JMESPATH_PARSE_ERROR = re.compile(r'(?P<said>.*): Parse error at column (?P<column>\d+), token "(?P<token>.*)" \((?P<kind>\w+)\)')
+# As much of a text the parser quotes as a refusal shows: what a failure's
+# line shows of a value (`failure_text._SHOWN_MAX`), which a model cannot
+# import.
+_JMESPATH_SHOWN_MAX = 200
+
+
+def _cut(text: str) -> str:
+    """``text`` whole, or its first `_JMESPATH_SHOWN_MAX` characters and how
+    many it has, as a failure's line cuts a value (`redaction.cut`)."""
+    return text if len(text) <= _JMESPATH_SHOWN_MAX else f"{text[:_JMESPATH_SHOWN_MAX]}... ({len(text)} characters)"
 
 
 def _invalid_jmespath(e: Exception, rendered: bool = False) -> str:
@@ -205,7 +218,9 @@ def _invalid_jmespath(e: Exception, rendered: bool = False) -> str:
     names the column; the lines after it draw the expression with a caret
     under it. Any other exception says nothing of the expression (jmespath
     1.0.0's cache raised a ``TypeError`` once it held 128), so its text is
-    no reason.
+    no reason. The reason quotes the token the parser stopped at, however
+    long, and may name it in what it says too: each is cut (`_cut`), and
+    the column between them kept.
 
     An expression a template ``rendered`` gets no reason either: the reason
     quotes the token the parser stopped at, which is then a value's text, a
@@ -215,6 +230,10 @@ def _invalid_jmespath(e: Exception, rendered: bool = False) -> str:
     if rendered or not isinstance(e, jmespath.exceptions.ParseError | jmespath.exceptions.EmptyExpressionError):
         return message
     reason = _JMESPATH_LEAD_IN.sub("", str(e).partition("\n")[0]).removesuffix(":").removesuffix(", for expression")
+    if parsed := _JMESPATH_PARSE_ERROR.fullmatch(reason):
+        reason = f'{_cut(parsed["said"])}: Parse error at column {parsed["column"]}, token "{_cut(parsed["token"])}" ({parsed["kind"]})'
+    else:
+        reason = _cut(reason)
     return f"{message}: {reason}" if reason else message
 
 

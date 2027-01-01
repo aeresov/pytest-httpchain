@@ -123,6 +123,47 @@ class TestJMESPathExpression:
         assert [error["msg"] for error in exc_info.value.errors()] == [f"Value error, Invalid JMESPath expression: {reason}"]
 
     @pytest.mark.parametrize(
+        ("value", "reason"),
+        [
+            # What the parser says names the token, and is 200 characters with one of 182.
+            pytest.param("a " + "b" * 182, f'Unexpected token: {"b" * 182}: Parse error at column 2, token "{"b" * 182}" (UNQUOTED_IDENTIFIER)', id="statement-at-the-bound"),
+            pytest.param(
+                "a " + "b" * 183,
+                f'Unexpected token: {"b" * 182}... (201 characters): Parse error at column 2, token "{"b" * 183}" (UNQUOTED_IDENTIFIER)',
+                id="statement-over-the-bound",
+            ),
+            pytest.param(
+                "a " + "b" * 200,
+                f'Unexpected token: {"b" * 182}... (218 characters): Parse error at column 2, token "{"b" * 200}" (UNQUOTED_IDENTIFIER)',
+                id="token-at-the-bound",
+            ),
+            pytest.param(
+                "a " + "b" * 201,
+                f'Unexpected token: {"b" * 182}... (219 characters): Parse error at column 2, token "{"b" * 200}... (201 characters)" (UNQUOTED_IDENTIFIER)',
+                id="token-over-the-bound",
+            ),
+            # A statement that names the token's kind, not the token.
+            pytest.param(
+                f"foo.'{'x' * 3000}' bar",
+                f"Expecting: ['quoted_identifier', 'unquoted_identifier', 'lbracket', 'lbrace'], got: literal: Parse error at column 4, "
+                f'token "{"x" * 200}... (3000 characters)" (LITERAL)',
+                id="long-literal",
+            ),
+            # The lexer's statement is the whole reason, and names what it read.
+            pytest.param(f'`"{"b" * 189}`', f'Bad token "{"b" * 189}', id="lexer-at-the-bound"),
+            pytest.param(f'`"{"b" * 190}`', f'Bad token "{"b" * 189}... (201 characters)', id="lexer-over-the-bound"),
+        ],
+    )
+    def test_refusal_cuts_what_the_parser_quotes(self, value, reason):
+        """The parser's message quotes the token it stopped at, whole, and
+        once more in what it says of it: a literal of 3000 characters made a
+        message of over 6000. Each is cut as a failure's line cuts a value,
+        at 200 characters, saying how many it has; the column stays."""
+        with pytest.raises(ValidationError) as exc_info:
+            validate(JMESPathExpression, value)
+        assert [error["msg"] for error in exc_info.value.errors()] == [f"Value error, Invalid JMESPath expression: {reason}"]
+
+    @pytest.mark.parametrize(
         "value",
         [
             pytest.param("a CANARY", id="unquoted-identifier"),

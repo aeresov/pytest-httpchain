@@ -11,6 +11,7 @@ import importlib
 import json
 import re
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -1079,6 +1080,17 @@ def _schema_errors(tmp_path, scenario):
         pytest.param({"stages": [_stage(request={"url": "http://server/x", "data": {"a": 1}})]}, "stages -> 0 -> request -> data", "'body'", id="data-key-of-another-client"),
         # Field names are lower case: another case is the field all the same.
         pytest.param({"stages": [_stage(request={"URL": "http://server/x"})]}, "stages -> 0 -> request -> URL", "'url'", id="another-case"),
+        # And another client's key in another case is that key.
+        pytest.param(
+            {"stages": [_stage(request={"url": "http://server/x", "JSON": {"a": 1}})]},
+            "stages -> 0 -> request -> JSON",
+            '"body": {"json": ...}',
+            id="json-key-of-another-client-in-capitals",
+        ),
+        pytest.param(
+            {"stages": [_stage(request={"url": "http://server/x", "Json": {"a": 1}})]}, "stages -> 0 -> request -> Json", '"body": {"json": ...}', id="json-key-capitalized"
+        ),
+        pytest.param({"stages": [_stage(request={"url": "http://server/x", "Data": {"a": 1}})]}, "stages -> 0 -> request -> Data", "'body'", id="data-key-capitalized"),
     ],
 )
 def test_unknown_key_names_the_field_meant(tmp_path, scenario, where, meant):
@@ -1341,12 +1353,21 @@ class TestDeepSysPath:
     order listed ahead of the current directory (`check_scenario_deep`)."""
 
     MODULE = "deep_syspath_probe"
-    # A module the probe imports from a directory of its own.
-    VENDORED = "deep_syspath_vendored"
+    # A module the probe imports from a directory of its own. Its name
+    # starts with the probe's, and it is none of its submodules.
+    VENDORED = "deep_syspath_probe_vendored"
+    # What the probe puts in ``sys.modules`` itself.
+    MADE = "deep_syspath_made"
+    # A module that cannot import twice, as one that sets a start method or
+    # registers a metric cannot: it defines ``check``.
+    ONCE = (
+        "from pathlib import Path\n\nmarker = Path(__file__).with_suffix('.imported')\nif marker.exists():\n    raise RuntimeError('imported twice')\n"
+        "marker.touch()\n\n\ndef check(response):\n    return None\n"
+    )
 
     @classmethod
     def _forget(cls):
-        for name in [name for name in sys.modules if name.partition(".")[0] in (cls.MODULE, cls.VENDORED)]:
+        for name in [name for name in sys.modules if name.startswith("deep_syspath_")]:
             del sys.modules[name]
 
     @pytest.fixture(autouse=True)
@@ -1380,6 +1401,12 @@ class TestDeepSysPath:
     def _not_found(cls, function):
         """The finding for a ``function`` the imported copy does not define."""
         return (C.IMPORT_FAILED, f"Cannot import function '{cls.MODULE}:{function}': Function '{function}' not found in module '{cls.MODULE}'")
+
+    @classmethod
+    def _no_module(cls, function):
+        """The finding for a ``function`` of the module where no directory
+        holds one."""
+        return (C.IMPORT_FAILED, f"Cannot import function '{cls.MODULE}:{function}': Failed to import module '{cls.MODULE}': No module named '{cls.MODULE}'")
 
     def test_directories_in_the_order_given(self, tmp_path):
         """The first directory's module is the one imported: the function only
@@ -1458,10 +1485,7 @@ class TestDeepSysPath:
         (tmp_path / "a" / "pytest.ini").write_text("[pytest]\n")
         (tmp_path / "b" / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
         self._module_in(tmp_path / "b" / "helpers", "in_helpers")
-        assert self._deep_paths([tmp_path / "a", tmp_path / "b"], "in_helpers") == [
-            [(C.IMPORT_FAILED, f"Cannot import function '{self.MODULE}:in_helpers': Failed to import module '{self.MODULE}': No module named '{self.MODULE}'")],
-            [],
-        ]
+        assert self._deep_paths([tmp_path / "a", tmp_path / "b"], "in_helpers") == [[self._no_module("in_helpers")], []]
 
     @classmethod
     def _two_projects(cls, tmp_path):
@@ -1483,30 +1507,153 @@ class TestDeepSysPath:
         makes."""
         assert self._deep_paths(self._two_projects(tmp_path), "in_a", "in_b") == [[self._not_found("in_b")], [self._not_found("in_a")]]
 
-    @pytest.mark.parametrize("init", [True, False], ids=["package", "namespace-package"])
-    def test_a_package_of_another_project_goes_with_its_modules(self, tmp_path, init):
+    def test_a_third_project_is_held_to_its_own_path_too(self, tmp_path):
+        """Each file is checked against what its own path finds, whatever the
+        files before it imported: a third project, whose path holds no
+        module of the name, is told so, though the second one's is the one
+        imported last."""
+        projects = self._two_projects(tmp_path)
+        (tmp_path / "c").mkdir()
+        (tmp_path / "c" / "pytest.ini").write_text("[pytest]\n")
+        assert self._deep_paths([*projects, tmp_path / "c"], "in_b") == [[self._not_found("in_b")], [], [self._no_module("in_b")]]
+
+    def test_a_pythonpath_above_the_project(self, tmp_path):
+        """``pythonpath = ../lib``: the module one project imported from the
+        directory that names is not the next project's, which has none."""
+        _skip_if_ancestors_set_a_rootdir(tmp_path)
+        for name in ("a", "b"):
+            (tmp_path / name / "proj").mkdir(parents=True)
+            (tmp_path / name / "proj" / "pytest.ini").write_text("[pytest]\npythonpath = ../lib\n")
+        self._module_in(tmp_path / "a" / "lib", "in_a")
+        assert self._deep_paths([tmp_path / "a" / "proj", tmp_path / "b" / "proj"], "in_a") == [[], [self._no_module("in_a")]]
+
+    def test_a_module_the_first_project_found_in_the_current_directory(self, tmp_path, monkeypatch):
+        """The current directory is on every file's path, behind its
+        ``pythonpath``. A module a project without one of its own imported
+        from there stood in for the module the next project's ``pythonpath``
+        holds, which a run on that project alone, and pytest, import."""
+        _skip_if_ancestors_set_a_rootdir(tmp_path)
+        for name in ("a", "b"):
+            (tmp_path / name).mkdir()
+        (tmp_path / "a" / "pytest.ini").write_text("[pytest]\n")
+        (tmp_path / "b" / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
+        self._module_in(tmp_path / "b" / "helpers", "in_b")
+        monkeypatch.chdir(self._module_in(tmp_path / "cwd", "in_cwd"))
+        assert self._deep_paths([tmp_path / "a", tmp_path / "b"], "in_cwd", "in_b") == [[self._not_found("in_b")], [self._not_found("in_cwd")]]
+
+    @pytest.mark.parametrize(
+        "linked",
+        [
+            pytest.param(False, id="listed-by-both"),
+            pytest.param(True, id="by-a-link-on-sys-path", marks=pytest.mark.skipif(sys.platform == "win32", reason="making a symbolic link takes a privilege there")),
+        ],
+    )
+    def test_a_module_both_projects_find_in_one_file_is_imported_once(self, tmp_path, monkeypatch, linked):
+        """Two projects of a monorepo whose ``pythonpath`` both name one
+        shared directory, beside their own: the module there is one file for
+        both, and the second project's file is checked against the module
+        the first one's imported. Imported anew, a module that cannot import
+        twice (it sets a start method, registers a metric) was a finding
+        against the second project, which passes alone.
+
+        One file under two names too: a directory the process's own path
+        reaches by a link, and the second project's ``pythonpath`` names."""
+        _skip_if_ancestors_set_a_rootdir(tmp_path)
+        (tmp_path / "common").mkdir()
+        (tmp_path / "common" / f"{self.MODULE}.py").write_text(self.ONCE)
+        for name in ("a", "b"):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / "pytest.ini").write_text("[pytest]\npythonpath = helpers ../common\n")
+        if linked:
+            (tmp_path / "a" / "pytest.ini").write_text("[pytest]\n")
+            (tmp_path / "link").symlink_to(tmp_path / "common", target_is_directory=True)
+            monkeypatch.syspath_prepend(str(tmp_path / "link"))
+        assert self._deep_paths([tmp_path / "a", tmp_path / "b"], "check") == [[], []]
+
+    @classmethod
+    def _packages(cls, tmp_path, a, b, pythonpath="helpers", calls=("checks:in_a",)):
+        """Projects ``a`` and ``b`` side by side, each with ``pythonpath``,
+        and each one's scenario, which ``calls`` functions of a package
+        named alike in both: ``in_a`` from its ``checks`` module. ``a`` and
+        ``b`` say what each project's ``helpers`` directory holds of the
+        package: its ``checks``, which defines ``in_a`` or ``in_b``, in a
+        package with an ``__init__.py`` (True) or without (False), its
+        directory alone ("empty"), or nothing (None)."""
+        _skip_if_ancestors_set_a_rootdir(tmp_path)
+        files = []
+        for name, holds in (("a", a), ("b", b)):
+            (helpers := tmp_path / name / "helpers").mkdir(parents=True)
+            (tmp_path / name / "pytest.ini").write_text(f"[pytest]\npythonpath = {pythonpath}\n")
+            if holds is not None:
+                (helpers / cls.MODULE).mkdir()
+            if holds is True:
+                (helpers / cls.MODULE / "__init__.py").write_text("")
+            if holds in (True, False):
+                (helpers / cls.MODULE / "checks.py").write_text(f"def in_{name}(response):\n    return None\n")
+            files.append(_write(tmp_path / name, [_stage(response=[{"verify": {"user_functions": [f"{cls.MODULE}.{call}" for call in calls]}}])]))
+        return files
+
+    @pytest.mark.parametrize(
+        ("a", "b", "on_sys_path"),
+        [
+            pytest.param(True, True, False, id="package"),
+            pytest.param(False, False, False, id="namespace-package"),
+            # A directory of the package's name on the process's own path (the
+            # current directory's `tests/` under `python -m`, a stray one in
+            # site-packages) is a part of such a package for every project.
+            pytest.param(False, False, True, id="namespace-package-sys-path-holds-a-part-of"),
+            pytest.param(False, True, False, id="namespace-package-then-package"),
+            pytest.param(True, False, False, id="package-then-namespace-package"),
+        ],
+    )
+    def test_a_package_of_another_project_goes_with_its_modules(self, tmp_path, monkeypatch, a, b, on_sys_path):
         """The same of a package both projects name alike, with an
         ``__init__.py`` or without: the second one's file is checked against
         its own package's module."""
-        _skip_if_ancestors_set_a_rootdir(tmp_path)
-        files = []
-        for name in ("a", "b"):
-            (package := tmp_path / name / "helpers" / self.MODULE).mkdir(parents=True)
-            (tmp_path / name / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
-            if init:
-                (package / "__init__.py").write_text("")
-            (package / "checks.py").write_text(f"def in_{name}(response):\n    return None\n")
-            files.append(_write(tmp_path / name, [_stage(response=[{"verify": {"user_functions": [f"{self.MODULE}.checks:in_a"]}}])]))
+        if on_sys_path:
+            (tmp_path / "elsewhere" / self.MODULE).mkdir(parents=True)
+            monkeypatch.syspath_prepend(str(tmp_path / "elsewhere"))
+        assert [[d.message for d in result.diagnostics] for _, result in validate_paths(self._packages(tmp_path, a, b), deep=True)] == [
+            [],
+            [f"Cannot import function '{self.MODULE}.checks:in_a': Function 'in_a' not found in module '{self.MODULE}.checks'"],
+        ]
+
+    @pytest.mark.parametrize(
+        ("a", "b", "missing"),
+        [
+            pytest.param(True, None, MODULE, id="package"),
+            pytest.param(False, None, MODULE, id="namespace-package"),
+            # The second project has a part of the package, without the module.
+            pytest.param(False, "empty", f"{MODULE}.checks", id="namespace-package-without-the-module"),
+        ],
+    )
+    def test_a_package_the_next_project_lacks_goes_too(self, tmp_path, a, b, missing):
+        """The second project's path holds no package of the name, or none
+        of its module: its file is told so, as it is alone."""
+        assert [[d.message for d in result.diagnostics] for _, result in validate_paths(self._packages(tmp_path, a, b), deep=True)] == [
+            [],
+            [f"Cannot import function '{self.MODULE}.checks:in_a': Failed to import module '{self.MODULE}.checks': No module named '{missing}'"],
+        ]
+
+    def test_a_package_without_init_keeps_what_both_projects_find_in_one_file(self, tmp_path):
+        """A package without an ``__init__.py`` may have a part in each
+        project and one in a directory both list, as ``google`` has parts of
+        several distributions. Its module there is one file for both, and is
+        imported once; the module each project holds itself is its own."""
+        files = self._packages(tmp_path, False, False, pythonpath="helpers ../common", calls=("checks:in_a", "once:check"))
+        (tmp_path / "common" / self.MODULE).mkdir(parents=True)
+        (tmp_path / "common" / self.MODULE / "once.py").write_text(self.ONCE)
         assert [[d.message for d in result.diagnostics] for _, result in validate_paths(files, deep=True)] == [
             [],
             [f"Cannot import function '{self.MODULE}.checks:in_a': Function 'in_a' not found in module '{self.MODULE}.checks'"],
         ]
 
     def test_what_a_project_imported_from_elsewhere_is_kept(self, tmp_path):
-        """Only what a project's ``pythonpath`` directories hold themselves
-        is imported anew for the next project. A module found elsewhere stays
-        though it lies below one, as a ``.venv`` lies below ``pythonpath =
-        .``: a third-party package may not import twice."""
+        """Only what the next project's path finds in another file, or no
+        longer finds, is imported anew for it. A module both paths find in
+        one file stays though it lies below the first project's directory,
+        as a ``.venv`` lies below ``pythonpath = .``: a third-party package
+        may not import twice."""
         projects = self._two_projects(tmp_path)
         (vendor := tmp_path / "a" / "helpers" / "vendor").mkdir()
         (vendor / f"{self.VENDORED}.py").write_text("")
@@ -1514,6 +1661,43 @@ class TestDeepSysPath:
             module.write(f"\n\nimport {self.VENDORED}\n")
         assert self._deep_paths(projects, "in_b", syspaths=[vendor]) == [[self._not_found("in_b")], []]
         assert self.VENDORED in sys.modules
+
+    def test_what_a_project_found_by_its_own_means_is_kept(self, tmp_path):
+        """A module one project's code imported from a directory it put on
+        ``sys.path`` itself, which no file's path names: the next path does
+        not find it, and none did, so it stays, for the code that finds it
+        again to have it once."""
+        projects = self._two_projects(tmp_path)
+        (vendor := tmp_path / "vendor").mkdir()
+        (vendor / f"{self.VENDORED}.py").write_text("")
+        with (tmp_path / "a" / "helpers" / f"{self.MODULE}.py").open("a") as module:
+            module.write(f"\n\nsys.path.insert(0, {str(vendor)!r})\nimport {self.VENDORED}\n")
+        assert self._deep_paths(projects, "in_b") == [[self._not_found("in_b")], []]
+        assert self.VENDORED in sys.modules
+
+    def test_what_is_no_module_found_in_a_file_is_left_alone(self, tmp_path):
+        """A project's code may leave in ``sys.modules`` what no file tells
+        of: a ``None``, which blocks an import; a module it made itself,
+        which has no spec, or has something else for one; a module whose
+        spec names an origin that is no file to load, as a built-in module's
+        does, or none, though the next project holds a file of its name.
+        Each stays, and the run goes on."""
+        projects = self._two_projects(tmp_path)
+        made = {kind: f"{self.MADE}_{kind}" for kind in ("bare", "odd", "unplaced", "virtual")}
+        with (tmp_path / "a" / "helpers" / f"{self.MODULE}.py").open("a") as module:
+            module.write(
+                f"\n\nfrom importlib.machinery import ModuleSpec\nfrom importlib.util import module_from_spec\n\n"
+                f"sys.modules[{self.MADE!r}] = None\n"
+                f"sys.modules[{made['bare']!r}] = type(sys)({made['bare']!r})\n"
+                f"sys.modules[{made['odd']!r}] = type(sys)({made['odd']!r})\n"
+                f"sys.modules[{made['odd']!r}].__spec__ = 'no spec'\n"
+                f"sys.modules[{made['unplaced']!r}] = module_from_spec(ModuleSpec({made['unplaced']!r}, None, origin=__file__))\n"
+                f"sys.modules[{made['virtual']!r}] = module_from_spec(ModuleSpec({made['virtual']!r}, None))\n"
+            )
+        (tmp_path / "b" / "helpers" / f"{made['virtual']}.py").write_text("")
+        assert self._deep_paths(projects, "in_b") == [[self._not_found("in_b")], []]
+        assert sys.modules[self.MADE] is None
+        assert set(made.values()) <= set(sys.modules)
 
     def test_a_module_the_process_held_before_the_run_stays(self, tmp_path, monkeypatch):
         """A host that imported a project's module before it validates is
@@ -1523,6 +1707,30 @@ class TestDeepSysPath:
         held = importlib.import_module(self.MODULE)
         self._deep_paths(projects, "in_a")
         assert sys.modules[self.MODULE] is held
+
+    def test_a_package_the_process_held_keeps_what_the_run_imports_from_it(self, tmp_path, monkeypatch):
+        """A submodule comes from the package held, whatever the path: it
+        stays with it, where forgetting it would import the same file a
+        second time for the next project's file."""
+        files = self._packages(tmp_path, True, True)
+        (tmp_path / "a" / "helpers" / self.MODULE / "checks.py").write_text(self.ONCE.replace("check", "in_a"))
+        monkeypatch.syspath_prepend(str(tmp_path / "a" / "helpers"))
+        importlib.import_module(self.MODULE)
+        assert [result.diagnostics for _, result in validate_paths(files, deep=True)] == [[], []]
+
+    def test_a_submodule_the_process_held_stays_where_its_parent_goes(self, tmp_path, monkeypatch):
+        """Every module the process had before the run stays, one below a
+        module that is forgotten too."""
+        projects = self._two_projects(tmp_path)
+        monkeypatch.setitem(sys.modules, f"{self.MODULE}.held", held := types.ModuleType(f"{self.MODULE}.held"))
+        assert self._deep_paths(projects, "in_a") == [[], [self._not_found("in_a")]]
+        assert sys.modules[f"{self.MODULE}.held"] is held
+
+    def test_a_run_that_imports_nothing_has_no_import_path(self, tmp_path, monkeypatch):
+        """Only a deep run imports, so only it reads the current directory
+        for the path it imports from."""
+        monkeypatch.setattr(validation_validate, "import_path", lambda syspaths: pytest.fail("a run that imports nothing needs no import path"))
+        assert [result.diagnostics for _, result in validate_paths([_write(tmp_path, [_stage()])])] == [[]]
 
     def test_a_pythonpath_pytest_refuses_stops_a_deep_run_only(self, tmp_path, monkeypatch):
         """Before any file is validated, as a depth pytest refuses does. A

@@ -144,7 +144,7 @@ def ack_accepted(message: dict) -> bool:
     return message["body"]["status"] == "ACCEPTED"
 ```
 
-HTTP-only settings have nothing to work on here and are refused on a connection stage (`HTTPCHAIN041`): `verify.status`, `verify.headers`, the body text checks (`verify.body.contains`, `not_contains`, `matches`, `not_matches`), `save.regex`, `response_codec`, `parallel` and reading `response`. A stage without a message (no `expect` and no `open: true`, or an `absent` expect) cannot run the checks that need one (`HTTPCHAIN043`). A stage that never runs is held to none of this, nor to naming a declared connection (`HTTPCHAIN042`): one a mark keeps pytest from calling (`skip`, `xfail(run=False)`), or one with `skip_if: true`.
+HTTP-only settings have nothing to work on here and are refused on a connection stage (`HTTPCHAIN041`): `verify.status`, `verify.headers`, the body text checks (`verify.body.contains`, `not_contains`, `matches`, `not_matches`), `save.regex`, `response_codec`, `parallel` and reading `response`. A stage without a message (no `expect` and no `open: true`, or an `absent` expect) cannot run the checks that need one (`HTTPCHAIN043`). A stage that never runs is held to none of this, nor to naming a declared connection (`HTTPCHAIN042`): one a mark, its own or the scenario's, keeps pytest from calling (`skip`, `xfail(run=False)`, or a `skipif` whose condition is true as written, such as `skipif(True, reason='...')`), or one with `skip_if: true`. A stage that may run is checked: one whose `skipif` condition pytest works out in the run (`skipif('sys.platform == "win32"')`), or whose `skip_if` is a template.
 
 ## Retries
 

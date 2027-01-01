@@ -85,10 +85,13 @@ A file you name is validated whatever its name. One named anything but `.json`
 or `.jsonc` gets an `HTTPCHAIN013` warning: pytest would not collect it. Nor
 would it collect one not named `test_<name>.<suffix>.json` or `.jsonc`, by
 `--suffix` or else the suffix your pytest configuration sets: the text report
-says so under the file, in a `note:` line. Where one run names the files of two
-projects, a file of the second is judged by the suffix its own project's
-configuration sets, unless `--suffix` or `--root-path` is given. A note is no
-finding: it changes neither the exit code nor the JSON payload.
+says so under the file, in a `note:` line. A file the default root does not
+hold (see [Common options](#common-options)), as when one run names the files
+of two projects side by side, is judged by the suffix its own project's
+configuration sets, unless `--suffix` or `--root-path` is given. A project
+inside that root, with a configuration of its own, is judged by the root's
+suffix: one pytest run on these paths collects by it. A note is no finding: it
+changes neither the exit code nor the JSON payload.
 
 Findings carry a stable `HTTPCHAINxxx` code and a severity — see
 [Validation diagnostics](diagnostics.md) for the full table.

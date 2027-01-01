@@ -179,10 +179,12 @@ def _field_meant(loc: tuple[int | str, ...]) -> str | None:
     model, key = model_at(Scenario, loc[:-1]), loc[-1]
     if model is None or not isinstance(key, str):
         return None
+    # Every field's name is lower case, and so is every key of the table: a
+    # key in another case is compared as one.
+    key = key.lower()
     if (model, key) in _OTHER_CLIENTS_KEYS:
         return _OTHER_CLIENTS_KEYS[model, key]
-    # Every field's name is lower case, so a key in another case is compared as one.
-    close = difflib.get_close_matches(key.lower(), model.model_fields, n=1, cutoff=_MISSPELLING)
+    close = difflib.get_close_matches(key, model.model_fields, n=1, cutoff=_MISSPELLING)
     return repr(close[0]) if close else None
 
 

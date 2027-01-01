@@ -108,6 +108,12 @@ class TestSiblingMergePolicy:
                 "stages[3]",
                 id="a-list-a-reference-brings-beside-another",
             ),
+            # Or by one into the document itself.
+            pytest.param(
+                {"base.json": {"stages": [{}, {}]}, "main.json": {"$merge": "base.json", "stages": {"$ref": "#/fragments/more"}, "fragments": {"more": [{}, _CONFLICT]}}},
+                "stages[3]",
+                id="a-list-a-reference-into-the-document-brings-beside-another",
+            ),
             # Two references deep: each one's items go ahead.
             pytest.param(
                 {

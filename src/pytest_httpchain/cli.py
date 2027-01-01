@@ -5,6 +5,7 @@
 import importlib.metadata
 import io
 import json
+import os
 import re
 import sys
 from collections import Counter
@@ -291,26 +292,31 @@ def _not_collected(paths: list[Path], suffix: str | None, root_path: Path | None
     never runs. By ``--suffix`` when given, else by the suffix pytest's
     configuration sets for the paths, as a directory is searched, whose
     files are collected by construction. A file the run's root does not
-    hold (files of two projects in one run) is judged by the suffix its own
-    project's configuration sets, as it is held to that project's root and
-    depth (`validate_paths`): the run's is the first project's, by which a
-    file its own project's run collects would be said not to be. Nothing is
-    said where the suffix cannot be read: a run over files needs none, and
-    does not stop on it."""
+    hold (files of two projects side by side in one run) is judged by the
+    suffix its own project's configuration sets, as it is held to that
+    project's root and depth (`validate_paths`): the run's is the first
+    project's, by which a file its own project's run collects would be said
+    not to be. A project inside the run's root is judged by the run's, as
+    one pytest run on the paths collects. Nothing is said where the suffix
+    cannot be read: a run over files needs none, and does not stop on it."""
 
     def configured(of: list[Path]) -> str | None:
         try:
             return configured_suffix(of)
-        except DiscoveryError:
+        # An OSError where the current directory, from which the
+        # configuration is looked for last, was deleted under the command.
+        except (DiscoveryError, OSError):
             return None
 
     run_suffix = suffix if suffix is not None else configured(paths)
-    run_root = root_path if root_path is not None else pytest_rootdir(paths)
+    # The root pytest determines, which some file may lie outside: an option
+    # that sets the suffix, or the root, holds for every file.
+    run_root = pytest_rootdir(paths) if suffix is None and root_path is None else None
 
     def note(path: Path, result: ValidateResult) -> str | None:
         if any(d.code in _NOTHING_CHECKED for d in result.diagnostics):
             return None
-        own = suffix is None and root_path is None and not absolute(path).is_relative_to(run_root)
+        own = run_root is not None and not absolute(path).is_relative_to(run_root)
         by = configured([path]) if own else run_suffix
         if by is None or scenario_file_pattern(by).fullmatch(path.name):
             return None
@@ -351,6 +357,16 @@ def validate(
         results = validate_paths(paths, suffix=suffix, ref_parent_traversal_depth=ref_parent_traversal_depth, root_path=root_path, deep=deep, syspaths=list(syspath or []))
     except DiscoveryError as e:
         _fail(str(e))
+    except OSError:
+        # What is checked is what a pytest run from the current directory
+        # would collect: a relative path, the root where no configuration
+        # file sets it and the --deep import path are read from it. Deleted
+        # under the command, it is what could not be read.
+        try:
+            os.getcwd()
+        except OSError as e:
+            _fail(f"cannot read the current directory: {e.strerror}")
+        raise
 
     def passed(result: ValidateResult) -> bool:
         return result.valid and not (strict and result.warnings)
@@ -621,7 +637,12 @@ def _read_stdin() -> str:
     """The text standard input holds, less a byte-order mark: one is
     allowed there, as in a file. Read as UTF-8 whatever the stream's
     encoding, as a file is: it is a file's bytes, or another command's,
-    and read in a code page, `José` comes out `JosÃ©` with no error."""
+    and read in a code page, `José` comes out `JosÃ©` with no error.
+
+    An OSError where there is none to read: a process started with its
+    standard input closed (``<&-``) has no ``sys.stdin``."""
+    if sys.stdin is None:
+        raise OSError("it is closed")
     _reconfigure(sys.stdin, encoding="utf-8", errors="strict")
     return sys.stdin.read().removeprefix("\ufeff")
 

@@ -6,7 +6,7 @@ Never run at collection time; every finding is a warning.
 import inspect
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -47,33 +47,19 @@ def check_scenario_deep(
     compatibility, and connection adapters. What one of these checks raises
     is a finding too (`_contained`).
 
-    Imports user modules, so while the checks run, ``syspaths``
-    (``--syspath``, and after them the ``pythonpath`` directories of
-    pytest's configuration, which `validate_paths` adds), resolved, in the
-    order given, and then the current directory are put at the front of
-    ``sys.path``, each once, one it holds
-    already too. That is pytest's order: its ``pythonpath`` entries go to
-    the front in the order listed, whether or not ``sys.path`` holds them,
-    ahead of the current directory under ``python -m pytest``. So where two
-    of these directories hold a module of the same name, the one imported
-    is the one a test run with them as its ``pythonpath`` imports. Not
-    modelled: in pytest's default import mode (``prepend``), a run also puts
-    the directory it imports each ``conftest.py`` and test module from
-    first, ahead of its ``pythonpath``: their own, or for one in a package,
-    the directory above the outermost package holding it. Such a directory
-    goes first among ``syspaths`` for the copy the run imports to be the
-    one checked. ``sys.path`` is restored
-    afterwards. ``ref_bounds`` is what a body schema's references to files
-    are held to, the root and the parent traversal depth the scenario's own
-    references were loaded under.
+    Imports user modules, so while the checks run, ``sys.path`` is the
+    scenario's import path (`import_path`): ``syspaths`` (``--syspath``, and
+    after them the ``pythonpath`` directories of pytest's configuration,
+    which `validate_paths` adds) and the current directory at its front. It
+    is restored afterwards. ``ref_bounds`` is what a body schema's
+    references to files are held to, the root and the parent traversal
+    depth the scenario's own references were loaded under.
     """
     diagnostics = list(_contained(_file_diagnostics(scenario, scenario_dir, ref_bounds), DiagnosticCode.REFERENCED_FILE_NOT_FOUND, "the referenced files"))
 
     saved_path = list(sys.path)
     try:
-        # Not Path.resolve(), which raises for a link that leads to itself on Python 3.12.
-        entries = [*(os.path.realpath(p) for p in (syspaths or [])), str(Path.cwd())]
-        sys.path[:0] = list(dict.fromkeys(entries))
+        sys.path[:] = import_path(syspaths)
         # Consumed inside the try: the checks import user modules, so they must
         # run while the temporary sys.path entries are in place.
         diagnostics += list(_contained(_function_diagnostics(scenario), DiagnosticCode.IMPORT_FAILED, "the user functions"))
@@ -82,6 +68,28 @@ def check_scenario_deep(
         sys.path[:] = saved_path
 
     return diagnostics
+
+
+def import_path(syspaths: Sequence[Path] | None = None) -> list[str]:
+    """``sys.path`` as it is while a scenario's user modules are imported
+    (`check_scenario_deep`): ``syspaths``, resolved, in the order given, and
+    then the current directory, each once, ahead of what it holds now, one
+    of them that it holds already too.
+
+    That is pytest's order: its ``pythonpath`` entries go to the front in
+    the order listed, whether or not ``sys.path`` holds them, ahead of the
+    current directory under ``python -m pytest``. So where two of these
+    directories hold a module of the same name, the one imported is the one
+    a test run with them as its ``pythonpath`` imports. Not modelled: in
+    pytest's default import mode (``prepend``), a run also puts the
+    directory it imports each ``conftest.py`` and test module from first,
+    ahead of its ``pythonpath``: their own, or for one in a package, the
+    directory above the outermost package holding it. Such a directory goes
+    first among ``syspaths`` for the copy the run imports to be the one
+    checked."""
+    # Not Path.resolve(), which raises for a link that leads to itself on Python 3.12.
+    entries = [*(os.path.realpath(p) for p in (syspaths or [])), str(Path.cwd())]
+    return [*dict.fromkeys(entries), *sys.path]
 
 
 def _contained(findings: Iterator[Diagnostic], code: DiagnosticCode, checked: str, location: str | None = None) -> Iterator[Diagnostic]:

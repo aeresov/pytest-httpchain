@@ -14,6 +14,7 @@ import typer
 import typer.rich_utils
 from typer.testing import CliRunner
 
+import pytest_httpchain.cli as cli_module
 from pytest_httpchain.cli import _output_option, _read_stdin, app
 from pytest_httpchain.schema import build_schema
 from tests.unit.helpers import TOO_DEEP_TO_PARSE, TOO_DEEP_TO_WALK, on_bounded_stack
@@ -903,6 +904,19 @@ def test_validate_notes_every_file_by_the_runs_suffix_where_an_option_sets_one(t
     assert (result.exit_code, result.output) == (0, f"{files['a']}: OK\n{files['b']}: OK\n{_not_collected('http')}2 files checked, 0 with errors, 0 with warnings\n")
 
 
+def test_validate_notes_a_project_inside_the_runs_root_by_the_roots_suffix(project):
+    """A service with its own configuration inside a root that has one: one
+    pytest run on these paths reads the root's alone and collects by its
+    suffix, so the service's file, which a run in the service collects, is
+    noted. Alone, it is judged by its own project's."""
+    _tree(project, {"tests/test_x.http.json": OK, "services/x/test_x.api.json": OK})
+    (project / "services" / "x" / "pytest.ini").write_text("[pytest]\nhttpchain_suffix = api\n")
+    outer, inner = project / "tests" / "test_x.http.json", project / "services" / "x" / "test_x.api.json"
+    result = runner.invoke(app, ["validate", str(outer), str(inner)])
+    assert (result.exit_code, result.output) == (0, f"{inner}: OK\n{_not_collected('http')}{outer}: OK\n2 files checked, 0 with errors, 0 with warnings\n")
+    assert runner.invoke(app, ["validate", str(inner)]).output == f"{inner}: OK\n"
+
+
 def test_validate_json_payload_holds_no_note(project):
     """The payload has findings only, and its shape is unchanged."""
     f = _write(project / "login.http.json", OK)
@@ -920,6 +934,21 @@ def test_validate_notes_nothing_when_the_suffix_cannot_be_read(tmp_path):
     (tmp_path / "pytest.ini").write_text("[pytest]\nhttpchain_suffix = a.b\n")
     f = _write(tmp_path / "login.http.json", OK)
     result = runner.invoke(app, ["validate", str(f)])
+    assert (result.exit_code, result.output) == (0, f"{f}: OK\n")
+
+
+def test_validate_notes_nothing_when_the_current_directory_cannot_be_read(project, monkeypatch):
+    """The same where what cannot be read is the directory the command runs
+    in (deleted under it), which the suffix's configuration is looked for
+    from where the paths have none: a run whose options left it nothing to
+    read there ended in the note's FileNotFoundError."""
+    f = _write(project / "login.http.json", OK)
+
+    def deleted(paths):
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(cli_module, "configured_suffix", deleted)
+    result = runner.invoke(app, ["validate", "--root-path", str(project), "--ref-parent-traversal-depth", "3", str(f)])
     assert (result.exit_code, result.output) == (0, f"{f}: OK\n")
 
 
@@ -1704,6 +1733,89 @@ def test_import_of_stdin_that_is_not_utf8_exits_one(tmp_path, source):
     assert (result.exit_code, result.stdout) == (1, "")
     assert result.stderr == "error: cannot read stdin: 'utf-8' codec can't decode byte 0xe9 in position 36: invalid continuation byte\n"
     assert not output.exists()
+
+
+class _StdinClosed:
+    """``sys`` as a process started with its standard input closed has it
+    (``<&-``, a service manager, ``pythonw``): no stream at all."""
+
+    stdin = None
+
+    def __getattr__(self, name):
+        return getattr(sys, name)
+
+
+@pytest.mark.parametrize("source", ["curl", "har"])
+def test_import_of_stdin_that_is_closed_exits_one(monkeypatch, source):
+    """Python has no ``sys.stdin`` then, and reading it ended the command in
+    an AttributeError's traceback: it is a stdin that cannot be read."""
+    monkeypatch.setattr(cli_module, "sys", _StdinClosed())
+    result = runner.invoke(app, ["import", source, "-"])
+    assert (result.exit_code, result.stdout, result.stderr) == (1, "", "error: cannot read stdin: it is closed\n")
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(sys.platform == "win32", reason="closes the standard input with a POSIX shell's <&-")
+def test_a_process_whose_stdin_is_closed():
+    """The same in a process of its own, started by a shell with ``<&-``."""
+    command = [sys.executable, "-m", "pytest_httpchain.cli", "import", "curl", "-"]
+    result = subprocess.run(["sh", "-c", 'exec "$@" <&-', "sh", *command], capture_output=True, env={**os.environ, "COLUMNS": "200"}, check=False)
+    assert (result.returncode, result.stdout, result.stderr) == (1, b"", b"error: cannot read stdin: it is closed\n")
+
+
+NO_CURRENT_DIRECTORY = (1, "", "error: cannot read the current directory: No such file or directory\n")
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows does not delete a directory a process is in")
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        # Its rootdir is where its pytest.ini is, and nothing is imported.
+        pytest.param(["{scenario}"], (0, "{scenario}: OK\n", ""), id="a-run-that-reads-nothing-from-it"),
+        pytest.param(["--deep", "{scenario}"], NO_CURRENT_DIRECTORY, id="the-deep-import-path"),
+        pytest.param(["test_a.http.json"], NO_CURRENT_DIRECTORY, id="a-relative-path"),
+    ],
+)
+def test_validate_from_a_directory_that_was_deleted(project, tmp_path_factory, args, expected):
+    """`validate` checks what a pytest run from the current directory would
+    collect, and reads from it a relative path, the root where no
+    configuration file sets it, and the `--deep` import path. Deleted under
+    the command (a build directory cleaned in another terminal), it ended
+    such a run in a FileNotFoundError's traceback: the run says what it
+    could not read, and one that reads nothing from it goes on."""
+    scenario = _write(project / "test_a.http.json", OK)
+    gone = tmp_path_factory.mktemp("gone")
+    command = [sys.executable, "-m", "pytest_httpchain.cli", "validate", *(arg.format(scenario=scenario) for arg in args)]
+    result = subprocess.run(
+        ["sh", "-c", 'cd "$0" && rmdir "$0" && exec "$@"', str(gone), *command], capture_output=True, encoding="utf-8", env={**os.environ, "COLUMNS": "200"}, check=False
+    )
+    assert (result.returncode, result.stdout, result.stderr) == tuple(part.format(scenario=scenario) if isinstance(part, str) else part for part in expected)
+
+
+def test_validate_deep_without_a_current_directory_exits_one(project, monkeypatch):
+    """The `--deep` row above, in this process: the system call that reads
+    the current directory fails as it does for one deleted."""
+    scenario = _write(project / "test_a.http.json", OK)
+
+    def deleted():
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(os, "getcwd", deleted)
+    result = runner.invoke(app, ["validate", "--deep", str(scenario)])
+    assert (result.exit_code, result.stdout, result.stderr) == NO_CURRENT_DIRECTORY
+
+
+def test_validate_blames_the_current_directory_only_where_it_cannot_be_read(project, monkeypatch):
+    """Any other error of the system's is raised as it was: it is no
+    account of the current directory, which can be read."""
+    refusal = PermissionError(13, "Permission denied")
+
+    def refused(*args, **kwargs):
+        raise refusal
+
+    monkeypatch.setattr(cli_module, "validate_paths", refused)
+    assert runner.invoke(app, ["validate", str(project)]).exception is refusal
 
 
 def test_a_stream_that_takes_no_encoding_is_read_as_it_is(monkeypatch):

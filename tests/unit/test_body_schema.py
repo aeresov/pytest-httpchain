@@ -1082,6 +1082,15 @@ class TestUnresolvable:
         [(reason, missing)] = _inline({"$ref": "a.json"}, tmp_path, tmp_path).unresolvable()
         assert (reason, missing) == (f"$ref 'c.json' names {tmp_path / 'sub' / 'c.json'}, which does not exist", True)
 
+    def test_a_file_the_os_refuses_to_look_for_does_not_exist(self, tmp_path):
+        """A name longer than the system takes: up to Python 3.13
+        Path.exists() raises what the OS answers, and the reference was one
+        that `cannot be resolved`, without a reason and not a missing file.
+        It is not there, as Python 3.14's exists() reads that answer."""
+        name = "x" * 300 + ".json"
+        [(reason, missing)] = _inline({"$ref": name}, tmp_path, tmp_path).unresolvable()
+        assert (reason, missing) == (f"$ref '{name}' names {tmp_path / name}, which does not exist", True)
+
     def test_pointer_into_an_array_by_a_name(self, tmp_path):
         """referencing reads an index into an array with int(), which raises."""
         _write(tmp_path / "doc.json", {"list": [{"type": "string"}]})
