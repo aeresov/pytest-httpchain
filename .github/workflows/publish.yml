@@ -55,11 +55,39 @@ jobs:
                       exit 1
                   fi
 
+            # docs/schema/v<version>/ was committed when the version was bumped,
+            # and `generate_schema.py --check` leaves an existing copy alone:
+            # between releases it must not follow main. A model change landing
+            # after the bump leaves it behind, and at the release it has to be
+            # the schema, under its own $id. The unversioned file it is held to
+            # here is the one the Lint job holds to the models.
+            - name: Check this version's schema copy is current
+              run: |
+                  version="$(uv version --short)"
+                  copy="docs/schema/v${version}/scenario.schema.json"
+                  schema="$(jq --arg version "$version" '."$id" |= sub("/schema/"; "/schema/v\($version)/")' docs/schema/scenario.schema.json)"
+                  if [ "$(jq . "$copy")" != "$schema" ]; then
+                      echo "$copy is not the schema in docs/schema/scenario.schema.json under the \$id of v${version}. Delete it, regenerate with \`uv run python scripts/generate_schema.py\` and commit the result." >&2
+                      exit 1
+                  fi
+
             - name: Build distribution
               run: |
                   uv build
                   echo "Built packages:"
                   ls -la dist/
+
+            # The tests ran against the editable checkout, with every dev
+            # dependency importable. What is published is the wheel: installed
+            # alone in a fresh environment, every module of it must import, so
+            # one the build left out, or an import of a package the project
+            # does not declare, stops the release here.
+            - name: Smoke-test the built wheel
+              run: |
+                  uv venv --python 3.13 "$RUNNER_TEMP/wheel-smoke"
+                  uv pip install --python "$RUNNER_TEMP/wheel-smoke" dist/*.whl
+                  "$RUNNER_TEMP/wheel-smoke/bin/python" -I -c "import importlib, pkgutil, pytest_httpchain; [importlib.import_module(module.name) for module in pkgutil.walk_packages(pytest_httpchain.__path__, 'pytest_httpchain.')]"
+                  "$RUNNER_TEMP/wheel-smoke/bin/pytest-httpchain" --help
 
             - name: Upload distribution artifact
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

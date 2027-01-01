@@ -560,14 +560,16 @@ def _run_app(ssl_context: ssl.SSLContext | None = None):
 
     werkzeug's ``make_server`` binds port 0 directly (no bind-then-release
     race), and its threaded server runs handlers on daemon threads — teardown
-    returns immediately even while a ``/delay`` handler is still sleeping,
-    instead of blocking until the sleep finishes.
+    does not wait for a ``/delay`` handler that is still sleeping. It does
+    wait for the serving loop to poll for the shutdown request: every 10 ms,
+    where werkzeug's default of half a second would have every stage's server
+    idle that long as it stops.
 
     With an ``ssl_context`` the same app is served over real TLS and the yielded
     URL carries the ``https`` scheme.
     """
     http_server = make_server("127.0.0.1", 0, app, threaded=True, ssl_context=ssl_context)
-    thread = threading.Thread(target=http_server.serve_forever, name="examples-http-server")
+    thread = threading.Thread(target=http_server.serve_forever, kwargs={"poll_interval": 0.01}, name="examples-http-server")
     thread.start()
     try:
         scheme = "https" if ssl_context is not None else "http"

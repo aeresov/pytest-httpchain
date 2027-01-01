@@ -12,7 +12,7 @@ import math
 import pytest
 
 from pytest_httpchain.errors import StageExecutionError
-from pytest_httpchain.models import IndividualParameter, ParallelForeachConfig, ParallelRepeatConfig, RetryConfig
+from pytest_httpchain.models import IndividualParameter, ParallelForeachConfig, ParallelRepeatConfig, ParallelThresholds, RetryConfig
 from pytest_httpchain.stage_settings import (
     NO_RETRY,
     RateSettings,
@@ -22,6 +22,7 @@ from pytest_httpchain.stage_settings import (
     build_iteration_substitutions,
     rate_settings,
     retry_policy,
+    threshold_limits,
 )
 
 
@@ -95,6 +96,17 @@ class TestResolvedParallelSettings:
     def test_rate_settings_read_only_where_they_apply(self, settings, total, attempts, expected):
         parallel = None if settings is None else ParallelRepeatConfig.model_construct(repeat=total, **settings)
         assert rate_settings(parallel, total, RetryPolicy(attempts=attempts)) == expected
+
+    @pytest.mark.parametrize("value", [1.5, 2])
+    def test_success_ratio_above_one_rejected(self, value):
+        """The function's own bound. The model refuses a ratio above 1, written
+        or rendered, before it gets this far (test_carrier.py's
+        ``ratio-above-one``), so only thresholds built past the model bring
+        one here: it is refused all the same, not taken as a limit that no
+        stage can meet."""
+        with pytest.raises(StageExecutionError) as excinfo:
+            threshold_limits(ParallelThresholds.model_construct(min_success_ratio=value))
+        assert str(excinfo.value) == f"parallel.thresholds.min_success_ratio must be a number from 0 to 1, got {value!r}"
 
 
 class TestRetryPolicy:
