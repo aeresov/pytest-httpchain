@@ -1902,6 +1902,17 @@ class TestDeepSysPath:
         assert self._messages(files) == [[], [f"Cannot import function '{self.PACKAGE}:in_b': Function 'in_b' not found in module '{self.PACKAGE}'"], []]
         assert {f"{self.PACKAGE}.made", f"{self.PACKAGE}.made.inner"} <= set(sys.modules)
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="making a symbolic link takes a privilege there")
+    def test_an_installed_package_that_is_a_link_stays(self, tmp_path, monkeypatch):
+        """A package is installed where the import found it, also where its
+        directory there is a link to one an installer keeps elsewhere."""
+        files = self._sharing(tmp_path, {f"{self.MODULE}.py": f"from {self.PACKAGE} import check\n"}, {})
+        (tmp_path / "store").mkdir()
+        (tmp_path / "store" / "__init__.py").write_text(self.ONCE)
+        self._installed(tmp_path, monkeypatch, {"other.py": ""})
+        (tmp_path / "site-packages" / self.PACKAGE).symlink_to(tmp_path / "store", target_is_directory=True)
+        assert self._messages(files) == [[], []]
+
     @pytest.mark.parametrize(
         ("own", "imported_again"),
         [
@@ -1975,14 +1986,18 @@ class TestDeepSysPath:
         files = [_write(path, [_stage(response=[{"verify": {"user_functions": calls[path.name]}}])]) for path in projects]
         assert self._messages(files) == [[], [f"Function '{self.VENDORED}:check': missing required argument 'limit'"]]
 
+    STAND_INS = ("blocked", "mock", "bare", "odd", "misplaced", "unplaced", "virtual", "raising", "refused", "unlisted", "orphan")
+
     @classmethod
     def _made_by(cls, module):
         """The names of what the module at ``module``, added to, leaves in
         ``sys.modules`` that no file tells of, by their kind: a ``None``,
         which blocks an import; a mock; a module it made itself, which has
-        no spec, or has something else for one, or for its file; a module
-        whose spec names an origin that is no file to load, or none."""
-        made = {kind: f"{cls.MADE}_{kind}" for kind in ("blocked", "mock", "bare", "odd", "misplaced", "unplaced", "virtual")}
+        no spec, or has something else for one, or for its file, or a spec,
+        a file or a list of directories that cannot be read; a module whose
+        spec names an origin that is no file to load, or none; a module
+        below one that is not there."""
+        made = {kind: f"{cls.MADE}_{kind}" for kind in cls.STAND_INS}
         with module.open("a") as text:
             text.write(
                 f"\n\nfrom importlib.machinery import ModuleSpec\nfrom importlib.util import module_from_spec\nfrom unittest.mock import MagicMock\n\n"
@@ -1995,15 +2010,24 @@ class TestDeepSysPath:
                 f"sys.modules[{made['misplaced']!r}].__file__ = object()\n"
                 f"sys.modules[{made['unplaced']!r}] = module_from_spec(ModuleSpec({made['unplaced']!r}, None, origin=__file__))\n"
                 f"sys.modules[{made['virtual']!r}] = module_from_spec(ModuleSpec({made['virtual']!r}, None))\n"
+                f"sys.modules[{made['raising']!r}] = type(sys)({made['raising']!r})\n"
+                f"sys.modules[{made['raising']!r}].__spec__ = type('Spec', (), {{'origin': property(lambda self: 1 / 0)}})()\n"
+                f"sys.modules[{made['refused']!r}] = type(sys)({made['refused']!r})\n"
+                f"sys.modules[{made['refused']!r}].__file__ = '/a\\0b/c.py'\n"
+                f"sys.modules[{made['unlisted']!r}] = type(sys)({made['unlisted']!r})\n"
+                f"sys.modules[{made['unlisted']!r}].__file__ = __file__\n"
+                f"sys.modules[{made['unlisted']!r}].__path__ = 5\n"
+                f"sys.modules[{made['orphan']!r} + '.part'] = type(sys)({made['orphan']!r} + '.part')\n"
             )
         return made
 
-    @pytest.mark.parametrize("kind", ["blocked", "mock", "bare", "odd", "misplaced", "unplaced", "virtual"])
+    @pytest.mark.parametrize("kind", STAND_INS)
     def test_what_is_no_module_found_in_a_file_gives_way_to_the_next_projects_file(self, tmp_path, kind):
         """A stand-in one project's code put in ``sys.modules`` (for a
         vendor's SDK it does not ship) stood in for the module of that name
         the next project does ship: its file passed against the stand-in's
-        function, where a run on it alone imports its own."""
+        function, where a run on it alone imports its own. One whose place
+        cannot be read ended the run in a traceback."""
         projects = self._two_projects(tmp_path)
         name = self._made_by(tmp_path / "a" / "helpers" / f"{self.MODULE}.py")[kind]
         (tmp_path / "b" / "helpers" / f"{name}.py").write_text(self.CHECK_WITH_A_LIMIT)
@@ -2114,6 +2138,21 @@ class TestDeepSysPath:
         for the path it imports from."""
         monkeypatch.setattr(validation_validate, "import_path", lambda syspaths: pytest.fail("a run that imports nothing needs no import path"))
         assert [result.diagnostics for _, result in validate_paths([_write(tmp_path, [_stage()])])] == [[]]
+
+    def test_a_path_without_a_file_among_two_projects(self, tmp_path):
+        """A directory without scenario files, or a path that is not there,
+        imports nothing and comes between no files: each has its own finding
+        in its place in the report."""
+        projects = self._two_projects(tmp_path)
+        (tmp_path / "a_b").mkdir()
+        files = [_write(path, [_stage(response=[{"verify": {"user_functions": [f"{self.MODULE}:in_a"]}}])]) for path in projects]
+        results = validate_paths([tmp_path / "missing.http.json", *files, tmp_path / "a_b"], deep=True)
+        assert [(path, [d.code for d in result.diagnostics]) for path, result in results] == [
+            (files[0], []),
+            (tmp_path / "a_b", [C.NO_SCENARIO_FILES]),
+            (files[1], [C.IMPORT_FAILED]),
+            (tmp_path / "missing.http.json", [C.FILE_NOT_FOUND]),
+        ]
 
     def test_a_pythonpath_pytest_refuses_stops_a_deep_run_only(self, tmp_path, monkeypatch):
         """Before any file is validated, as a depth pytest refuses does. A

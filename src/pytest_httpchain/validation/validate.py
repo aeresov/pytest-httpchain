@@ -189,8 +189,8 @@ def validate_paths(
     # order their first files come in. A path the run came back to (three
     # projects, the first and the third sharing their helpers; one project
     # named by an absolute and by a relative path, which sort apart) would
-    # have its own modules imported a second time. Each file's path is read
-    # here, before a module can change the current directory on it.
+    # have its own modules imported a second time. The paths are compared as
+    # they are here, before a module can change the current directory.
     order = list(range(len(targets)))
     import_paths: dict[int, list[str]] = {}
     if deep:
@@ -231,10 +231,13 @@ def _forget_projects_modules(held: Collection[str]) -> None:
     one without an ``__init__.py``, whose directories follow ``sys.path``.
 
     The limits. A module that two projects find in one directory is
-    imported once for each, as is one an editable install gives them, so
-    its import-time code runs again in this process, where a module that
-    may be imported once fails. An installed package stays, also for a
-    project that has a module of its own under that name."""
+    imported once for each, as is one of an editable install, or of an
+    installed package the earlier project adds modules to, so its
+    import-time code runs again in this process, where a module that may be
+    imported once fails. An installed package stays as an earlier project's
+    code left it: with the settings it read, a metric registered in it,
+    another name it was given in ``sys.modules``. It stays, too, for a
+    project that has a module of its own under its name."""
     imported: dict[str, list[str]] = {}
     for name in list(sys.modules):
         if isinstance(name, str) and name not in held:
@@ -264,16 +267,21 @@ def _is_installed(module: object) -> bool | None:
     package without an ``__init__.py``, which has no place of its own."""
     attributes = _attributes(module)
     file, directories = attributes.get("__file__"), attributes.get("__path__")
-    if file is None:
-        if getattr(attributes.get("__spec__"), "origin", None) in ("built-in", "frozen"):
-            return True
-        return None if directories is not None else False
-    # By its real path: the interpreter may reach a part of it by a link.
-    library = os.path.realpath(sysconfig.get_path("stdlib"))
-    return all(
-        not {"site-packages", "dist-packages"}.isdisjoint(Path(place).parts) or Path(os.path.realpath(place)).is_relative_to(library)
-        for place in (os.path.dirname(str(file)), *(directories or ()))
-    )
+    try:
+        if file is None:
+            if getattr(attributes.get("__spec__"), "origin", None) in ("built-in", "frozen"):
+                return True
+            return None if directories is not None else False
+        # By its real path: the interpreter may reach a part of it by a link.
+        library = os.path.realpath(sysconfig.get_path("stdlib"))
+        return all(
+            not {"site-packages", "dist-packages"}.isdisjoint(Path(place).parts) or Path(os.path.realpath(place)).is_relative_to(library)
+            for place in (os.path.dirname(file), *(directories or ()))
+        )
+    except Exception:
+        # A stand-in may hold anything for its place: one that cannot be
+        # read is no installed package's.
+        return False
 
 
 def _attributes(module: object) -> dict[str, Any]:
