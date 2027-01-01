@@ -76,7 +76,10 @@ several or the location leads to no model. The loader reads an unknown key
 against that model's fields, for the field it misspells.
 
 A JMESPath literal's refusal (`types._invalid_jmespath`) carries the first
-line of jmespath's own parse error where the text is the scenario's own. An
+line of jmespath's own parse error where the text is the scenario's own: what
+the parser says and the token it quotes are each cut at 200 characters
+(`types._cut`, the bound `failure_text._SHOWN_MAX` has, kept local since models
+import no plugin module), the column between them kept. An
 expression a template rendered gets the bare `Invalid JMESPath expression`:
 the parser's reason quotes the token it stopped at, which is then a value's
 text, and a stage's failure prints pydantic's report as it is.

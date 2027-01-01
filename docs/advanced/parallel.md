@@ -439,29 +439,33 @@ What it counts and measures:
   `client.max_keepalive_connections`, 20 by default. With more than that
   open, a connection that falls idle is closed, and a request that finds
   none idle opens one of its own, with its TLS handshake where there is
-  one. How many requests do varies with the server and the machine: in
-  runs of 21 to 100 at a time it was counted at a fifth of them to every
-  one. For a latency that is the server's alone, run at most 20 iterations
-  at a time, where a stage keeps to as many connections as it runs at a
-  time; above that, a duration is the server's time and, for many
-  requests, a connection's.
-- Raising `max_keepalive_connections` is no remedy to rely on. With the
-  limit at the number at a time or `null`, against a server answering in
-  200 ms, stages of up to 50 at a time were counted on one connection for
-  each iteration at a time. At 60 and more at a time, and at 50 against a
-  server answering in 50 ms, they opened connections anew all the same,
-  and at 100 at a time the stage ran far slower than with the default.
-  Where that sets in was counted on one machine and may differ on
-  another: a `DEBUG` [log](../debugging.md#logs) has a
-  `connect_tcp.started` line for each connection a stage opens. Measured
-  with CPython 3.13 and httpx 0.28, 2,000 iterations at 100 at a time
-  against the server answering in 200 ms: with the default client the
-  stage opened a connection for every request, and its summary showed a
-  median of 206 to 210 ms at 442 to 450 iterations a second. With the
-  limit at 100 or `null` it showed a median of 1.3 to 1.7 seconds at 45 to
-  51 iterations a second, about a tenth of the throughput. At 20 at a
-  time, against a server answering in 50 ms, the three settings measured
-  alike: a median of 52 ms, on 20 connections.
+  one. How many requests do varies with the server and the machine: on an
+  idle machine it was counted at two thirds of them at 21 at a time and at
+  every one from 30 at a time on, on a busy one at as few as a fifth. For
+  a latency that is the server's alone, run at most 20 iterations at a
+  time, where a stage keeps to as many connections as it runs at a time;
+  above that, a duration is the server's time and, for many requests, a
+  connection's.
+- Raising `max_keepalive_connections` is no remedy to rely on: above 20 at
+  a time it can make a stage several times slower, and whether it does
+  differs from one run to the next. With the limit at the number at a time
+  or `null`, against a server answering in 200 ms, stages of up to 50 at a
+  time were counted on one connection for each iteration at a time in
+  every run, their medians the server's 200 ms. Against a server answering
+  in 50 ms, a stage of 50 at a time did so in two runs of eight, and in
+  the other six ran at a seventh to a quarter of the default client's
+  throughput. Measured with CPython 3.13 and httpx 0.28, 2,000 iterations
+  at 100 at a time against the server answering in 200 ms: with the
+  default client the stage opened a connection for every request, and its
+  summary showed a median of 204 to 210 ms at 442 to 465 iterations a
+  second. With the limit at 100 or `null`, one run of ten matched that;
+  seven showed a median of 0.9 to 1.7 seconds at 45 to 60 iterations a
+  second, about a tenth of the throughput, and two a median near 200 ms
+  with a 95th percentile near 4 seconds, at 140 iterations a second. At 20
+  at a time, against a server answering in 50 ms, the three settings
+  measured alike: a median of 52 ms, on 20 connections. To count the
+  connections a stage of yours opens, a `DEBUG`
+  [log](../debugging.md#logs) has a `connect_tcp.started` line for each.
 - **Latency** is the durations of the iterations that passed. A failure's
   duration, a timeout's whole wait or a refused connection's next to nothing,
   says nothing of how fast the server answers. Its percentiles are
