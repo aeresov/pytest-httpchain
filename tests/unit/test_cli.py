@@ -1544,6 +1544,16 @@ def test_import_curl_reads_one_slash_after_the_scheme_as_curl_does():
     assert "S3CRET" not in result.output
 
 
+def test_import_curl_reads_a_url_in_the_query_of_a_url_without_a_scheme():
+    """curl puts ``http://`` before a word that starts with no scheme, a
+    ``://`` in its query or not. The import refused such a word as ``not
+    http or https``."""
+    result = runner.invoke(app, ["import", "curl", "curl", "x.test/login?next=https://y.test/home"])
+    scenario = _imported(result)
+    assert (scenario["client"]["base_url"], scenario["stages"][0]["request"]) == ("http://x.test", {"url": "/login", "params": {"next": "https://y.test/home"}})
+    assert result.stderr == ""
+
+
 def test_import_of_what_would_not_validate_writes_nothing(tmp_path):
     """A scenario the validator refuses is not written, and the command
     fails saying why."""

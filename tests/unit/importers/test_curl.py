@@ -224,7 +224,8 @@ def test_split_commands_keeps_each_command_as_written():
         # ... and one with more than three slashes after its scheme.
         pytest.param("curl https:////x.test/a", "The curl command's URL 'https:////x.test/a' is no URL: curl refuses more than three slashes after the scheme", id="four-slashes"),
         # A scheme is a name, a colon and a slash, as curl finds one: a word
-        # with a :// elsewhere is some text around a URL, or none.
+        # that starts with none and a :// all the same is some text around a
+        # URL, or none.
         pytest.param("curl '<https://x.test/a>'", "The curl command's URL '<https://x.test/a>' is not http or https", id="text-around-a-url"),
         pytest.param("curl x.test:/a", "The curl command's URL 'x.test:/a' is not http or https", id="a-host-before-a-colon-and-a-slash"),
         # Nothing of PowerShell's alias iwr: a command whose name only starts
@@ -566,6 +567,12 @@ _JSON = [("Content-Type", "application/json"), ("Accept", "application/json")]
         pytest.param("curl --url https://x.test/a", {"method": "GET", "url": "https://x.test/a"}, id="--url"),
         # curl's default scheme, and the fragment curl never sends.
         pytest.param("curl x.test/a#frag", {"method": "GET", "url": "http://x.test/a"}, id="bare-host"),
+        # ... before a URL in its path, its query or its fragment, which
+        # is no scheme of the word's: curl requests each.
+        pytest.param("curl x.test/a/https://b", {"method": "GET", "url": "http://x.test/a/https://b"}, id="bare-host-before-a-url-in-the-path"),
+        pytest.param("curl 'x.test/a?next=https://b'", {"method": "GET", "url": "http://x.test/a?next=https://b"}, id="bare-host-before-a-url-in-the-query"),
+        pytest.param("curl 'x.test?next=https://b'", {"method": "GET", "url": "http://x.test?next=https://b"}, id="bare-host-before-a-url-for-the-query"),
+        pytest.param("curl 'x.test#https://b'", {"method": "GET", "url": "http://x.test"}, id="bare-host-before-a-url-for-the-fragment"),
         # A single command may leave out its name.
         pytest.param("-X DELETE https://x.test/a", {"method": "DELETE", "url": "https://x.test/a"}, id="without-curl"),
         pytest.param("curl -X patch https://x.test/a", {"method": "PATCH", "url": "https://x.test/a"}, id="-X"),
@@ -993,6 +1000,9 @@ _URL_CREDENTIALS = [_NOT_BASIC.format("the URL's credentials", "--ntlm")]
     [
         pytest.param("https://alice:pw@x.test/a", "https://x.test/a", _URL_CREDENTIALS, id="credentials"),
         pytest.param("alice:pw@x.test/a", "http://x.test/a", _URL_CREDENTIALS, id="without-a-scheme"),
+        pytest.param("alice:pw@x.test/a?next=http://b@c", "http://x.test/a?next=http://b@c", _URL_CREDENTIALS, id="without-a-scheme-before-a-url-in-the-query"),
+        # A scheme's name with no slash after it is the user's, as curl has it.
+        pytest.param("https:alice:pw@x.test/a?next=https://b", "http://x.test/a?next=https://b", _URL_CREDENTIALS, id="a-scheme-name-and-no-slash"),
         # One to three slashes after the scheme, as curl takes them.
         pytest.param("https:/alice:pw@x.test/a", "https://x.test/a", _URL_CREDENTIALS, id="one-slash"),
         pytest.param("HTTPS:///alice:pw@x.test/a?next=http://b@c", "HTTPS://x.test/a?next=http://b@c", _URL_CREDENTIALS, id="three-slashes"),
@@ -1065,6 +1075,28 @@ def test_url_credentials_are_the_auth_however_the_scheme_is_written(url):
     scenario = build_scenario(requests, description="credentials").scenario
     scheme = "https" if url.startswith("https") else "http"
     assert (scenario["client"]["base_url"], scenario["stages"][0]["request"], warnings) == (f"{scheme}://x.test", {"url": "/a", "auth": _ALICE}, [])
+    assert "S3CRET" not in json.dumps(scenario)
+
+
+@pytest.mark.parametrize(
+    ("url", "user", "stage"),
+    [
+        # With a URL in its query: read by that ://, the word was an https
+        # URL whose path started with the user, the password written into
+        # the stage's url beside another request's.
+        pytest.param("https:alice:S3CRET@x.test/a?next=https://b", "https", {"url": "/a", "params": {"next": "https://b"}}, id="no-slash"),
+        pytest.param("http:\\\\alice:S3CRET@x.test/a", "http", {"url": "/a"}, id="backslashes"),
+    ],
+)
+def test_a_scheme_name_without_a_slash_is_the_user(url, user, stage):
+    """A scheme is a name, a colon and a slash. A word that starts with a
+    name and a colon alone, or with backslashes after them, has none: curl
+    requests ``http://host`` with that name for the user, and what is
+    between the colon and the ``@`` for the password."""
+    requests, warnings = parse_curl_words(["curl", url])
+    scenario = build_scenario(requests, description="credentials").scenario
+    auth = {"basic": {"username": user, "password": "{{ api_password }}"}}
+    assert (scenario["client"]["base_url"], scenario["stages"][0]["request"], warnings) == ("http://x.test", {**stage, "auth": auth}, [])
     assert "S3CRET" not in json.dumps(scenario)
 
 

@@ -1104,6 +1104,10 @@ _URL_JUNK = re.compile(r"[\x00-\x20\x7f]")
 # A URL's scheme as curl finds one: a name, a colon and slashes, of which
 # it takes one to three alike.
 _URL_SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*):(/+)")
+# A word that starts with no such scheme and a :// all the same, before any
+# path, query or fragment: some text around a URL (a cmd copy's
+# ^https://...^), not a host, which curl refuses too.
+_TEXT_AROUND_A_URL = re.compile(r"[^/?#]*://")
 
 
 def _requests(options: _Options, warnings: list[str], data_dir: Path | None, source: _Input) -> list[RecordedRequest]:
@@ -1175,10 +1179,10 @@ def _requests(options: _Options, warnings: list[str], data_dir: Path | None, sou
             holding = "a space, %20 in a URL" if junk[0] == " " else f"a control character ({junk[0]!r})"
             raise ImportSourceError(f"The curl command's URL {written!r} is no URL: curl refuses one holding {holding}")
         scheme = _URL_SCHEME.match(written)
-        # A word without a scheme that holds a :// is some text around a
-        # URL (a cmd copy's ^https://...^), not a host: no scheme is put
-        # before it.
-        schemeless = scheme is None and "://" not in written
+        # No scheme is put before some text around a URL. A :// further on
+        # is a host's path's, its query's (?next=https://...) or its
+        # fragment's, as curl has it.
+        schemeless = scheme is None and _TEXT_AROUND_A_URL.match(written) is None
         if schemeless:
             # curl's default scheme.
             url = f"http://{written}"
