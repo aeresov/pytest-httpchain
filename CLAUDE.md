@@ -22,7 +22,7 @@ uv run pytest tests/unit/test_foo.py::test_specific -v
 # share out what is left (`--dist=worksteal`).
 uv run pytest -n auto
 
-# Faster feedback loop while iterating. The unit suite alone is ~7,800 tests in
+# Faster feedback loop while iterating. The unit suite alone is ~8,000 tests in
 # a minute or two; `-m "not slow"` then drops the subprocess-spawning and
 # sleep-bound integration tests (~85 of the ~620).
 # Both are for iterating only — run the whole suite before pushing.
@@ -74,7 +74,7 @@ uv run pytest-httpchain validate --deep --syspath tests/integration/examples tes
 # report`, and the whole suite reaches ~99. Unit tests alone reach ~97.5, so a
 # `tests/unit` report clears the floor too, but it says little of the modules
 # only a pytest session runs (selection.py, scenario_hooks.py and chains.py are
-# at 70-80% there).
+# at 70-82% there).
 uv run coverage run -m pytest tests
 uv run coverage combine
 uv run coverage report --show-missing

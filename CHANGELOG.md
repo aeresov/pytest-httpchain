@@ -280,17 +280,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nanoseconds=0) is not of type 'string'`). A map with a binary key, which has no JSON form, reads `(not
   JSON: holds a map key that is not text)`.
 - A `body.schema` violation at or below a binary key of a MessagePack map fails the stage with the
-  violation. Where the message had to say the place, for a hidden value or a long one, the stage failed with
-  jsonschema's `TypeError: cannot use a string pattern on a bytes-like object` instead, and pytest's
-  traceback printed the parsed body, passwords included. Such a key is written in the place as its bytes in
-  hex: `the value does not satisfy 'type', at $[0x726177]`.
+  violation. Where the message had to say the place, for a hidden value, the stage failed with jsonschema's
+  `TypeError: cannot use a string pattern on a bytes-like object` instead, and pytest's traceback printed
+  the parsed body, passwords included. Such a key is written in the place as its bytes in hex: `the value
+  does not satisfy 'type', at $[0x726177]`.
 - The report shows a MessagePack response that does not decode by its size, `<Binary content: 45 bytes>`,
   also when it quotes a secret of its request. Replacing the quoted value could change a length so that the
   copy decoded, and the report printed it with nothing hidden by name (`"password": "s3cret"`).
 - A JMESPath function given a MessagePack binary value, timestamp or extension value says what it got,
   `abs() needs number, got 0x00ff (binary)`, where it said `got an array holding 0x00ff (binary)` of a value
-  that is no array. `sort_by()`, `min_by()` and `max_by()` whose expression gives one read `needs its
-  expression to give number or string for every element, got a value of another type for one`.
+  that is no array. `min_by()` and `max_by()` whose expression gives one read `needs its expression to give
+  number or string for every element, got a value of another type for one`, and `sort_by()` the same with
+  the type it sorts by: `string or number`, or the one its first element gave.
 - A value holding an int past Python's digit limit reads `(an array too long to show)` or `(an object too
   long to show)` in a failure message, which said `(a array too long to show)`.
 - In a HAR file, a response's `bodySize` is the size received, and `content.compression` says what its
@@ -340,8 +341,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In the documentation: the parallel guide advised raising `client.max_keepalive_connections` to at least
   `max_concurrency` for a latency that is the server's alone. That is no remedy to rely on. Measured with
   CPython 3.13 and httpx 0.28 at 100 iterations at a time against a server answering in 200 ms, the stage's
-  median went from about 205 ms to between 0.9 and 1.7 seconds in seven runs of ten, and stayed as it was in
-  one.
+  median went from about 205 ms to between 0.9 and 1.7 seconds in seven runs of ten; in two it stayed near
+  200 ms while the 95th percentile went to about 4 seconds, and one run was as fast as the default client's.
   [The Parallel Summary](https://aeresov.github.io/pytest-httpchain/advanced/parallel/#the-parallel-summary)
   now says what is in a duration above 20 iterations at a time, where many requests open a connection of
   their own, and what to do: run at most 20 at a time, or read a duration as the server's time and a
