@@ -1489,6 +1489,23 @@ def test_import_reports_the_validators_warnings():
         ),
         # A command for bash whose data starts with a ^ is no such copy.
         pytest.param(["curl", "-d", "^ERROR", "ws://x.test/grep"], "error: The curl command's URL 'ws://x.test/grep' is not http or https\n", id="caret-in-bash-words"),
+        # The first line of a curl.exe command for PowerShell, its ` a word
+        # where curl takes a URL. It was imported, the ` as a second stage's
+        # URL http://`, and the scenario passed validate.
+        pytest.param(
+            ["curl.exe", "https://x.test/a", "`"],
+            """error: The command looks like a PowerShell command (a browser's "Copy as PowerShell"), not a curl command for a POSIX shell such as bash, """
+            """which is what the import reads: copy the request as "cURL (bash)" (read as one for a POSIX shell: The curl command's URL '`' is no URL)\n""",
+            id="powershell-curl-words",
+        ),
+        # A URL curl refuses for a tab in it. A URL parser reads it without
+        # the tab, so its :// was not seen: it was imported with exit 0 as
+        # the URL http://https://alice:s3cr3tpw@x.test/a, password and all.
+        pytest.param(
+            ["curl", "--ntlm", "https:/\t/alice:s3cr3tpw@x.test/a"],
+            "error: The curl command's URL 'https:/\\t/alice:s3cr3tpw@x.test/a' is no URL: curl refuses one holding a control character ('\\t')\n",
+            id="tab-in-the-url",
+        ),
     ],
 )
 def test_import_curl_of_what_is_no_command_exits_one(args, error):
@@ -1496,6 +1513,32 @@ def test_import_curl_of_what_is_no_command_exits_one(args, error):
     assert result.exit_code == 1
     assert result.stdout == ""
     assert result.stderr == error
+
+
+def test_import_curl_of_a_cmd_copy_shows_nothing_of_its_url():
+    """An older "Copy as cURL (cmd)" given as text is refused at its first
+    line, for the ``^`` ending it. The error quoted that line, the request's
+    URL, and with it a key the import writes a placeholder for."""
+    copy = 'curl "https://x.test/v1/orders?api_key=s3cr3t-k3y-0123456789" ^\n  -H "accept: application/json" ^\n  -H "authorization: Bearer hdr-t0ken-abcdefgh" ^\n  --compressed\n'
+    result = runner.invoke(app, ["import", "curl", "-"], input=copy)
+    assert (result.exit_code, result.stdout) == (1, "")
+    assert result.stderr == (
+        """error: The text looks like a curl command for Windows' cmd.exe (a browser's "Copy as cURL (cmd)"), not a curl command for a POSIX shell such as bash, """
+        """which is what the import reads: copy the request as "cURL (bash)" (read as one for a POSIX shell: Command 1: The curl command's URL '^' is no URL)\n"""
+    )
+
+
+def test_import_curl_reads_one_slash_after_the_scheme_as_curl_does():
+    """curl requests ``https:/host`` as ``https://host``. The import took the
+    word for a host named ``https:``, and wrote the URL's password into the
+    stage's ``url`` and name."""
+    result = runner.invoke(app, ["import", "curl", "curl", "https:/alice:S3CRET@x.test/a"])
+    scenario = _imported(result)
+    assert (scenario["client"]["base_url"], scenario["stages"]) == (
+        "https://x.test",
+        [{"name": "get_a", "request": {"url": "/a", "auth": {"basic": {"username": "alice", "password": "{{ api_password }}"}}}, "response": [{"verify": {"status": "2xx"}}]}],
+    )
+    assert "S3CRET" not in result.output
 
 
 def test_import_of_what_would_not_validate_writes_nothing(tmp_path):
