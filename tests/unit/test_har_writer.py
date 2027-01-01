@@ -1,5 +1,6 @@
 import base64
 import datetime
+import gzip
 import importlib.metadata
 import json
 from pathlib import Path
@@ -271,6 +272,47 @@ class TestSerializationFamilies:
         req = httpx.Request("GET", "https://x.com")
         entry = request_response_to_har_entry(req, httpx.Response(200, request=req))
         assert "postData" not in entry["request"]
+
+    @pytest.mark.parametrize("redaction", [NO_REDACTION, DEFAULT_REDACTION], ids=["as-sent", "redacted"])
+    def test_compressed_response_body_size_is_the_size_received(self, redaction):
+        """HAR 1.2: ``bodySize`` is the body as received, ``content.size`` its
+        length once decoded, ``content.compression`` what the encoding saved.
+        The response is read from a stream, as one off a socket is: httpx
+        counts the bytes it reads from one. All three are the real body's,
+        redacted or not."""
+        body = json.dumps({"id": 1, "access_token": "s-secret", "data": "x" * 10_000}).encode()
+        received = gzip.compress(body)
+        req = httpx.Request("GET", "https://x.com")
+        resp = httpx.Response(200, headers={"content-type": "application/json", "content-encoding": "gzip"}, stream=httpx.ByteStream(received), request=req)
+        resp.read()
+
+        har_response = request_response_to_har_entry(req, resp, redaction=redaction)["response"]
+
+        content = har_response["content"]
+        assert ("s-secret" in content["text"]) is (redaction is NO_REDACTION)
+        assert (har_response["bodySize"], content["size"], content.get("compression")) == (len(received), len(body), len(body) - len(received))
+
+    def test_uncompressed_response_has_no_compression(self):
+        """``content.compression`` is left out where nothing was saved: the
+        body as received is the content."""
+        req = httpx.Request("GET", "https://x.com")
+        resp = httpx.Response(200, headers={"content-type": "text/plain"}, stream=httpx.ByteStream(b"plain"), request=req)
+        resp.read()
+        har_response = request_response_to_har_entry(req, resp)["response"]
+        assert har_response["bodySize"] == 5
+        assert har_response["content"] == {"size": 5, "mimeType": "text/plain", "text": "plain"}
+
+    def test_response_never_read_from_a_stream_has_its_decoded_size(self):
+        """httpx counts the bytes of a stream it reads; a response built with
+        its content (a mock transport's) was read from none, so the size
+        received is not known apart from the content's."""
+        body = b"x" * 1_000
+        req = httpx.Request("GET", "https://x.com")
+        resp = httpx.Response(200, headers={"content-type": "text/plain", "content-encoding": "gzip"}, content=gzip.compress(body), request=req)
+        assert resp.num_bytes_downloaded == 0
+        har_response = request_response_to_har_entry(req, resp)["response"]
+        assert har_response["bodySize"] == len(body)
+        assert har_response["content"] == {"size": len(body), "mimeType": "text/plain", "text": body.decode()}
 
 
 def _credentialed_pair() -> tuple[httpx.Request, httpx.Response]:

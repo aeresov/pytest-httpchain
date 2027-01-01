@@ -3,8 +3,9 @@
 Unredacted unless a `Redaction` is passed (``httpchain_har_redact``): a HAR is
 usually replayed, which needs the real credentials. With one, the bodies are
 written as their redacted copies (`body_redaction.copy_body`), like everything
-else that can hold a credential, and every size is still that of what went over
-the wire.
+else that can hold a credential, and every size is still the real message's: a
+body's as sent or received (`_received_size`), and a response's
+``content.size`` as decoded, with ``content.compression`` where that is larger.
 """
 
 import base64
@@ -116,12 +117,23 @@ def _format_post_data(content: bytes | None, content_type: str, redaction: Redac
     return post_data
 
 
+def _received_size(response: httpx.Response) -> int:
+    """The size of a response's body as received, before its
+    ``Content-Encoding`` was decoded: httpx counts the bytes of the stream it
+    reads one from. A response read from no stream (one built with its
+    content, as a mock transport's is) has none counted, and its size is then
+    the content's."""
+    return response.num_bytes_downloaded or len(response.content)
+
+
 def _format_response_content(response: httpx.Response, redaction: Redaction) -> dict[str, Any]:
     content_type = response.headers.get("content-type", "")
-    content: dict[str, Any] = {
-        "size": len(response.content),
-        "mimeType": _mime_type(content_type),
-    }
+    size = len(response.content)
+    content: dict[str, Any] = {"size": size}
+    # What the encoding saved: left out where that is nothing, or not known.
+    if (saved := size - _received_size(response)) > 0:
+        content["compression"] = saved
+    content["mimeType"] = _mime_type(content_type)
     if response.content:
         codec = response.extensions.get(RESPONSE_CODEC_EXTENSION, "auto")
         content |= _body_text(copy_response(response, redaction, codec).content)
@@ -175,7 +187,7 @@ def request_response_to_har_entry(
             "content": _format_response_content(response, redaction),
             "redirectURL": redaction.header("location", response.headers.get("location", "")),
             "headersSize": _calculate_headers_size(response.headers),
-            "bodySize": len(response.content),
+            "bodySize": _received_size(response),
         }
     else:
         response_har = {
