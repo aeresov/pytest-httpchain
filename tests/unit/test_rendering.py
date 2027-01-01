@@ -36,6 +36,7 @@ from pytest_httpchain.models import (
     SSLConfig,
     UserFunctionKwargs,
     UserFunctionName,
+    UserFunctionsSave,
     VarsSubstitution,
     Verify,
 )
@@ -475,27 +476,147 @@ class TestVerifyRenderedValueByValue:
         ]
 
 
-class TestRenderedSaveExpression:
-    """A ``save.jmespath`` expression a template rendered that does not
-    parse is the step's `SaveError`, with pydantic's report as its text."""
+class TestRenderedSaveValue:
+    """A value a save step's template rendered that does not validate is the
+    step's `SaveError`, which no attempt retries: pydantic's report, under the
+    template the value was declared as. The report is without its input,
+    which is what the template rendered: a saved token's text, which the
+    stage's report writes as ``[REDACTED]`` where the response body holds it.
+    Its type alone is named."""
 
-    def test_the_failure_quotes_no_token_of_the_rendered_expression(self):
-        """The parser's reason names the token it stopped at, which in a
-        rendered expression is a value's text: a saved token's, here. The
-        report's ``input_value`` shows the two ends of an expression over 50
-        characters, so the reason was all that showed the value in the
-        middle, and the same report writes that member of the response body
-        as ``[REDACTED]``. The reason is for the scenario's own text, as it
-        loads (test_type_validators.py)."""
-        declared = JMESPathSave.model_validate({"jmespath": {"id": "items[?size > `1`] | [0].some.path {{ token }} | some.more.of.the.path.after.it"}})
+    @staticmethod
+    def _failure(declared, context: dict) -> list[str]:
+        """The failure's lines, less pydantic's link, which names its version."""
         with pytest.raises(SaveError) as excinfo:
-            render_save(declared, {"token": "CANARY-9f8e7d"})
-        assert str(excinfo.value).splitlines()[:3] == [
-            "1 validation error for JMESPathSave",
+            render_save(declared, context)
+        assert excinfo.value.retryable is False
+        return [line for line in str(excinfo.value).split("\n") if "For further information visit" not in line]
+
+    @pytest.mark.parametrize(
+        ("declared", "lines"),
+        [
+            pytest.param(
+                JMESPathSave.model_validate({"jmespath": {"id": "items[?k=={{ token }}]"}}),
+                [
+                    "'save.jmespath.id' was declared as 'items[?k=={{ token }}]' but rendered to a value that is not valid there (str):",
+                    "1 validation error for JMESPathSave",
+                    "jmespath.id.function-after[validate_jmespath_expression(), str]",
+                    "  Value error, Invalid JMESPath expression [type=value_error]",
+                ],
+                id="expression",
+            ),
+            # Over 50 characters, pydantic showed the two ends of it.
+            pytest.param(
+                JMESPathSave.model_validate({"jmespath": {"id": "items[?size > `1`] | [0].some.path {{ token }} | some.more.of.the.path.after.it"}}),
+                [
+                    "'save.jmespath.id' was declared as 'items[?size > `1`] | [0].some.path {{ token }} | some.more.of.the.path.after.it'"
+                    " but rendered to a value that is not valid there (str):",
+                    "1 validation error for JMESPathSave",
+                    "jmespath.id.function-after[validate_jmespath_expression(), str]",
+                    "  Value error, Invalid JMESPath expression [type=value_error]",
+                ],
+                id="long-expression",
+            ),
+            pytest.param(
+                RegexSave.model_validate({"regex": {"id": "({{ token }}"}}),
+                [
+                    "'save.regex.id' was declared as '({{ token }}' but rendered to a value that is not valid there (str):",
+                    "1 validation error for RegexSave",
+                    "regex.id.pattern.function-after[validate_regex_pattern(), str]",
+                    "  Value error, Invalid regular expression [type=value_error]",
+                ],
+                id="pattern",
+            ),
+            # Named where the step declares it, less the tags pydantic gives
+            # a union's members.
+            pytest.param(
+                RegexSave.model_validate({"regex": {"id": {"pattern": "({{ token }}", "all": True}}}),
+                [
+                    "'save.regex.id.pattern' was declared as '({{ token }}' but rendered to a value that is not valid there (str):",
+                    "1 validation error for RegexSave",
+                    "regex.id.capture.pattern.function-after[validate_regex_pattern(), str]",
+                    "  Value error, Invalid regular expression [type=value_error]",
+                ],
+                id="pattern-of-an-object",
+            ),
+            # The template is named, and the type of what it rendered, not of
+            # the value inside it that is refused.
+            pytest.param(
+                RegexSave.model_validate({"regex": {"id": "{{ {'pattern': '(' + token} }}"}}),
+                [
+                    """'save.regex.id' was declared as "{{ {'pattern': '(' + token} }}" but rendered to a value that is not valid there (dict):""",
+                    "1 validation error for RegexSave",
+                    "regex.id.capture.pattern.function-after[validate_regex_pattern(), str]",
+                    "  Value error, Invalid regular expression [type=value_error]",
+                ],
+                id="object-rendered-whole",
+            ),
+            # Each template once, whatever the number of its errors.
+            pytest.param(
+                JMESPathSave.model_validate({"jmespath": {"id": "items[?k=={{ token }}]", "ok": "a.b", "name": "{{ token }}["}}),
+                [
+                    "'save.jmespath.id' was declared as 'items[?k=={{ token }}]' but rendered to a value that is not valid there (str):",
+                    "'save.jmespath.name' was declared as '{{ token }}[' but rendered to a value that is not valid there (str):",
+                    "2 validation errors for JMESPathSave",
+                    "jmespath.id.function-after[validate_jmespath_expression(), str]",
+                    "  Value error, Invalid JMESPath expression [type=value_error]",
+                    "jmespath.name.function-after[validate_jmespath_expression(), str]",
+                    "  Value error, Invalid JMESPath expression [type=value_error]",
+                ],
+                id="two-expressions",
+            ),
+        ],
+    )
+    def test_the_failure_names_the_template_and_shows_nothing_it_rendered(self, declared, lines):
+        assert self._failure(declared, {"token": "CANARY-9f8e7d"}) == lines
+
+    def test_a_value_rendered_to_none_is_said_to_be(self):
+        """None is no secret, and says what went wrong: an expression is a
+        dict's value, which the guard hands on (`_rendered_away`)."""
+        assert self._failure(JMESPathSave.model_validate({"jmespath": {"id": "{{ gone }}"}}), {"gone": None})[:3] == [
+            "'save.jmespath.id' was declared as '{{ gone }}' but rendered to a value that is not valid there (None):",
+            "2 validation errors for JMESPathSave",
             "jmespath.id.function-after[validate_jmespath_expression(), str]",
-            "  Value error, Invalid JMESPath expression [type=value_error, input_value='items[?size > `1`] | [0]...re.of.the.path.after.it', input_type=str]",
         ]
-        assert "CANARY" not in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        "declared",
+        [
+            pytest.param(UserFunctionsSave.model_validate({"user_functions": ["{{ token }}"]}), id="function-name"),
+            pytest.param(UserFunctionsSave.model_validate({"user_functions": [{"name": "{{ token }}", "kwargs": {"a": 1}}]}), id="function-name-of-an-object"),
+            pytest.param(RegexSave.model_validate({"regex": {"id": {"pattern": "(?P<id>a)", "group": "{{ token }}"}}}), id="group"),
+            pytest.param(RegexSave.model_validate({"regex": {"id": {"pattern": "(a)", "all": "{{ token }}"}}}), id="all"),
+        ],
+    )
+    def test_no_value_is_printed_as_the_input(self, declared):
+        """Pydantic's ``input_value`` is out of every value's report. A
+        validator whose own message quotes what it refuses still does: a
+        function's name, a group's, and what is no complete template."""
+        lines = self._failure(declared, {"token": "CANARY-9f8e7d"})
+        assert lines[0].endswith("but rendered to a value that is not valid there (str):")
+        assert [line for line in lines if "input_value" in line or "input_type" in line] == []
+
+    def test_an_error_at_what_the_dump_does_not_hold_names_no_template(self):
+        """Only a field the step sets is dumped, and an error is located by
+        pydantic: one that leads where the dump holds nothing is reported
+        without a template, not by a KeyError in its place."""
+        declared = JMESPathSave.model_validate({"jmespath": {"id": "{{ a }}"}})
+        assert rendering_module._template_at(declared, {"jmespath": {"id": "x"}}, ("jmespath", "id")) == (("jmespath", "id"), "{{ a }}", "x")
+        assert rendering_module._template_at(declared, {"jmespath": {}}, ("jmespath", "id")) is None
+        assert rendering_module._template_at(declared, {"jmespath": None}, ("jmespath", "id")) is None
+        functions = UserFunctionsSave.model_validate({"user_functions": ["{{ a }}"]})
+        assert rendering_module._template_at(functions, {"user_functions": ["x"]}, ("user_functions", 3)) is None
+
+    def test_text_that_holds_nothing_to_render_is_no_template(self):
+        declared = JMESPathSave.model_validate({"jmespath": {"id": "a.b", "name": "{{ a }}"}})
+        assert rendering_module._template_at(declared, {"jmespath": {"id": "a.b", "name": "x"}}, ("jmespath", "id", "a-tag")) is None
+
+    def test_a_check_of_the_entry_whole_names_no_template(self):
+        """A group the rendered pattern does not have is refused of the
+        entry, by its own check: the report alone, its input out of it."""
+        lines = self._failure(RegexSave.model_validate({"regex": {"id": {"pattern": "{{ pattern }}", "group": 2}}}), {"pattern": "(a)"})
+        assert lines[:2] == ["1 validation error for RegexSave", "regex.id.capture"]
+        assert [line for line in lines if "input_value" in line] == []
 
 
 class TestEscapedBraces:

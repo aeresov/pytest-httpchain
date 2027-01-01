@@ -269,7 +269,13 @@ def render_declared[M: BaseModel](
     # and no template is rendered too: only rendering removes the escape.
     if not needs_rendering(declared):
         return declared
-    return _validate_substituted(declared, walk(declared.model_dump(mode="python", exclude_unset=True), context), where, error, validate)
+    return _validate_substituted(declared, _substituted(declared, context), where, error, validate)
+
+
+def _substituted(declared: BaseModel, context: Mapping[str, Any]) -> Any:
+    """``declared``'s declared fields, dumped, with their templates rendered
+    (`render_declared`): what `_validate_substituted` validates."""
+    return walk(declared.model_dump(mode="python", exclude_unset=True), context)
 
 
 def _validate_substituted[M: BaseModel](
@@ -451,14 +457,80 @@ def render_save[M: BaseModel](declared: M, context: Mapping[str, Any]) -> M:
     JMESPath expression a template rendered that does not compile, a group
     the pattern a template rendered does not have. Neither that nor the
     guard's refusal is retryable: it is the step's templates that failed, not
-    the extraction from this response."""
+    the extraction from this response. The report is without its input,
+    under the template as declared (`_refused`)."""
+    if not needs_rendering(declared):
+        return declared
+    substituted = _substituted(declared, context)
     try:
-        return render_declared(declared, context, "save", SaveError)
+        return _validate_substituted(declared, substituted, "save", SaveError)
     except ValidationError as e:
-        raise SaveError(str(e), retryable=False) from e
+        raise SaveError(_refused("save", declared, substituted, e), retryable=False) from e
     except SaveError as e:
         e.retryable = False
         raise
+
+
+def _refused(where: str, declared: Any, substituted: Any, e: ValidationError) -> str:
+    """What a response step's failure says of values its templates rendered
+    that do not validate: pydantic's report ``e``, under a line for each
+    template it refuses the value of (`_template_at`), naming where the step
+    declares it and the template as written.
+
+    The report is without its input: the step's models hide it, as a
+    request's does. A template of a response step renders what the chain
+    saved, and the report beside the failure writes a token as ``[REDACTED]``
+    where a body or a header holds it. So the line says the type of what the
+    template rendered, and None, which is no secret and is most often what
+    went wrong. A validator's own message still quotes what it refuses where
+    it does as the scenario loads: a user function's name, a regex group's,
+    and text that is no complete template. ``declared`` and ``substituted``
+    are the step and its dump with the templates rendered, located as ``e``
+    locates its errors."""
+    lines: list[str] = []
+    for error in e.errors():
+        if (found := _template_at(declared, substituted, error["loc"])) is None:
+            continue
+        keys, template, rendered = found
+        shown = "None" if rendered is None else type(rendered).__name__
+        line = f"'{where}{''.join(map(path_segment, keys))}' was declared as {template!r} but rendered to a value that is not valid there ({shown}):"
+        if line not in lines:
+            lines.append(line)
+    return "\n".join([*lines, str(e)])
+
+
+def _template_at(declared: Any, substituted: Any, loc: tuple[int | str, ...]) -> tuple[_Keys, str, Any] | None:
+    """The template whose value a validation error located at ``loc`` refuses:
+    where ``declared`` holds it, the template, and what it rendered to in
+    ``substituted``. None when the error is of no one template: a model's
+    check of its fields together.
+
+    ``loc`` is read as far as it names a field, a key or an index of what is
+    declared. What else it holds is passed over: the tags pydantic gives the
+    members of a union, and from the template on, where the error is within
+    what the template rendered (an object rendered whole). A string that
+    holds nothing to render is no template: the scenario's own text."""
+    keys: _Keys = ()
+    for key in loc:
+        match declared:
+            case BaseModel() if isinstance(key, str) and key in type(declared).model_fields:
+                inner = getattr(declared, key)
+            case dict() if key in declared:
+                inner = declared[key]
+            case list() | tuple() if isinstance(key, int) and key < len(declared):
+                inner = declared[key]
+            case _:
+                continue
+        try:
+            substituted = substituted[key]
+        except (LookupError, TypeError):
+            # A field the step leaves unset is not in its dump.
+            return None
+        declared, keys = inner, (*keys, key)
+    if isinstance(declared, RootModel):
+        # A user function's name: a model of the one string.
+        declared = declared.root
+    return (keys, declared, substituted) if isinstance(declared, str) and needs_rendering(declared) else None
 
 
 # What `_verify_part` cuts a step down from: nothing set (``model_fields_set``

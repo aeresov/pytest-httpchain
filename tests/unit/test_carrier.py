@@ -1520,6 +1520,25 @@ class TestParallelIterationCap:
         assert "exceeds maximum" not in str(excinfo.value)
 
 
+class TestRenderedSaveValueIsNotShown:
+    """What a save step's template rendered that does not validate fails the
+    stage without being shown: the failure `render_save` words
+    (test_rendering.py) is the stage's as it is, and no attempt retries it."""
+
+    def test_the_stage_fails_by_the_template_as_declared(self):
+        stage = Stage.model_validate({"name": "s", "request": {"url": "http://mock/ok"}, "response": [{"save": {"jmespath": {"x": "items[?k=={{ token }}]"}}}]})
+        with _answered(lambda request: httpx.Response(200, json={"items": []})) as carrier, pytest.raises(StageExecutionError) as excinfo:
+            carrier._execute_single_iteration(stage, ChainMap({"token": "CANARY-9f8e7d"}), {})
+        assert (type(excinfo.value), excinfo.value.retryable) == (SaveError, False)
+        assert str(excinfo.value).split("\n")[:4] == [
+            "'save.jmespath.x' was declared as 'items[?k=={{ token }}]' but rendered to a value that is not valid there (str):",
+            "1 validation error for JMESPathSave",
+            "jmespath.x.function-after[validate_jmespath_expression(), str]",
+            "  Value error, Invalid JMESPath expression [type=value_error]",
+        ]
+        assert "CANARY" not in str(excinfo.value)
+
+
 class TestCollectSaves:
     """What a parallel stage commits: its iterations' saves in iteration order,
     merged (the highest index wins a name) or, with ``collect_saves``, each
@@ -2347,7 +2366,12 @@ class TestRetry:
                 id="verify-value-among-check-failures",
             ),
             pytest.param({"response": [{"verify": {"status": "{{ gone }}"}}]}, 1, r"^'verify\.status' was declared as", id="verify-rendered-to-none"),
-            pytest.param({"response": [{"save": {"jmespath": {"x": "{{ gone }}"}}}]}, 1, r"^2 validation errors for JMESPathSave\njmespath\.x", id="save-rendered-invalid"),
+            pytest.param(
+                {"response": [{"save": {"jmespath": {"x": "{{ gone }}"}}}]},
+                1,
+                r"^'save\.jmespath\.x' was declared as '{{ gone }}' but rendered to a value that is not valid there \(None\):\n2 validation errors for JMESPathSave\njmespath\.x",
+                id="save-rendered-invalid",
+            ),
             pytest.param(
                 {"response": [{"save": {"regex": {"x": {"pattern": "(a)", "group": "{{ gone }}"}}}}]}, 1, r"^'save\.regex\.x\.group' was declared as", id="save-rendered-to-none"
             ),

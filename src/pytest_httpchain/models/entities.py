@@ -754,8 +754,20 @@ Substitutions = Annotated[
 ]
 
 
+# A save step is validated again once rendered, as a request is, and a
+# template there renders what the chain saved, a token as readily as an id:
+# pydantic's `input_value` would print it in the stage's failure, beside a
+# report that hides the same value in the response body. So each member the
+# carrier renders hides its input (`rendering.render_save` names the template
+# instead); a `SubstitutionsSave` is rendered entry by entry, never validated
+# again.
+_RENDERED_SAVE = ConfigDict(hide_input_in_errors=True)
+
+
 class JMESPathSave(Descripted):
     """Save data using JMESPath expressions to extract values from response."""
+
+    model_config = _RENDERED_SAVE
 
     jmespath: dict[VariableName, JMESPathExpression | PartialTemplateStr] = Field(description="JMESPath expressions to extract values from response.")
 
@@ -808,6 +820,8 @@ class RegexSave(Descripted):
     """Save what regular expressions find in the response body's text, for
     bodies that are not JSON (HTML, plain text)."""
 
+    model_config = _RENDERED_SAVE
+
     regex: dict[VariableName, RegexSaveEntry] = Field(
         description=(
             "A pattern per variable, searched for in the response body's text (re.search): the variable is group 1 of the first match "
@@ -832,6 +846,8 @@ class SubstitutionsSave(Descripted):
 
 class UserFunctionsSave(Descripted):
     """Save data using user-defined functions to process response data."""
+
+    model_config = _RENDERED_SAVE
 
     user_functions: FunctionsList = Field(description="Functions to process response data.")
 
