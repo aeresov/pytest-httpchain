@@ -431,6 +431,7 @@ _LOGS_IN = stage("login", "/login", request={"method": "POST", "body": {"json": 
     ("name", "step", "declared"),
     named(
         ("save", {"save": {"jmespath": {"x": "items[?k=={{ token }}]"}}}, "'save.jmespath.x' was declared as 'items[?k=={{ token }}]'"),
+        ("verify", {"verify": {"jmespath": {"token": {"matches": "({{ token }}"}}}}, "'verify.jmespath.token.matches' was declared as '({{ token }}'"),
     ),
 )
 def test_a_saved_token_rendered_into_a_value_that_is_refused_is_not_shown(run_scenario, pytester, name, step, declared):

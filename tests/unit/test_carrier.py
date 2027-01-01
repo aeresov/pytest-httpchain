@@ -848,7 +848,8 @@ class TestVerifyRenderedValueByValue:
             # sits is where the step has it.
             pytest.param(
                 {"body": {"contains": ["a", "{{ gone }}"]}},
-                "1 validation error for Verify\nbody.contains.1\n  Input should be a valid string [type=string_type, input_value=None, input_type=NoneType]",
+                "'verify.body.contains[1]' was declared as '{{ gone }}' but rendered to a value that is not valid there (None):\n"
+                "1 validation error for Verify\nbody.contains.1\n  Input should be a valid string [type=string_type]",
                 id="body-operand",
             ),
             pytest.param(
@@ -962,7 +963,11 @@ class TestVerifyRenderedValueByValue:
         assert len(calls) == 6
         assert lines[4] == "  4. Body doesn't contain 'xxxx'"
         assert lines[5].startswith("  5. IndexError in expression ")
-        assert lines[6:8] == ["  6. 1 validation error for Verify", "     body.contains.2"]
+        assert lines[6:9] == [
+            "  6. 'verify.body.contains[2]' was declared as '{{ gone(count()) }}' but rendered to a value that is not valid there (None):",
+            "     1 validation error for Verify",
+            "     body.contains.2",
+        ]
 
     def test_step_that_renders_valid_is_validated_once(self, monkeypatch):
         """Whole, as when the step rendered whole: validating each value on its
@@ -978,7 +983,11 @@ class TestVerifyRenderedValueByValue:
         index in the message, when many did: its index is put there instead."""
         validated = self._spy_validation(monkeypatch)
         lines = str(self._failure({"expressions": ["{{ true }}"] * 3, "body": {"contains": ["{{ 'id' }}", "{{ 'tags' }}", "{{ gone }}"]}}, {"gone": None})).split("\n")
-        assert lines[:2] == ["1 validation error for Verify", "body.contains.2"]
+        assert lines[:3] == [
+            "'verify.body.contains[2]' was declared as '{{ gone }}' but rendered to a value that is not valid there (None):",
+            "1 validation error for Verify",
+            "body.contains.2",
+        ]
         assert validated == [
             {"expressions": [True] * 3, "body": {"contains": ["id", "tags", None]}},
             *[{"expressions": [True]}] * 3,
@@ -989,9 +998,9 @@ class TestVerifyRenderedValueByValue:
 
     def test_failing_list_items_each_keep_their_index(self):
         """As their list whole gave it: pydantic's report, each error of its
-        type, message and input (its link left out here: it names pydantic's
-        version), and the guard's refusal, at the index each item has in the
-        step."""
+        type and message (its link left out here: it names pydantic's
+        version), the template each is of, and the guard's refusal, at the
+        index each item has in the step."""
         verify = {
             "user_functions": ["{{ gone }}", "tests.unit.response_steps_test_helpers:returns_true", {"name": "{{ gone }}"}],
             "body": {"matches": ["{{ paren }}", "a", "{{ gone }}"]},
@@ -1001,13 +1010,76 @@ class TestVerifyRenderedValueByValue:
             "4 verification checks failed:",
             "  1. 'verify.user_functions[0]' was declared as '{{ gone }}' but rendered to None",
             "  2. 'verify.user_functions[2].name' was declared as '{{ gone }}' but rendered to None",
-            "  3. 1 validation error for Verify",
+            "  3. 'verify.body.matches[0]' was declared as '{{ paren }}' but rendered to a value that is not valid there (str):",
+            "     1 validation error for Verify",
             "     body.matches.0",
-            "       Value error, Invalid regular expression [type=value_error, input_value='(', input_type=str]",
-            "  4. 1 validation error for Verify",
+            "       Value error, Invalid regular expression [type=value_error]",
+            "  4. 'verify.body.matches[2]' was declared as '{{ gone }}' but rendered to a value that is not valid there (None):",
+            "     1 validation error for Verify",
             "     body.matches.2",
-            "       Input should be a valid string [type=string_type, input_value=None, input_type=NoneType]",
+            "       Input should be a valid string [type=string_type]",
         ]
+
+    @pytest.mark.parametrize(
+        ("verify", "declared", "kind", "errors"),
+        [
+            # Two errors: a header takes a string, or a matcher.
+            pytest.param(
+                {"headers": {"content-type": {"matches": "({{ token }}"}}},
+                """'verify.headers.content-type.matches' was declared as '({{ token }}'""",
+                "str",
+                "2 validation errors for Verify",
+                id="header-matcher",
+            ),
+            pytest.param(
+                {"headers": {"content-type": "{{ {'matches': '(' + token} }}"}},
+                """'verify.headers.content-type' was declared as "{{ {'matches': '(' + token} }}\"""",
+                "dict",
+                "2 validation errors for Verify",
+                id="header-matcher-rendered-whole",
+            ),
+            pytest.param(
+                {"jmespath": {"id": {"matches": "({{ token }}"}}},
+                """'verify.jmespath.id.matches' was declared as '({{ token }}'""",
+                "str",
+                "1 validation error for Verify",
+                id="jmespath-matcher",
+            ),
+            # A list item, validated alone: named by its index in the step.
+            pytest.param(
+                {"body": {"matches": ["id", "{{ pattern }}"]}},
+                """'verify.body.matches[1]' was declared as '{{ pattern }}'""",
+                "str",
+                "1 validation error for Verify",
+                id="body-pattern",
+            ),
+        ],
+    )
+    def test_a_value_that_does_not_validate_is_not_shown(self, verify, declared, kind, errors):
+        """A template of a verify step renders what the chain saved, a token
+        as readily as a count, and a value that does not validate was printed
+        as pydantic's input beside a report that hides it in the response:
+        the failure names the template and the type of what it rendered."""
+        message = str(self._failure(verify, {"token": "CANARY-9f8e7d", "pattern": "(CANARY-9f8e7d"}))
+        assert message.split("\n")[:2] == [f"{declared} but rendered to a value that is not valid there ({kind}):", errors]
+        assert [word for word in ("CANARY", "input_value", "input_type") if word in message] == []
+
+    @pytest.mark.parametrize(
+        "verify",
+        [
+            pytest.param({"status": "{{ token }}"}, id="status"),
+            pytest.param({"jmespath": {"id": {"gt": "{{ token }}"}}}, id="number"),
+            pytest.param({"user_functions": ["{{ token }}"]}, id="function-name"),
+        ],
+    )
+    def test_no_value_is_printed_as_the_input(self, verify):
+        """Out of every value's report, the several errors of a union's
+        members included. A validator whose own message quotes what it
+        refuses still does: a function's name, and what is no complete
+        template."""
+        message = str(self._failure(verify, {"token": "CANARY-9f8e7d"}))
+        assert message.split("\n")[0].endswith("but rendered to a value that is not valid there (str):")
+        assert [word for word in ("input_value", "input_type") if word in message] == []
 
     @staticmethod
     def _spy_validation(monkeypatch) -> list:
@@ -1112,23 +1184,28 @@ class TestVerifyStatusRendered:
         assert str(excinfo.value) == f"Status code doesn't match: {message}"
 
     @pytest.mark.parametrize(
-        ("status", "value"),
+        ("status", "value", "rendered"),
         [
             # A list entry is a value in the list, as an exact header string is
             # one in the `headers` map: its None fails re-validation, which is
             # pydantic's to report. Dropping it would have passed the 304.
-            pytest.param(["{{ s }}", 304], None, id="entry-none"),
-            pytest.param("{{ s }}", [None, 304], id="list-with-none"),
+            pytest.param(["{{ s }}", 304], None, "'verify.status[0]' was declared as '{{ s }}' but rendered to a value that is not valid there (None):", id="entry-none"),
+            pytest.param("{{ s }}", [None, 304], "'verify.status' was declared as '{{ s }}' but rendered to a value that is not valid there (list):", id="list-with-none"),
             # Would match nothing, or anything.
-            pytest.param("{{ s }}", [], id="empty-list"),
-            pytest.param("{{ s }}", "6xx", id="not-a-class"),
+            pytest.param("{{ s }}", [], "'verify.status' was declared as '{{ s }}' but rendered to a value that is not valid there (list):", id="empty-list"),
+            pytest.param("{{ s }}", "6xx", "'verify.status' was declared as '{{ s }}' but rendered to a value that is not valid there (str):", id="not-a-class"),
         ],
     )
-    def test_invalid_rendered_value_fails_the_stage(self, status, value):
+    def test_invalid_rendered_value_fails_the_stage(self, status, value, rendered):
+        """Under the template it was declared as, and the type of what that
+        rendered: the report is without its input."""
         with pytest.raises(StageExecutionError) as excinfo:
             self._run(status, ChainMap({"s": value}), 304)
         assert isinstance(excinfo.value.__cause__, ValidationError)
-        assert re.match(r"\d+ validation errors? for Verify\nstatus", str(excinfo.value))
+        first, report = str(excinfo.value).split("\n", 1)
+        assert first == rendered
+        assert re.match(r"\d+ validation errors? for Verify\nstatus", report)
+        assert "input_value" not in report
         assert excinfo.value.response is not None
 
 

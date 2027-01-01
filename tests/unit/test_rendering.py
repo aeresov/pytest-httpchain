@@ -457,7 +457,8 @@ class TestVerifyRenderedValueByValue:
 
     def test_relocated_report_reads_as_pydantic_wrote_it(self):
         """Its own errors rebuilt with their context, link included; a custom
-        one, whose template is gone, with its type and message."""
+        one, whose template is gone, with its type and message. Without its
+        input, as `Verify` raised it: what a template rendered."""
         custom = PydanticCustomError("custom_kind", "Custom {text}", {"text": "words"})
         error = ValidationError.from_exception_data(
             "Verify",
@@ -466,6 +467,7 @@ class TestVerifyRenderedValueByValue:
                 {"type": custom, "loc": ("body", "matches", 0, "x"), "input": 1},
                 {"type": "missing", "loc": ("status",), "input": {}},
             ],
+            hide_input=True,
         )
         moved = rendering_module._relocated(error, rendering_module._relocation(("body", "matches", 0), ("body", "matches", 7)))
         assert str(moved) == str(error).replace("body.matches.0", "body.matches.7")

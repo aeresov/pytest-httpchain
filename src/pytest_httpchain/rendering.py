@@ -347,11 +347,12 @@ def _relocating[M](validate: Callable[[Any], M], relocate: _Relocation) -> Calla
 def _relocated(e: ValidationError, relocate: _Relocation) -> ValidationError:
     """``e``, each error at the location ``relocate`` gives its own: the same
     errors, in the same order, each of its type, message and input, rebuilt
-    as pydantic wrote them (`validation_error`)."""
+    as pydantic wrote them (`validation_error`), for a verify step: without
+    the input in its text, as `Verify` hides it."""
     errors = e.errors()
     for error in errors:
         error["loc"] = relocate(error["loc"])
-    return validation_error(e.title, errors)
+    return validation_error(e.title, errors, hide_input=True)
 
 
 def verify_renderer(declared: Verify, context: Mapping[str, Any]) -> VerifyRender:
@@ -421,6 +422,10 @@ def _validated_values(declared: Verify, dumped: dict[str, Any], substituted: dic
     alone (`_relocation`). Validated again with its list whole to have that
     index, a failing item cost the list once more, and a list of templates
     that all failed took time quadratic in its length.
+
+    Pydantic's report is without its input, under the template each value it
+    refuses was declared as (`_refused`), read from the step whole, where the
+    relocated report says the value is.
     """
     for at, value in substituted.items():
         _at(dumped, at[:-1])[at[-1]] = value
@@ -434,20 +439,23 @@ def _validated_values(declared: Verify, dumped: dict[str, Any], substituted: dic
     for at, value in substituted.items():
         part, in_part = _verify_part(declared, at)
         try:
-            values[at] = _at(_validated_verify(part, _replaced(part.model_dump(mode="python", exclude_unset=True), in_part, value), _relocation(in_part, at)), in_part)
+            alone = _validated_verify(part, _replaced(part.model_dump(mode="python", exclude_unset=True), in_part, value), _relocation(in_part, at), step=(declared, dumped))
+            values[at] = _at(alone, in_part)
         except VerificationError as e:
             values[at] = RenderFailure(e)
     return values
 
 
-def _validated_verify(declared: Verify, substituted: Any, relocate: _Relocation | None = None) -> Verify:
+def _validated_verify(declared: Verify, substituted: Any, relocate: _Relocation | None = None, step: tuple[Verify, Any] | None = None) -> Verify:
     """``substituted``, ``declared`` dumped with its templates substituted,
     validated as it rendered (`_validate_substituted`, ``relocate`` locating
-    its messages), or the `VerificationError` saying why it is not valid."""
+    its messages), or the `VerificationError` saying why it is not valid
+    (`_refused`). ``step`` is the step whole and its dump, where ``declared``
+    is a part of it that ``relocate`` locates in the step."""
     try:
         return _validate_substituted(declared, substituted, "verify", VerificationError, functools.partial(validate_rendered_verify, declared), relocate)
     except ValidationError as e:
-        raise VerificationError(str(e)) from e
+        raise VerificationError(_refused("verify", *(step or (declared, substituted)), e)) from e
 
 
 def render_save[M: BaseModel](declared: M, context: Mapping[str, Any]) -> M:

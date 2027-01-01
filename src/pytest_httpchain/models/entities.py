@@ -754,20 +754,20 @@ Substitutions = Annotated[
 ]
 
 
-# A save step is validated again once rendered, as a request is, and a
+# A response step is validated again once rendered, as a request is, and a
 # template there renders what the chain saved, a token as readily as an id:
 # pydantic's `input_value` would print it in the stage's failure, beside a
-# report that hides the same value in the response body. So each member the
-# carrier renders hides its input (`rendering.render_save` names the template
-# instead); a `SubstitutionsSave` is rendered entry by entry, never validated
-# again.
-_RENDERED_SAVE = ConfigDict(hide_input_in_errors=True)
+# report that hides the same value in the response body. So `Verify` and each
+# save member the carrier renders hide their input (`rendering._refused` names
+# the template instead); a `SubstitutionsSave` is rendered entry by entry,
+# never validated again.
+_RENDERED_STEP = ConfigDict(hide_input_in_errors=True)
 
 
 class JMESPathSave(Descripted):
     """Save data using JMESPath expressions to extract values from response."""
 
-    model_config = _RENDERED_SAVE
+    model_config = _RENDERED_STEP
 
     jmespath: dict[VariableName, JMESPathExpression | PartialTemplateStr] = Field(description="JMESPath expressions to extract values from response.")
 
@@ -820,7 +820,7 @@ class RegexSave(Descripted):
     """Save what regular expressions find in the response body's text, for
     bodies that are not JSON (HTML, plain text)."""
 
-    model_config = _RENDERED_SAVE
+    model_config = _RENDERED_STEP
 
     regex: dict[VariableName, RegexSaveEntry] = Field(
         description=(
@@ -847,7 +847,7 @@ class SubstitutionsSave(Descripted):
 class UserFunctionsSave(Descripted):
     """Save data using user-defined functions to process response data."""
 
-    model_config = _RENDERED_SAVE
+    model_config = _RENDERED_STEP
 
     user_functions: FunctionsList = Field(description="Functions to process response data.")
 
@@ -1087,6 +1087,8 @@ ExpectedStatus = HTTPStatus | StatusCode | StatusClass | NumberOrTemplate
 
 
 class Verify(Descripted):
+    model_config = _RENDERED_STEP
+
     # A list's entries are values, as the `headers` map's exact strings are:
     # one a template rendered to None fails re-validation, not the None guard.
     status: ExpectedStatus | Annotated[list[ExpectedStatus], Field(min_length=1)] | None = Field(
