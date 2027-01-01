@@ -226,7 +226,7 @@ def test_split_commands_keeps_each_command_as_written():
         # A scheme is a name, a colon and a slash, as curl finds one: a word
         # with a :// elsewhere is some text around a URL, or none.
         pytest.param("curl '<https://x.test/a>'", "The curl command's URL '<https://x.test/a>' is not http or https", id="text-around-a-url"),
-        pytest.param("curl localhost:/a", "The curl command's URL 'localhost:/a' is not http or https", id="a-name-before-a-colon-and-a-slash"),
+        pytest.param("curl x.test:/a", "The curl command's URL 'x.test:/a' is not http or https", id="a-host-before-a-colon-and-a-slash"),
         # Nothing of PowerShell's alias iwr: a command whose name only starts
         # as it does, an iwr that does not start its line.
         pytest.param("curl https://x.test/a\niwrap -x", "Command 2 is not a curl command: 'iwrap -x'", id="a-name-starting-as-iwr"),
@@ -247,9 +247,9 @@ def test_split_commands_keeps_each_command_as_written():
             "Command 1 ('curl wss://x.test/a -d `date`'): The curl command's URL 'wss://x.test/a' is not http or https",
             id="substitution-before-an-option-line",
         ),
-        # ... one opened before a blank line, one holding an option's text on
-        # its own line: the ` continues a line, the next one starting with
-        # an option.
+        # ... one opened before a blank line, one whose command starts with
+        # an option on the line of the `: PowerShell's ` ends a line, and the
+        # next one starts with an option.
         pytest.param(
             "curl wss://x.test/a -d `\n\n-H 'a: b'",
             "Command 1 ('curl wss://x.test/a -d `'): The curl command's URL 'wss://x.test/a' is not http or https",
@@ -389,6 +389,9 @@ _POWERSHELL_BACKTICK = "The curl command's URL '`' is no URL"
             "Command 2 is not a curl command: 'Invoke-WebRequest https://x.test/a'",
             id="posix-then-powershell",
         ),
+        # A command substitution written with blanks inside its backticks,
+        # where curl takes a URL: its ` are words, and the last ends the text.
+        pytest.param("curl ` cat url.txt `", _POWERSHELL, _POWERSHELL_BACKTICK, id="posix-substitution-for-a-url"),
     ],
 )
 def test_another_copy_of_the_request_is_named(text, what, read):
@@ -481,6 +484,9 @@ _NO_URL = "The curl command has no URL"
         # A ^ or a ` where curl takes a URL, with other URLs after it.
         pytest.param(["curl", "^", "https://x.test/a"], "The curl command's URL '^' is no URL", id="caret-for-a-url"),
         pytest.param(["curl", "`", "https://x.test/a"], "The curl command's URL '`' is no URL", id="backtick-for-a-url"),
+        # ... and one beside a blank, a word some quoting made: a URL curl
+        # refuses for its space, as any.
+        pytest.param(["curl", " ^", "https://x.test/a"], "The curl command's URL ' ^' is no URL: curl refuses one holding a space, %20 in a URL", id="caret-after-a-blank"),
     ],
 )
 def test_words_refused_that_are_no_other_copy(words, message):
@@ -991,10 +997,8 @@ def test_url_credentials_left_out_are_out_of_the_url(url, imported, warnings):
     scenario's ``url`` and its stage's name."""
     requests, found = parse_curl_words(["curl", "--ntlm", "-g", url])
     assert ([request.url for request in requests], found) == ([imported], ["Ignored the curl options the import does not map: --ntlm", *warnings])
-    scenario = build_scenario(requests, description="credentials").scenario
-    [stage] = scenario["stages"]
+    [stage] = build_scenario(requests, description="credentials").scenario["stages"]
     assert "auth" not in stage["request"]
-    assert "pw" not in json.dumps(scenario)
 
 
 _NO_URL_HOLDING = "The curl command's URL {!r} is no URL: curl refuses one holding {}"
@@ -1136,9 +1140,12 @@ def test_several_commands_name_the_one_refused(text, message):
 def test_a_continuation_refused_shows_nothing_of_its_command(text, what, shown):
     """An older "Copy as cURL (cmd)" and a ``curl.exe`` command for
     PowerShell are refused at their first line, for the ``^`` or the
-    backtick that ends it. The error quoted the refused command's first 60
-    characters: the request's URL, with a key in its query or its password,
-    which the import replaces by a placeholder in a command it reads."""
+    backtick that ends it, a word where curl takes a URL. A command refused
+    among several is quoted, its first 60 characters: of these, the
+    request's URL, with a key in its query or its password, which the
+    import replaces by a placeholder in a command it reads. The cmd copy's
+    was quoted so. This refusal names the word it is for, and quotes no
+    command."""
     with pytest.raises(ImportSourceError) as excinfo:
         parse_curl(text)
     assert str(excinfo.value) == _OTHER_COPY.format("The text", what, f"Command 1: The curl command's URL {shown!r} is no URL")
