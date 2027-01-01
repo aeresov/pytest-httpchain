@@ -6,8 +6,11 @@ diagnostic list — code, location and message — rather than the presence of
 one code: a check that starts firing on a neighbour's fixture fails here too.
 """
 
+import builtins
 import errno
 import importlib
+import importlib.machinery
+import importlib.util
 import json
 import re
 import sys
@@ -1570,6 +1573,258 @@ class TestDeepSysPath:
             monkeypatch.syspath_prepend(str(tmp_path / "link"))
         assert self._deep_paths([tmp_path / "a", tmp_path / "b"], "check") == [[], []]
 
+    # Modules beside the probe in a directory two projects share: one it
+    # imports from, a package without an ``__init__.py`` and one with.
+    BETWEEN = "deep_syspath_between"
+    BROKEN = "deep_syspath_broken"
+    PARTS = "deep_syspath_parts"
+    PACKAGE = "deep_syspath_package"
+    CHECK = "def check(response):\n    return None\n"
+    CHECK_WITH_A_LIMIT = "def check(response, limit):\n    return None\n"
+
+    @classmethod
+    def _sharing(cls, tmp_path, shared, own, call=f"{MODULE}:check"):
+        """Projects ``a`` and ``b`` side by side, each one's ``pythonpath``
+        naming its own ``helpers`` and then the directory ``common``, and
+        each one's scenario, which makes ``call``. ``shared`` is what
+        ``common`` holds, ``own`` what each project's ``helpers`` does, a
+        file's text by its path; a project ``own`` does not name has none."""
+        _skip_if_ancestors_set_a_rootdir(tmp_path)
+        directories = {"common": shared, **{f"{name}/helpers": own.get(name, {}) for name in ("a", "b")}}
+        for directory, holds in directories.items():
+            (tmp_path / directory).mkdir(parents=True)
+            for name, text in holds.items():
+                (tmp_path / directory / name).parent.mkdir(parents=True, exist_ok=True)
+                (tmp_path / directory / name).write_text(text)
+        for name in ("a", "b"):
+            (tmp_path / name / "pytest.ini").write_text("[pytest]\npythonpath = helpers ../common\n")
+        return [_write(tmp_path / name, [_stage(response=[{"verify": {"user_functions": [call]}}])]) for name in ("a", "b")]
+
+    @staticmethod
+    def _messages(files, **options):
+        return [[d.message for d in result.diagnostics] for _, result in validate_paths(files, deep=True, **options)]
+
+    @pytest.mark.parametrize(
+        ("shared", "call"),
+        [
+            pytest.param({f"{MODULE}.py": f"from {VENDORED} import check\n"}, f"{MODULE}:check", id="imported-by-the-module"),
+            pytest.param(
+                {f"{MODULE}.py": f"from {BETWEEN} import check\n", f"{BETWEEN}.py": f"import {VENDORED}\n\ncheck = {VENDORED}.check\n"},
+                f"{MODULE}:check",
+                id="imported-by-a-module-it-imports",
+            ),
+            # A package without an __init__.py: each of its modules is one of
+            # its own, and only the import ties `checks` to `conf`.
+            pytest.param(
+                {f"{PARTS}/inner/checks.py": "from .conf import check\n", f"{PARTS}/inner/conf.py": f"from {VENDORED} import check\n"},
+                f"{PARTS}.inner.checks:check",
+                id="imported-by-a-module-beside-it-in-a-package-without-init",
+            ),
+            pytest.param(
+                {f"{PARTS}/inner/checks.py": "from ..conf import check\n", f"{PARTS}/conf.py": f"from {VENDORED} import check\n"},
+                f"{PARTS}.inner.checks:check",
+                id="imported-by-a-module-above-it-in-a-package-without-init",
+            ),
+            # `from . import conf` takes the attribute `conf` of the package
+            # where there is one, and imports nothing: the module that goes
+            # is no attribute of a package that stays.
+            pytest.param(
+                {f"{PARTS}/checks.py": "from . import conf\n\ncheck = conf.check\n", f"{PARTS}/conf.py": f"from {VENDORED} import check\n"},
+                f"{PARTS}.checks:check",
+                id="imported-from-its-package-without-init",
+            ),
+            # The same of a package with an __init__.py, found in one
+            # directory: what of it imported nothing that went stays.
+            pytest.param(
+                {f"{PACKAGE}/__init__.py": "", f"{PACKAGE}/checks.py": "from . import conf\n\ncheck = conf.check\n", f"{PACKAGE}/conf.py": f"from {VENDORED} import check\n"},
+                f"{PACKAGE}.checks:check",
+                id="imported-by-a-module-of-its-package",
+            ),
+        ],
+    )
+    def test_a_module_both_projects_find_in_one_file_goes_with_what_it_imported(self, tmp_path, shared, call):
+        """A shared module that imports one each project has its own of
+        (its ``settings``): kept for the second project because both find
+        it in one file, it kept the first project's module bound in it, and
+        the second project's file passed against that where a run on it
+        alone, and pytest, fail. It goes when a module it imported, itself
+        or through another, goes, and is imported anew."""
+        files = self._sharing(tmp_path, shared, {"a": {f"{self.VENDORED}.py": self.CHECK}, "b": {f"{self.VENDORED}.py": self.CHECK_WITH_A_LIMIT}}, call)
+        assert self._messages(files) == [[], [f"Function '{call}': missing required argument 'limit'"]]
+
+    def test_a_package_both_projects_find_keeps_the_modules_that_imported_nothing_that_went(self, tmp_path):
+        """One module of a shared package imports the project's own, and
+        goes with it; another, which may import once, is still imported
+        once."""
+        shared = {f"{self.PACKAGE}/__init__.py": "", f"{self.PACKAGE}/conf.py": f"from {self.VENDORED} import check\n", f"{self.PACKAGE}/once.py": self.ONCE}
+        files = self._sharing(tmp_path, shared, {"a": {f"{self.VENDORED}.py": self.CHECK}, "b": {f"{self.VENDORED}.py": self.CHECK_WITH_A_LIMIT}})
+        for file in files:
+            stage = _stage(response=[{"verify": {"user_functions": [f"{self.PACKAGE}.conf:check", f"{self.PACKAGE}.once:check"]}}])
+            file.write_text(json.dumps({"stages": [stage]}))
+        assert self._messages(files) == [[], [f"Function '{self.PACKAGE}.conf:check': missing required argument 'limit'"]]
+
+    def test_a_module_both_projects_find_goes_where_the_next_lacks_what_it_imported(self, tmp_path):
+        """The shared module imports one only the first project's
+        ``pythonpath`` reaches: the second project's file is told that the
+        module does not import, as it is alone."""
+        files = self._sharing(tmp_path, {f"{self.MODULE}.py": f"import {self.VENDORED}\n\n\n{self.CHECK}"}, {"a": {f"{self.VENDORED}.py": ""}})
+        assert self._messages(files) == [
+            [],
+            [f"Cannot import function '{self.MODULE}:check': Failed to import module '{self.MODULE}': No module named '{self.VENDORED}'"],
+        ]
+
+    @pytest.mark.parametrize(
+        ("module", "optional"),
+        [
+            pytest.param(MODULE, VENDORED, id="a-module"),
+            # Looked for in the directories of its package, the second
+            # project's part of it among them.
+            pytest.param(f"{PARTS}.checks", f"{PARTS}.optional", id="a-module-of-a-package-without-init"),
+        ],
+    )
+    def test_a_module_both_projects_find_goes_where_the_next_has_what_it_went_without(self, tmp_path, module, optional):
+        """The other way round: an import the shared module made in vain,
+        and did without, finds the second project's module."""
+        does_without = f"try:\n    from {optional} import check\nexcept ImportError:\n\n    {self.CHECK.replace('    return', '        return')}"
+        files = self._sharing(
+            tmp_path, {f"{module.replace('.', '/')}.py": does_without}, {"b": {f"{optional.replace('.', '/')}.py": self.CHECK_WITH_A_LIMIT}}, call=f"{module}:check"
+        )
+        assert self._messages(files) == [[], [f"Function '{module}:check': missing required argument 'limit'"]]
+
+    def test_a_module_both_projects_find_stays_where_what_it_went_without_cannot_be_looked_for(self, tmp_path, monkeypatch):
+        """A finder of the process that raises for the name the module went
+        without raised for the module too, which did without: the run goes
+        on, and the module is imported once."""
+        does_without = f"try:\n    import {self.MADE}\nexcept RuntimeError:\n    pass\n\n{self.ONCE}"
+        files = self._sharing(tmp_path, {f"{self.MODULE}.py": does_without}, {})
+
+        class Raising:
+            @staticmethod
+            def find_spec(name, path=None, target=None):
+                if name == self.MADE:
+                    raise RuntimeError("no such registry")
+
+        monkeypatch.setattr(sys, "meta_path", [Raising, *sys.meta_path])
+        assert self._messages(files) == [[], []]
+
+    def test_a_module_both_projects_find_stays_with_what_it_imported_that_stays(self, tmp_path):
+        """What goes takes only what imported it: a shared module that may
+        import once is still imported once, beside a module of each
+        project's own that is imported anew, though it imports another
+        shared module and one of the standard library, and tried three it
+        does without: one no path finds, a shared one that raises, which
+        both paths find in one file, and one below a module that is no
+        package, where nothing is looked for, whatever each project has
+        under the last part of its name."""
+        does_without = ((self.MADE, "ImportError"), (self.BROKEN, "RuntimeError"), (f"{self.BETWEEN}.{self.VENDORED}", "ImportError"))
+        tried = "".join(f"try:\n    import {name}\nexcept {error}:\n    pass\n\n" for name, error in does_without)
+        once = f"import json\n\nimport {self.BETWEEN}\n\n{tried}{self.ONCE}"
+        own = {name: {f"{self.VENDORED}.py": f"def in_{name}(response):\n    return None\n"} for name in ("a", "b")}
+        files = self._sharing(tmp_path, {f"{self.MODULE}.py": once, f"{self.BETWEEN}.py": "", f"{self.BROKEN}.py": "raise RuntimeError('no display')\n"}, own)
+        for file in files:
+            stage = _stage(response=[{"verify": {"user_functions": [f"{self.MODULE}:check", f"{self.VENDORED}:in_b"]}}])
+            file.write_text(json.dumps({"stages": [stage]}))
+        assert self._messages(files) == [[f"Cannot import function '{self.VENDORED}:in_b': Function 'in_b' not found in module '{self.VENDORED}'"], []]
+
+    def test_a_built_in_module_a_project_imported_stays(self, tmp_path):
+        """A module compiled into the interpreter is in no file: found
+        again, as it is from any path, it is the same module."""
+        built_in = next((name for name in sys.builtin_module_names if name not in sys.modules), None)
+        if built_in is None:
+            pytest.skip("the process holds every built-in module already")
+        projects = self._two_projects(tmp_path)
+        with (tmp_path / "a" / "helpers" / f"{self.MODULE}.py").open("a") as module:
+            module.write(f"\n\nimport {built_in}\n")
+        assert self._deep_paths(projects, "in_a") == [[], [self._not_found("in_a")]]
+        assert built_in in sys.modules
+
+    def test_the_import_function_is_put_back(self, tmp_path):
+        """What records the imports is in place only while a file is
+        checked."""
+        before = builtins.__import__
+        assert self._deep_paths(self._two_projects(tmp_path), "in_a") == [[], [self._not_found("in_a")]]
+        assert builtins.__import__ is before
+
+    def test_an_import_function_a_module_put_in_place_is_left(self, tmp_path, monkeypatch):
+        """A module that wraps ``builtins.__import__`` itself (a lazy
+        importer, a tracer) keeps its function, which still imports."""
+        monkeypatch.setattr(builtins, "__import__", builtins.__import__)
+        projects = self._two_projects(tmp_path)
+        with (tmp_path / "a" / "helpers" / f"{self.MODULE}.py").open("a") as module:
+            module.write("\n\nimport builtins\n\nimported = builtins.__import__\n\n\ndef counting(*args):\n    return imported(*args)\n\n\nbuiltins.__import__ = counting\n")
+        assert self._deep_paths(projects, "in_a") == [[], [self._not_found("in_a")]]
+        assert builtins.__import__.__name__ == "counting"
+        assert builtins.__import__("json", {}, {}, (), 0) is json
+
+    def test_an_import_that_no_statement_made_is_passed_over(self, tmp_path):
+        """A module may call ``__import__`` itself, without the namespace
+        an ``import`` statement passes: it imports, and says nothing of
+        what imported."""
+        projects = self._two_projects(tmp_path)
+        with (tmp_path / "a" / "helpers" / f"{self.MODULE}.py").open("a") as module:
+            module.write("\n\njson = __import__('json')\nos = __import__('os', {'__name__': []})\n")
+        assert self._deep_paths(projects, "in_a") == [[], [self._not_found("in_a")]]
+
+    def test_a_module_a_finder_of_the_process_finds_in_one_file_is_imported_once(self, tmp_path, monkeypatch):
+        """A package installed editable is found by a finder its
+        installation put on ``sys.meta_path``, in the project's own
+        directory, which the project's ``pythonpath`` may name too. The next
+        project's path does not hold that directory, and the process still
+        finds the module there: it is one file for both."""
+        _skip_if_ancestors_set_a_rootdir(tmp_path)
+        for name, pythonpath in (("a", "pythonpath = src\n"), ("b", "")):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / "pytest.ini").write_text(f"[pytest]\n{pythonpath}")
+        (tmp_path / "a" / "src").mkdir()
+        (installed := tmp_path / "a" / "src" / f"{self.MODULE}.py").write_text(self.ONCE)
+
+        class Editable:
+            @staticmethod
+            def find_spec(name, path=None, target=None):
+                return importlib.util.spec_from_file_location(name, installed) if name == self.MODULE else None
+
+        monkeypatch.setattr(sys, "meta_path", [*sys.meta_path, Editable])
+        assert self._deep_paths([tmp_path / "a", tmp_path / "b"], "check") == [[], []]
+
+    @classmethod
+    def _three_projects(cls, tmp_path):
+        """Projects ``a``, ``b`` and ``c`` side by side: ``a`` and ``c``
+        share a module that may import once, ``b`` between them has one of
+        its name that defines ``in_b``."""
+        _skip_if_ancestors_set_a_rootdir(tmp_path)
+        (tmp_path / "common").mkdir()
+        (tmp_path / "common" / f"{cls.MODULE}.py").write_text(cls.ONCE)
+        for name, pythonpath in (("a", "../common"), ("b", "helpers"), ("c", "../common")):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / "pytest.ini").write_text(f"[pytest]\npythonpath = {pythonpath}\n")
+        cls._module_in(tmp_path / "b" / "helpers", "in_b")
+        return [tmp_path / name for name in ("a", "b", "c")]
+
+    def test_the_files_of_one_import_path_are_checked_together(self, tmp_path):
+        """Checked in the report's order, the third project's file came
+        after the second one's, for which the module the first and the third
+        share was forgotten: imported a second time for the third, a module
+        that may import once was a finding against a file that passes
+        alone. The report is still in the order of the paths."""
+        projects = self._three_projects(tmp_path)
+        files = [_write(path, [_stage(response=[{"verify": {"user_functions": [f"{self.MODULE}:check"]}}])]) for path in projects]
+        results = validate_paths(list(reversed(files)), deep=True)
+        assert [(path, [d.message for d in result.diagnostics]) for path, result in results] == [
+            (files[0], []),
+            (files[1], [f"Cannot import function '{self.MODULE}:check': Function 'check' not found in module '{self.MODULE}'"]),
+            (files[2], []),
+        ]
+
+    def test_a_project_named_by_two_paths_is_one_import_path(self, tmp_path, monkeypatch):
+        """One project's files, named by an absolute and by a relative
+        path, sort to either side of another project's."""
+        a, b, _ = self._three_projects(tmp_path)
+        files = [_write(path, [_stage(response=[{"verify": {"user_functions": [f"{self.MODULE}:check"]}}])]) for path in (a, b)]
+        (a / "test_y.http.json").write_text(files[0].read_text())
+        monkeypatch.chdir(tmp_path)
+        results = validate_paths([*files, Path("a", "test_y.http.json")], deep=True)
+        assert [(path, len(result.diagnostics)) for path, result in results] == [(files[0], 0), (files[1], 1), (Path("a", "test_y.http.json"), 0)]
+
     @classmethod
     def _packages(cls, tmp_path, a, b, pythonpath="helpers", calls=("checks:in_a",)):
         """Projects ``a`` and ``b`` side by side, each with ``pythonpath``,
@@ -1680,24 +1935,118 @@ class TestDeepSysPath:
         of: a ``None``, which blocks an import; a module it made itself,
         which has no spec, or has something else for one; a module whose
         spec names an origin that is no file to load, as a built-in module's
-        does, or none, though the next project holds a file of its name.
-        Each stays, and the run goes on."""
+        does, or none. Each stays where the next project's path finds
+        nothing of its name, and the run goes on."""
         projects = self._two_projects(tmp_path)
-        made = {kind: f"{self.MADE}_{kind}" for kind in ("bare", "odd", "unplaced", "virtual")}
-        with (tmp_path / "a" / "helpers" / f"{self.MODULE}.py").open("a") as module:
-            module.write(
+        made = self._made_by(tmp_path / "a" / "helpers" / f"{self.MODULE}.py")
+        assert self._deep_paths(projects, "in_b") == [[self._not_found("in_b")], []]
+        assert sys.modules[made.pop("blocked")] is None
+        assert set(made.values()) <= set(sys.modules)
+
+    @classmethod
+    def _made_by(cls, module):
+        """The names of what the module at ``module``, added to, leaves in
+        ``sys.modules`` that no file tells of, by their kind."""
+        made = {kind: f"{cls.MADE}_{kind}" for kind in ("blocked", "bare", "odd", "unplaced", "virtual")}
+        with module.open("a") as text:
+            text.write(
                 f"\n\nfrom importlib.machinery import ModuleSpec\nfrom importlib.util import module_from_spec\n\n"
-                f"sys.modules[{self.MADE!r}] = None\n"
+                f"sys.modules[{made['blocked']!r}] = None\n"
                 f"sys.modules[{made['bare']!r}] = type(sys)({made['bare']!r})\n"
                 f"sys.modules[{made['odd']!r}] = type(sys)({made['odd']!r})\n"
                 f"sys.modules[{made['odd']!r}].__spec__ = 'no spec'\n"
                 f"sys.modules[{made['unplaced']!r}] = module_from_spec(ModuleSpec({made['unplaced']!r}, None, origin=__file__))\n"
                 f"sys.modules[{made['virtual']!r}] = module_from_spec(ModuleSpec({made['virtual']!r}, None))\n"
             )
-        (tmp_path / "b" / "helpers" / f"{made['virtual']}.py").write_text("")
-        assert self._deep_paths(projects, "in_b") == [[self._not_found("in_b")], []]
-        assert sys.modules[self.MADE] is None
-        assert set(made.values()) <= set(sys.modules)
+        return made
+
+    @pytest.mark.parametrize("kind", ["blocked", "bare", "odd", "unplaced", "virtual"])
+    def test_what_is_no_module_found_in_a_file_gives_way_to_the_next_projects_file(self, tmp_path, kind):
+        """A stand-in one project's code put in ``sys.modules`` (for a
+        vendor's SDK it does not ship) stood in for the module of that name
+        the next project does ship: its file passed against the stand-in's
+        function, where a run on it alone imports its own. What the next
+        path finds a file for goes, whatever was there under the name."""
+        projects = self._two_projects(tmp_path)
+        name = self._made_by(tmp_path / "a" / "helpers" / f"{self.MODULE}.py")[kind]
+        (tmp_path / "b" / "helpers" / f"{name}.py").write_text(self.CHECK_WITH_A_LIMIT)
+        calls = {"a": [f"{self.MODULE}:in_a"], "b": [f"{self.MODULE}:in_b", f"{name}:check"]}
+        files = [_write(path, [_stage(response=[{"verify": {"user_functions": calls[path.name]}}])]) for path in projects]
+        assert self._messages(files) == [[], [f"Function '{name}:check': missing required argument 'limit'"]]
+
+    @staticmethod
+    def _lazy(name, file):
+        """The module ``file`` holds, which loads when an attribute of it
+        is first read: the recipe of the ``importlib`` documentation."""
+        loader = importlib.util.LazyLoader(importlib.machinery.SourceFileLoader(name, str(file)))
+        spec = importlib.util.spec_from_file_location(name, file, loader=loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        return module
+
+    # A module that says so when it is loaded, and fails to.
+    LOADS = "from pathlib import Path\n\nPath(__file__).with_suffix('.loaded').touch()\nraise RuntimeError('needs a GPU')\n"
+
+    def test_a_module_the_process_loads_lazily_is_not_loaded(self, tmp_path, monkeypatch):
+        """An environment may put off a heavy import until the module is
+        first read (`importlib.util.LazyLoader`). Reading where it came
+        from, as ``module.__dict__`` does, loaded it, and where that load
+        fails ended the run in its traceback: the place is read past the
+        module's own attribute access."""
+        projects = self._two_projects(tmp_path)
+        (heavy := tmp_path / f"{self.MADE}.py").write_text(self.LOADS)
+        monkeypatch.setitem(sys.modules, self.MADE, self._lazy(self.MADE, heavy))
+        assert self._deep_paths(projects, "in_a") == [[], [self._not_found("in_a")]]
+        assert not heavy.with_suffix(".loaded").exists()
+
+    def test_a_module_a_project_loads_lazily_is_forgotten_unloaded(self, tmp_path):
+        """The same of one a project's own code set up: the next project's
+        path does not find it, and it goes as it is."""
+        projects = self._two_projects(tmp_path)
+        (heavy := tmp_path / "a" / "helpers" / f"{self.MADE}.py").write_text(self.LOADS)
+        with (tmp_path / "a" / "helpers" / f"{self.MODULE}.py").open("a") as module:
+            module.write(
+                "\n\nimport importlib.util\n\n"
+                f"spec = importlib.util.spec_from_file_location({self.MADE!r}, {str(heavy)!r})\n"
+                "spec.loader = importlib.util.LazyLoader(spec.loader)\n"
+                f"sys.modules[{self.MADE!r}] = importlib.util.module_from_spec(spec)\n"
+                f"spec.loader.exec_module(sys.modules[{self.MADE!r}])\n"
+            )
+        assert self._deep_paths(projects, "in_a") == [[], [self._not_found("in_a")]]
+        assert self.MADE not in sys.modules
+        assert not heavy.with_suffix(".loaded").exists()
+
+    def test_nothing_is_looked_for_before_the_first_file(self, tmp_path, monkeypatch):
+        """Nothing was imported yet, so nothing can be forgotten: a run
+        over one project does not go through what the process holds."""
+        (tmp_path / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
+        self._module_in(tmp_path / "helpers", "in_helpers")
+        monkeypatch.setattr(validation_validate, "_forget_modules_found_elsewhere", lambda *args, **kwargs: pytest.fail("nothing was imported yet"))
+        assert self._deep_paths([tmp_path], "in_helpers") == [[]]
+
+    def test_a_key_of_sys_modules_that_is_no_text_is_passed_over(self, tmp_path, monkeypatch):
+        """``sys.modules`` is a dict, and code may key it by anything."""
+        monkeypatch.setitem(sys.modules, 42, object())
+        assert self._deep_paths(self._two_projects(tmp_path), "in_a") == [[], [self._not_found("in_a")]]
+
+    def test_a_module_that_cannot_be_looked_for_is_left_alone(self, tmp_path, monkeypatch):
+        """A finder of the process that raises for a name does not end the
+        run: the module is kept, as one that cannot be told of."""
+        projects = self._two_projects(tmp_path)
+        with (tmp_path / "a" / "helpers" / f"{self.MODULE}.py").open("a") as module:
+            module.write("\n\nfrom importlib.util import module_from_spec, spec_from_file_location\n\n")
+            module.write(f"sys.modules[{self.MADE!r}] = module_from_spec(spec_from_file_location({self.MADE!r}, __file__))\n")
+
+        class Raising:
+            @staticmethod
+            def find_spec(name, path=None, target=None):
+                if name == self.MADE:
+                    raise RuntimeError("no such registry")
+
+        monkeypatch.setattr(sys, "meta_path", [Raising, *sys.meta_path])
+        assert self._deep_paths(projects, "in_a") == [[], [self._not_found("in_a")]]
+        assert self.MADE in sys.modules
 
     def test_a_module_the_process_held_before_the_run_stays(self, tmp_path, monkeypatch):
         """A host that imported a project's module before it validates is
