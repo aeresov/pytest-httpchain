@@ -14,6 +14,7 @@ from pytest_httpchain.models.types import VarsNamespace, convert_dict_to_namespa
 from pytest_httpchain.templates import (
     CONTEXT_HELPERS,
     TEMPLATE_BUILTINS,
+    NullNameError,
     TemplatesError,
     contains_template,
     flattened,
@@ -386,6 +387,35 @@ class TestNullInsideText:
             "Null value in expression '{{ uid }}': it rendered to None inside text, which would write the word None there; "
             "where it may be null, say what to write instead, as in {{ value or '' }}"
         )
+
+    def test_a_name_alone_says_where_its_null_came_from(self):
+        """A caller that layers its context (the carrier: a layer per stage
+        that saved) can then say what put the None there. The error holds the
+        name and the layer that has it: a ChainMap's first, one nested among
+        its layers read the same way, or the context itself."""
+        newest, older = {"uid": None}, {"uid": 7, "name": None}
+        context = ChainMap({"other": 1}, ChainMap(newest, older))
+        for name, layer in (("uid", newest), ("name", older)):
+            with pytest.raises(NullNameError) as failure:
+                walk(f"/users/{{{{ {name} }}}}", context)
+            assert failure.value.name == name
+            assert failure.value.layer is layer
+        with pytest.raises(NullNameError) as failure:
+            walk("/users/{{ uid }}", newest)
+        assert failure.value.layer is newest
+
+    @pytest.mark.parametrize("context", [{"uid": None}, ChainMap({"uid": None}, {})], ids=["mapping", "layers"])
+    def test_a_name_the_context_does_not_hold_has_no_layer(self, context):
+        with pytest.raises(NullNameError) as failure:
+            walk("/users/{{ null }}", context)
+        assert (failure.value.name, failure.value.layer) == ("null", None)
+
+    @pytest.mark.parametrize("text", ["/users/{{ uid or other }}", "/users/{{ get('uid') }}", "{{ [uid][0] }}/orders"])
+    def test_more_than_a_name_is_not_traced(self, text):
+        """What rendered to None there is not the value of a name."""
+        with pytest.raises(TemplatesError) as failure:
+            walk(text, {"uid": None, "other": None})
+        assert type(failure.value) is TemplatesError
 
     def test_unset_environment_variable_is_refused(self, monkeypatch):
         monkeypatch.delenv("HTTPCHAIN_TEST_UNSET", raising=False)

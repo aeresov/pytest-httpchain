@@ -49,6 +49,7 @@ from pytest_httpchain.models import (
     ClientConfig,
     ConnectionConfig,
     ConnectionStep,
+    JMESPathSave,
     ParallelConfig,
     SaveStep,
     Scenario,
@@ -89,6 +90,7 @@ from pytest_httpchain.scoping import (
     response_step_context,
     saved_in_response,
     saved_in_stage,
+    saved_in_step,
     saves_unnamed,
     sends_scenario_auth,
     shared_context,
@@ -107,7 +109,7 @@ from pytest_httpchain.stage_settings import (
     setting_number,
     threshold_limits,
 )
-from pytest_httpchain.templates import TemplatesError, UndefinedNameError, walk
+from pytest_httpchain.templates import NullNameError, TemplatesError, UndefinedNameError, walk
 from pytest_httpchain.utils import INTERRUPTS as _INTERRUPTS
 from pytest_httpchain.utils import describe_exception as _describe_exception
 from pytest_httpchain.utils import process_substitutions
@@ -141,6 +143,15 @@ def _undefined_name(outcome: BaseException) -> str | None:
     while cause is not None and not isinstance(cause, UndefinedNameError | _IterationExitError):
         cause = cause.__cause__
     return cause.name if isinstance(cause, UndefinedNameError) else None
+
+
+def _null_name(outcome: BaseException | None) -> NullNameError | None:
+    """The name a stage's failure says is null inside text, if that is why it
+    failed, with the layer of its context that held it."""
+    cause = outcome
+    while cause is not None and not isinstance(cause, NullNameError):
+        cause = cause.__cause__
+    return cause
 
 
 # Makes _ensure_initialized's check-then-act atomic under thread-based runners.
@@ -355,6 +366,29 @@ def _merged_saves(saved: Sequence[Mapping[str, Any]], collect: bool, declared: I
     return {name: [iteration.get(name) for iteration in saved] for name in names}
 
 
+def _null_paths(stage: Stage, saves: Mapping[str, Any]) -> dict[str, str]:
+    """The names ``stage`` commits as null (``saves``) that a ``save.jmespath``
+    of its own found nothing for, or a null, each with that expression as the
+    scenario writes it: what a later stage's failure over the null names
+    (`Carrier._null_save_note`).
+
+    Read off the stage's steps in the order they ran, the last save of a name
+    being the one committed: a name that a later step saves another way is
+    not the expression's, and none is once a step follows whose names the
+    scenario does not give (`saves_unnamed`). A list that
+    ``parallel.collect_saves`` made of the iterations' is no null.
+    """
+    paths: dict[str, str] = {}
+    for step in stage.response:
+        if saves_unnamed(step):
+            paths.clear()
+        for name in saved_in_step(step):
+            paths.pop(name, None)
+        if isinstance(step, SaveStep) and isinstance(step.save, JMESPathSave):
+            paths.update(step.save.jmespath)
+    return {name: path for name, path in paths.items() if name in saves and saves[name] is None}
+
+
 def _with_stats(saves: dict[str, Any], name: str, stats: ParallelStats, declared: Collection[str] = ()) -> dict[str, Any]:
     """``saves`` with a parallel stage's stats under ``name``
     (``parallel.stats_as``). Committed with the iterations' saves, after the
@@ -536,6 +570,7 @@ def fresh_chain_state() -> dict[str, Any]:
         "aborted": False,
         "stopped_by": None,
         "_passed": frozenset(),
+        "_null_saves": (),
         "active_context_managers": [],
     }
 
@@ -604,6 +639,22 @@ class _SharedAuth:
         if isinstance(self.failure, pytest.fail.Exception):
             self.failure.msg = self._message
         return self.failure.with_traceback(self._traceback)
+
+
+@dataclass(frozen=True, slots=True)
+class _NullSaves:
+    """What a stage that passed saved as null with ``save.jmespath``
+    (`_null_paths`), for a later stage that fails over one of them to say
+    (`Carrier._null_save_note`)."""
+
+    layer: Mapping[str, Any]
+    """The layer of ``global_context`` the stage committed them in. A null
+    read from any other is not one of these: a fixture's, the reading stage's
+    own, a later save's. One that a rerun dropped (`Carrier.restart_item`) is
+    read from no more."""
+    stage: str
+    paths: Mapping[str, str]
+    """Each name's expression, as the scenario writes it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -979,6 +1030,8 @@ class Carrier:
     stopped_by: ClassVar[tuple[int, bool] | None] = None
     # The chain's stages that passed, and so saved what they save, by id().
     _passed: ClassVar[frozenset[int]] = frozenset()
+    # What those stages saved as null with a save.jmespath, oldest first.
+    _null_saves: ClassVar[tuple[_NullSaves, ...]] = ()
     # Whether the running stage sent a request or a message, or took one.
     _began_exchange: ClassVar[bool] = False
     # The running stage's, set by the plugin as its item is set up.
@@ -1149,10 +1202,16 @@ class Carrier:
     def _stop_stage(cls, detail: str = "") -> NoReturn:
         """End a stage that the failed initialization, or else the chain's
         abort, stops before it does anything: skipped, or failed when it was
-        picked (`StageEntry.fails_if_stopped`). ``detail`` ends the reason."""
+        picked (`StageEntry.fails_if_stopped`). After an abort the reason
+        names the stage whose failure it was, either way. ``detail`` ends the
+        reason."""
         initialization = f"initialization failed: {cls._init_failed}" if cls._init_failed is not None else None
         if not cls.entry.fails_if_stopped:
-            pytest.skip(reason=f"Scenario {initialization}" if initialization else f"Flow aborted{detail}")
+            # A report lists the skips apart from the failures, and the stage
+            # is what matches one to the other. None is on record only where
+            # the flag was set without `abort`.
+            failed = f": the earlier stage '{cls.scenario.stages[cls.stopped_by[0]].name}' failed" if cls.scenario is not None and cls.stopped_by is not None else ""
+            pytest.skip(reason=f"Scenario {initialization}" if initialization else f"Flow aborted{failed}{detail}")
         if initialization:
             pytest.fail(reason=f"Not run: the scenario's {initialization}", pytrace=False)
         assert cls.scenario is not None, "create_test_class() seeds cls.scenario"
@@ -1557,7 +1616,7 @@ class Carrier:
         # repr_excinfo walks the whole __cause__/__context__ chain even under
         # pytrace=False — printing the one message 2-4 times, since plugin
         # errors and httpx transport errors are themselves chained.
-        note = f"\nThis stage ran without {without}" if without is not None else ""
+        note = cls._null_save_note(outcome) + (f"\nThis stage ran without {without}" if without is not None else "")
         if exit_errors:
             pytest.fail(reason=_exit_failure(outcome, exit_errors) + note, pytrace=False)
         if isinstance(outcome, _STAGE_FAILURE_EXCEPTIONS):
@@ -1577,6 +1636,26 @@ class Carrier:
             logger.debug("updates for global context: %s", _context_dump(saves))
         cls.global_context = with_saves(cls.global_context, saves)
         cls._passed |= {id(stage)}
+        # Where no iteration passed, the nulls are not what an expression
+        # found: the names were committed all the same (`_merged_saves`).
+        if (run is None or "passed" in run.ends) and (paths := _null_paths(stage, saves)):
+            cls._null_saves += (_NullSaves(cls.global_context.maps[0], stage.name, paths),)
+
+    @classmethod
+    def _null_save_note(cls, outcome: BaseException | None) -> str:
+        """What a stage's failure over a name that is null inside text adds,
+        on a line of its own, when the null is one an earlier stage saved
+        with a ``save.jmespath`` that found nothing (`_NullSaves`): that stage
+        and the expression. The message names neither, and the stage to fix
+        is that one, not the one that failed. Empty for any other failure, and
+        for a null read from elsewhere than that stage's saves."""
+        error = _null_name(outcome)
+        if error is None:
+            return ""
+        saved = next((saved for saved in cls._null_saves if saved.layer is error.layer), None)
+        if saved is None or error.name not in saved.paths:
+            return ""
+        return f"\n{error.name} is null: stage '{saved.stage}' saved it from save.jmespath '{saved.paths[error.name]}', which matched nothing, or a null"
 
     @classmethod
     def _never_saved(cls, stage: Stage, outcome: BaseException) -> str | None:

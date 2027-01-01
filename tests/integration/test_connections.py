@@ -262,7 +262,7 @@ def test_always_run_after_an_abort(run_scenario):
     )
     result = run_scenario(scenario, ADAPTER, args=("-s", "-rs"))
     result.assert_outcomes(failed=1, passed=1, skipped=2)
-    result.stdout.fnmatch_lines(["*Flow aborted, and connection 'spare' is not open*"])
+    result.stdout.fnmatch_lines(["*Flow aborted: the earlier stage 'hello' failed, and connection 'spare' is not open*"])
     assert not _readers()
 
 

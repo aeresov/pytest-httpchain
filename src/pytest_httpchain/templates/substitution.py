@@ -24,7 +24,7 @@ from simpleeval import (
 )
 
 from pytest_httpchain.errors import INTERRUPTS
-from pytest_httpchain.templates.exceptions import TemplatesError, UndefinedNameError
+from pytest_httpchain.templates.exceptions import NullNameError, TemplatesError, UndefinedNameError
 from pytest_httpchain.templates.expressions import contains_escape, extract_template_expression, find_templates, render_text
 from pytest_httpchain.templates.functions import HELPER_FUNCTIONS
 
@@ -194,6 +194,9 @@ class _Evaluator(EvalWithCompoundTypes):
     # The expression `eval` is evaluating. A walker's evaluator serves one
     # thread (see `walker`), as simpleeval's own ``expr`` requires.
     _tree: ast.AST
+    # The context its names were read from (`_build_evaluator`), layers and
+    # all: what a name that is None inside text is traced to (`_layer_holding`).
+    context: Mapping[str, Any]
 
     @override
     def eval(self, expr: str, previously_parsed: ast.AST | None = None) -> Any:
@@ -374,7 +377,7 @@ def _build_evaluator(context: Mapping[str, Any]) -> _Evaluator:
     # Merge order is load-bearing: last wins, so user callables shadow the safe
     # functions while `exists`/`get` (CONTEXT_HELPERS) cannot be overridden, and
     # user names shadow the JSON literals.
-    return _Evaluator(
+    evaluator = _Evaluator(
         functions=SAFE_FUNCTIONS
         | DEFAULT_FUNCTIONS
         | callables
@@ -384,6 +387,19 @@ def _build_evaluator(context: Mapping[str, Any]) -> _Evaluator:
         },
         names=JSON_LITERALS | names,
     )
+    evaluator.context = context
+    return evaluator
+
+
+def _layer_holding(context: Mapping[str, Any], name: str) -> Mapping[str, Any] | None:
+    """The mapping whose value ``name`` has in ``context``: the context
+    itself, or of a ChainMap the first layer that holds the name, a ChainMap
+    among its layers read the same way (as `flattened` reads them). None when
+    the context does not hold it."""
+    layer: Mapping[str, Any] | None = context
+    while isinstance(layer, ChainMap):
+        layer = next((inner for inner in layer.maps if name in inner), None)
+    return layer if layer is not None and name in layer else None
 
 
 class _UncalledBuiltin(Exception):
@@ -407,7 +423,9 @@ def _eval_expr(evaluator: _Evaluator, expr: str, *, as_text: bool = False) -> An
     here because it can raise too — an int past Python's digit limit, an object
     whose ``__str__`` fails — and must fail the same way. None is refused there:
     the word ``None`` is no text a URL or a header means, and it hid what most
-    likely lost the value, a save that found nothing or an unset variable.
+    likely lost the value, a save that found nothing or an unset variable. A
+    name alone that is None is refused as a `NullNameError`, which holds the
+    layer of the context it was read from.
 
     A value that is a call-only built-in itself (``{{ now }}``, parentheses
     forgotten, or a save of that name that has not landed) is refused rather
@@ -440,10 +458,15 @@ def _eval_expr(evaluator: _Evaluator, expr: str, *, as_text: bool = False) -> An
             f"not a value; if the built-in is meant, call it: {call_form(e.name)}"
         ) from None
     except _NullInText:
-        raise TemplatesError(
+        message = (
             f"Null value in expression '{display}': it rendered to None inside text, which would write the word None there; "
             "where it may be null, say what to write instead, as in {{ value or '' }}"
-        ) from None
+        )
+        if isinstance(expression, ast.Name):
+            # The None is that name's own value, which only one layer of the
+            # context gave it: enough for a caller to say where it came from.
+            raise NullNameError(message, expression.id, _layer_holding(evaluator.context, expression.id)) from None
+        raise TemplatesError(message) from None
     except NameNotDefined as e:
         raise UndefinedNameError(f"Undefined variable in expression '{display}': {e}", e.name) from e
     except FunctionNotDefined as e:

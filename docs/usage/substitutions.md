@@ -749,7 +749,10 @@ fails the file's collection (see
 [Resolution Phases](../advanced/context-layering.md#resolution-phases)).
 
 The usual causes are a JMESPath save whose path is misspelt, and an environment
-variable that is not set. Where the value may well be missing, say what to
+variable that is not set. For the first, where the template is the saved name
+alone, a second line names the stage that saved it and the expression
+(`user_id is null: stage 'create' saved it from save.jmespath 'data.usr.id', which matched nothing, or a null`).
+Where the value may well be missing, say what to
 write for it: `"/users/{{ user_id or 'me' }}"`, or
 `"https://{{ env('API_HOST', 'localhost') }}/v1"`. `or` also replaces `0`,
 `false` and empty text; where one of those is a real value, write

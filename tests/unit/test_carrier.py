@@ -48,6 +48,7 @@ from pytest_httpchain.carrier import (
     StageEntry,
     _context_dump,
     _merged_saves,
+    _null_paths,
     _StagePlan,
     fresh_chain_state,
     fresh_scenario_state,
@@ -3932,6 +3933,127 @@ class TestScenarioRerunReset:
 NEVER_SAVED = {"name": "create", "skip_if": True, "request": {"url": "http://t.test/"}, "response": [{"save": {"user_functions": ["savers:create"]}}]}
 
 
+class TestStageAFailureStops:
+    """A stage that an earlier one's failure stops, skipped as in a full run."""
+
+    @pytest.mark.parametrize("added", [False, True], ids=["in-the-run", "added-to-the-run"])
+    def test_its_skip_names_the_stage_that_failed(self, added):
+        """A report lists the skips apart from the failures, and a run may
+        hold several aborted scenarios. That the stage which failed was added
+        for a picked one is said to the picked one alone, which fails."""
+        scenario = Scenario.model_validate({"stages": [{"name": name, "request": {"url": "http://t.test/"}} for name in ("create", "read")]})
+        carrier = _make_carrier_subclass(scenario=scenario, entry=StageEntry(added=added))
+        carrier.abort(0)
+        with pytest.raises(pytest.skip.Exception) as skipped:
+            carrier.execute_stage(scenario.stages[1], {})
+        assert skipped.value.msg == "Flow aborted: the earlier stage 'create' failed"
+
+
+class TestNullSaveTraced:
+    """A stage that fails over a saved value which is null inside text says
+    where the null came from: the stage that saved it, and the save.jmespath
+    expression that found nothing. The stage to fix is that one, and the
+    message alone names neither."""
+
+    NULL = (
+        "Null value in expression '{{ user_id }}': it rendered to None inside text, which would write the word None there; "
+        "where it may be null, say what to write instead, as in {{ value or '' }}"
+    )
+    TRACED = "\nuser_id is null: stage 'find' saved it from save.jmespath 'ident', which matched nothing, or a null"
+    # The body has no ``ident``.
+    FIND: dict[str, Any] = {"name": "find", "request": {"url": "http://t.test/user"}, "response": [{"save": {"jmespath": {"user_id": "ident"}}}]}
+    READ: dict[str, Any] = {"name": "read", "request": {"url": "http://t.test/user/{{ user_id }}"}}
+
+    @staticmethod
+    def _failure(*stages: dict[str, Any], fixtures: dict[str, Any] | None = None) -> str:
+        """What the last of ``stages`` fails with, given ``fixtures``, once
+        the others have run, on a server answering ``{"id": 7}``."""
+        scenario = Scenario.model_validate({"stages": list(stages)})
+        *earlier, last = scenario.stages
+        with _answered(lambda request: httpx.Response(200, json={"id": 7}), scenario=scenario) as carrier:
+            for stage in earlier:
+                carrier.execute_stage(stage, {})
+            with pytest.raises(pytest.fail.Exception) as failed:
+                carrier.execute_stage(last, fixtures or {})
+        return failed.value.msg or ""
+
+    @pytest.mark.parametrize(
+        ("reads", "prefix"),
+        [
+            pytest.param({}, "", id="url"),
+            pytest.param({"request": {"url": "http://t.test/", "headers": {"Authorization": "Bearer {{ user_id }}"}}}, "", id="header"),
+            pytest.param({"parallel": {"repeat": 1}}, "Parallel execution failed at iteration 0: ", id="parallel-iteration"),
+            pytest.param({"request": {"url": "http://t.test/"}, "response": [{"verify": {"body": {"contains": ["id-{{ user_id }}"]}}}]}, "", id="verify-step"),
+            pytest.param({"request": {"url": "http://t.test/"}, "response": [{"save": {"jmespath": {"name": "users[{{ user_id }}].name"}}}]}, "", id="save-step"),
+        ],
+    )
+    def test_the_failure_names_the_stage_and_its_expression(self, reads, prefix):
+        assert self._failure(self.FIND, self.READ | reads) == prefix + self.NULL + self.TRACED
+
+    @pytest.mark.parametrize(
+        ("fields", "fixtures", "prefix"),
+        [
+            pytest.param({}, {"user_id": None}, "", id="fixture-or-parameter"),
+            pytest.param({"substitutions": [{"vars": {"user_id": None}}]}, {}, "", id="stage-substitution"),
+            pytest.param({"parallel": {"foreach": [{"individual": {"user_id": [None]}}]}}, {}, "Parallel execution failed at iteration 0: ", id="foreach-parameter"),
+        ],
+    )
+    def test_a_null_of_the_stage_s_own_is_not_the_save_s(self, fields, fixtures, prefix):
+        """Each is layered over the saves: the name read is not the one saved."""
+        assert self._failure(self.FIND, self.READ | fields, fixtures=fixtures) == prefix + self.NULL
+
+    def test_the_last_stage_to_save_the_name_is_the_one_named(self):
+        again = {"name": "again", "request": {"url": "http://t.test/user"}, "response": [{"save": {"jmespath": {"user_id": "data.ident"}}}]}
+        traced = "\nuser_id is null: stage 'again' saved it from save.jmespath 'data.ident', which matched nothing, or a null"
+        assert self._failure(self.FIND, again, self.READ) == self.NULL + traced
+
+    def test_a_null_saved_another_way_since_is_not_traced(self):
+        cleared = {"name": "cleared", "request": {"url": "http://t.test/user"}, "response": [{"save": {"substitutions": [{"vars": {"user_id": None}}]}}]}
+        assert self._failure(self.FIND, cleared, self.READ) == self.NULL
+
+    def test_a_null_no_iteration_saved_is_not_traced(self):
+        """A stage that tolerates every iteration failing commits the names
+        it saves as null (`_merged_saves`): no expression found that."""
+        tolerant = {"parallel": {"repeat": 1, "thresholds": {"min_success_ratio": 0}}, "response": [{"verify": {"status": 201}}, *self.FIND["response"]]}
+        assert self._failure(self.FIND | tolerant, self.READ) == self.NULL
+
+    def test_a_save_a_rerun_undid_is_not_traced(self):
+        """A rerun plugin's next attempt starts without what the item saved
+        (`Carrier.restart_item`): a null of that name is then another's, here
+        the scenario's own variable."""
+        scenario = Scenario.model_validate({"stages": [self.FIND, self.READ]})
+        with _answered(lambda request: httpx.Response(200, json={"id": 7}), scenario=scenario, global_context=ChainMap({"user_id": None})) as carrier:
+            start = carrier.start_item()
+            carrier.execute_stage(scenario.stages[0], {})
+            carrier.restart_item(start)
+            with pytest.raises(pytest.fail.Exception) as failed:
+                carrier.execute_stage(scenario.stages[1], {})
+        assert failed.value.msg == self.NULL
+
+    @pytest.mark.parametrize(
+        ("response", "saves", "paths"),
+        [
+            pytest.param([{"save": {"jmespath": {"a": "x.a", "b": "x.b"}}}], {"a": None, "b": 1}, {"a": "x.a"}, id="the-null-ones"),
+            pytest.param([{"save": {"jmespath": {"a": "x.a"}}}, {"save": {"jmespath": {"a": "y.a"}}}], {"a": None}, {"a": "y.a"}, id="its-last-expression"),
+            pytest.param([{"save": {"substitutions": [{"vars": {"a": None}}]}}, {"save": {"jmespath": {"a": "x.a"}}}], {"a": None}, {"a": "x.a"}, id="saved-another-way-before"),
+            # The step that ran last saved the null.
+            pytest.param([{"save": {"jmespath": {"a": "x.a"}}}, {"save": {"substitutions": [{"vars": {"a": None}}]}}], {"a": None}, {}, id="saved-another-way-after"),
+            # What a function's save returns has no names until it runs.
+            pytest.param(
+                [{"save": {"jmespath": {"a": "x.a"}}}, {"save": {"user_functions": ["tests.unit.response_steps_test_helpers:saves_item_id"]}}],
+                {"a": None},
+                {},
+                id="a-function-saves-after",
+            ),
+            # A list of every iteration's, with `collect_saves`.
+            pytest.param([{"save": {"jmespath": {"a": "x.a"}}}], {"a": [None, None]}, {}, id="collected"),
+        ],
+    )
+    def test_the_expressions_a_stage_s_nulls_came_from(self, response, saves, paths):
+        stage = Stage.model_validate({"name": "s", "request": {"url": "http://t.test/"}, "response": response})
+        assert _null_paths(stage, saves) == paths
+
+
 class TestUnpickedStage:
     """A stage nobody picked, that reads a value never saved."""
 
@@ -4055,7 +4177,7 @@ class TestConnectionStages:
         """Run every stage as pytest would, a failure aborting the chain, then end it: each stage's outcome."""
         outcomes: list[str] = []
         try:
-            for stage in scenario.stages:
+            for index, stage in enumerate(scenario.stages):
                 try:
                     carrier.execute_stage(stage, fixtures or {})
                     outcomes.append("passed")
@@ -4063,7 +4185,7 @@ class TestConnectionStages:
                     outcomes.append(f"skipped: {e.msg}")
                 except pytest.fail.Exception as e:
                     outcomes.append(f"failed: {e.msg}")
-                    carrier.aborted = True
+                    carrier.abort(index)
         finally:
             carrier.teardown_class()
         assert not readers()
@@ -4506,7 +4628,7 @@ class TestConnectionStages:
         assert self._run(carrier, scenario) == [
             "passed",
             "failed: Stage 'status': connection 'dev' is not open (closed by stage 'bye'); set \"open\": true to connect again",
-            "skipped: Flow aborted, and connection 'dev' is not open",
+            "skipped: Flow aborted: the earlier stage 'status' failed, and connection 'dev' is not open",
         ]
         assert peer.sent == [{"op": "bye"}]
         assert peer.connects == 1, "an always_run stage after an abort never connects"

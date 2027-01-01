@@ -246,7 +246,7 @@ Protobuf's `MessageToDict` turns 64-bit integers into strings and bytes into bas
 
 Connections belong to the scenario's chain of stages. A class-scoped parametrized fixture runs the scenario once per value, and each run has its own connections.
 
-**After a failure.** The stages after a failing one are skipped as usual, but connections stay open, so an `always_run` stage can still send a farewell message. An `always_run` stage whose connection is not open at that point is skipped, with `Flow aborted, and connection 'device' is not open`: it never connects.
+**After a failure.** The stages after a failing one are skipped as usual, but connections stay open, so an `always_run` stage can still send a farewell message. An `always_run` stage whose connection is not open at that point is skipped, with `Flow aborted: the earlier stage 'ping' failed, and connection 'device' is not open`: it never connects.
 
 **When the scenario ends.** Every connection is closed: the plugin stops its reader, calls `close()`, and waits up to 2 seconds in all for the readers to finish. No stage is left to fail, so what goes wrong is logged: a `close()` that raised, and a reader still running at the deadline, as errors; a connection whose reader failed after the last stage that used it, as a warning, which a stage that closes or reopens such a connection logs too:
 

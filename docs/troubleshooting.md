@@ -125,6 +125,13 @@ spelling against the response), or `env()` of a variable that is not set. If the
 value may well be missing, give the text to write in its place:
 `{{ user_id or 'me' }}`.
 
+Where the template is the saved name alone (`{{ user_id }}`), a second line
+says which stage saved the null, and from which `save.jmespath` expression:
+`user_id is null: stage 'create' saved it from save.jmespath 'data.usr.id', which matched nothing, or a null`.
+That stage passed, and is the one to fix. The line is there for a template in a
+stage's request, connection step or response steps, not for one inside
+`substitutions`, nor among several failures of one verify step.
+
 ### Comprehension Limits
 
 If you hit `MAX_COMPREHENSION_LENGTH` errors, either:

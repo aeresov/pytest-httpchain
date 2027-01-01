@@ -58,7 +58,7 @@ def test_skip_if_reports_its_template_and_records_nothing(run_scenario, har_dir)
 
 def test_skip_if_after_an_abort_says_which_gate_skipped(run_scenario):
     result = run_scenario("marks/test_skip_if_after_abort.http.json", args=("-rs",))
-    result.stdout.fnmatch_lines(["SKIPPED [[]1[]] *: Flow aborted", "SKIPPED [[]1[]] *: skip_if: {{ not exists('resource_id') }}"])
+    result.stdout.fnmatch_lines(["SKIPPED [[]1[]] *: Flow aborted: the earlier stage 'create' failed", "SKIPPED [[]1[]] *: skip_if: {{ not exists('resource_id') }}"])
 
 
 def test_always_run_template_error(run_scenario):
