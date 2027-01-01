@@ -117,7 +117,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that: it ended at `timed out:`.
 - A connection stage's failure and its report section write the `timeout` of its `expect` as the scenario
   writes it: `within 1000000 s`, `Timeout: 0.1234567 s`. They wrote six digits of it, and a million as
-  `1e+06`. A value of up to six digits below a million reads as before.
+  `1e+06`. A value of up to six digits reads as before, below a million and from 1e16 up, where it is
+  written by its exponent: `within 1e+23 s`.
 - A header whose template renders a number says so, and what to write: `'request.headers.X-Tenant' was
   declared as '{{ tenant_id }}' but rendered to int; a header is text: write '{{ str(tenant_id) }}'`. One
   that renders `null` reads `... but rendered to None`, as other fields do. Both failed with pydantic's
@@ -288,12 +289,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   warning raised on the scenario's class or on its file, as a class- or module-scoped fixture's
   `request.node.warn` does, is listed under the scenario file too, by its whole path: it named
   `.../pytest_httpchain/factory.py:0`, and for the file no file at all (`:0`).
-- In a run without scenarios, the report of an error in a conftest fixture no longer begins with the
-  plugin's own hook, `in pytest_runtest_setup` under `.../pytest_httpchain/plugin.py`
-  (`pytest_runtest_teardown` for an error after the fixture's `yield`), and with its source under the
-  default `--tb`. pytest prints the functions between it and a fixture that is not in the test's own file,
-  and the hook, which does nothing in such a run, was one of them in every project that has the plugin
-  installed. A run that has scenarios shows that one line as before.
+- A connection's `expect.timeout` or `connect_timeout`, or a stage's `parallel.max_rate_limit_delay`, that a
+  template renders as an integer of more than 4300 digits, `{{ 10 ** 5000 }}`, fails its stage with the
+  refusal: `connection.expect.timeout must be a positive number, got a number too long to show`. A
+  `parallel.repeat` of that size fails it with `Parallel iteration count (a number too long to show) exceeds
+  maximum (10000). ...`. Each ended in the plugin's traceback, `ValueError: Exceeds the limit (4300 digits)
+  for integer string conversion`: the message quoted the number, and Python converts no integer that long to
+  text.
+- The report of an error in a conftest fixture of a Python test no longer begins with the plugin's own hook,
+  `in pytest_runtest_setup` under `.../pytest_httpchain/plugin.py` (`pytest_runtest_teardown` for an error
+  after the fixture's `yield`), and with its source under the default `--tb`. pytest prints the functions
+  between it and a fixture that is not in the test's own file, and the hook, which does nothing for a test
+  that is no stage, was one of them in every project that has the plugin installed. A stage's report shows
+  that one line as before.
 - `pytest -rs` lists the stages the plugin skipped by scenario. It counted them all on one line that named
   the plugin's source, `SKIPPED [8] .../pytest_httpchain/carrier.py:1098: Flow aborted`, whichever scenarios
   they were of. Now each scenario has a line of its own, `SKIPPED [2] tests/test_orders.http.json:1: Flow

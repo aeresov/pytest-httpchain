@@ -160,7 +160,7 @@ def test_a_run_with_scenarios_has_its_hooks_called(pytester, hook, called):
     config = pytester.parseconfigure()
     function = getattr(scenario_hooks, called)
     config.stash[_SCENARIO_HOOKS] = MagicMock(**{called: wrapper if inspect.isgeneratorfunction(function) else lambda *_: calls.append(called)})
-    known = {"config": config, "session": SimpleNamespace(config=config), "item": SimpleNamespace(config=config)}
+    known = {"config": config, "session": SimpleNamespace(config=config), "item": SimpleNamespace(config=config, getparent=lambda _: None)}
     ours = [plugin for plugin in config.pluginmanager.get_plugins() if getattr(plugin, "__module__", getattr(plugin, "__name__", "")) == "pytest_httpchain.plugin"]
     others = [plugin for plugin in config.pluginmanager.get_plugins() if plugin not in ours]
     caller = config.pluginmanager.subset_hook_caller(hook, others)
@@ -172,21 +172,25 @@ def test_a_failed_report_in_a_run_without_scenarios(pytester):
     _LoggedAborts(pytester.parseconfig()).pytest_runtest_logreport(SimpleNamespace(nodeid="t", failed=True))
 
 
+@pytest.mark.parametrize("beside", [None, "test_a.http.json"], ids=["alone", "beside-a-scenario"])
 @pytest.mark.parametrize(
     ("fixture", "phase", "passed"),
     [("raise RuntimeError('no database')", "setup", 0), ("yield\n    raise RuntimeError('no database')", "teardown", 1)],
     ids=["setup", "teardown"],
 )
-def test_a_fixture_error_in_a_run_without_scenarios_shows_nothing_of_the_plugin(pytester, fixture, phase, passed):
+def test_a_python_tests_fixture_error_shows_nothing_of_the_plugin(pytester, fixture, phase, passed, beside):
     """pytest prints the functions between it and a fixture that is not in
     the test's own file, and the plugin's hooks wrap every test's setup and
-    teardown: in a project that has the plugin installed and no scenario,
-    where they do nothing, the report of a conftest fixture's error began
-    with the plugin's hook."""
+    teardown, where they do nothing for one that is no stage: the report of
+    a conftest fixture's error began with the plugin's hook in every project
+    that has the plugin installed. In a run that has scenarios too: one test
+    read differently in a full run and under ``--lf``, which left them out."""
     pytester.makeconftest(f"import pytest\n\n@pytest.fixture\ndef database():\n    {fixture}\n")
     pytester.makepyfile("def test_plain(database): pass")
+    if beside is not None:
+        (pytester.path / beside).write_text(json.dumps({"stages": [{"name": "s", "marks": ["skip"], "request": {"url": "http://localhost/"}}]}))
     result = pytester.runpytest("--tb=short")
-    result.assert_outcomes(errors=1, passed=passed)
+    result.assert_outcomes(errors=1, passed=passed, skipped=int(beside is not None))
     result.stdout.fnmatch_lines([f"*ERROR at {phase} of test_plain*", "conftest.py:*: in database"], consecutive=True)
     result.stdout.no_fnmatch_line("*pytest_httpchain*")
 

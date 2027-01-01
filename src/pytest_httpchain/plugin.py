@@ -222,21 +222,21 @@ def pytest_report_collectionfinish(config: pytest.Config) -> list[str]:
 
 # tryfirst puts this ahead of fixture setup: a setup error in a chain's first
 # stage must abort that chain, not be reset away when its second stage enters it.
-# In a run without scenarios it does nothing, and is not one of the functions
-# pytest prints between it and a fixture that failed, which it is in a run
-# that has some (its line stands for `scenario_hooks`' too).
+# For a test that is no stage it does nothing, and is not one of the functions
+# pytest prints between it and a fixture that failed, which it is for a stage
+# (its line stands for `scenario_hooks`' too).
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_setup(item: pytest.Item) -> Any:
+    __tracebackhide__ = item.getparent(JsonModule) is None
     if (hooks := _scenario_hooks(item.config)) is None:
-        __tracebackhide__ = True
         return (yield)
     return (yield from hooks.pytest_runtest_setup(item))
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_teardown(item: pytest.Item) -> Any:
+    __tracebackhide__ = item.getparent(JsonModule) is None  # as in `pytest_runtest_setup`
     if (hooks := _scenario_hooks(item.config)) is None:
-        __tracebackhide__ = True  # as in `pytest_runtest_setup`
         return (yield)
     return (yield from hooks.pytest_runtest_teardown(item))
 
