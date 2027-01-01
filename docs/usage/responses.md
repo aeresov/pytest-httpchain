@@ -942,6 +942,10 @@ Body schema validation failed: the value does not satisfy 'type', at $.token
 Value (number): [REDACTED]
 ```
 
+Of several violations, the one reported is the first jsonschema finds, the
+same in every run: of the members an `additionalProperties` schema refuses,
+the first in the body.
+
 The place is a path from the body, `$`: `$.items[0].name`, with a key that is
 no plain name in brackets (`$['content-type']`). A MessagePack map's binary
 key is written there as its bytes in hex: `$[0x726177]` for the bytes `raw`.
