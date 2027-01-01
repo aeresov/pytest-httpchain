@@ -1223,7 +1223,7 @@ class TestVerifyJmespathRendered:
         self._run([{"verify": {"jmespath": {actual: "{{ expected }}"}}}], context, body)
         with pytest.raises(VerificationError) as excinfo:
             self._run([{"verify": {"jmespath": {"code": "{{ expected }}"}}}], context, {"code": {"type": "array"}})
-        assert str(excinfo.value) == f"JMESPath 'code' doesn't match: expected {json.dumps(rendered)}, got " + '{"type": "array"}'
+        assert str(excinfo.value).startswith(f"JMESPath 'code' doesn't match: expected {json.dumps(rendered)}, got " + '{"type": "array"}; first difference at ')
 
     def test_rendered_object_in_an_array_is_compared(self):
         response = [{"verify": {"jmespath": {"items": ["{{ first }}", 2]}}}]
@@ -5177,6 +5177,29 @@ class TestConnectionStages:
                 assert "[REDACTED]" in text
             else:
                 assert "s3cret-VALUE" in text
+
+    @pytest.mark.parametrize("redaction", [DEFAULT_REDACTION, NO_REDACTION], ids=["default", "disabled"])
+    def test_miss_redacts_what_the_first_difference_quotes(self, redaction):
+        """A miss says where two objects first differ, past where it cuts
+        them: what it quotes there is searched as the rest of the line is."""
+        match = Verify.model_validate({"jmespath": {"user": {"eq": {"note": "x" * 250, "token": "{{ secret }}", "otp": "{{ otp }}"}}}}).jmespath
+        rendered = rendering_module.rendered_match(match, {"secret": "s3cret-VALUE", "otp": 4711}, redaction)
+        listed = rendering_module.listed_expectations(rendered, redaction)
+
+        def miss(token: str, otp: int) -> str:
+            found = carrier_module._message_miss(match, rendered, redaction, listed, {"user": {"note": "x" * 250, "token": token, "otp": otp}})
+            assert found is not None
+            return found.reason
+
+        hidden = bool(redaction.message_keys)
+        reason = miss("0ther-VALUE", 4711)
+        assert reason.endswith(
+            '; first difference at token: expected "[REDACTED]", got "[REDACTED]"' if hidden else '; first difference at token: expected "s3cret-VALUE", got "0ther-VALUE"'
+        )
+        assert ("VALUE" in reason) is not hidden
+        reason = miss("s3cret-VALUE", 1234)
+        assert reason.endswith("; first difference at otp: expected [REDACTED], got [REDACTED]" if hidden else "; first difference at otp: expected 4711, got 1234")
+        assert ("4711" in reason or "1234" in reason) is not hidden
 
     def test_reserved_name_saved_dynamically_is_warned_of(self):
         from tests.unit import connections_test_helpers as helpers

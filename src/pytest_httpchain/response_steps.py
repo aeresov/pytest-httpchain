@@ -34,7 +34,7 @@ import referencing.exceptions
 
 from pytest_httpchain.body_schema import UNBOUNDED, InvalidReferencedSchema, ReferenceBounds, SchemaFile, file_body_schema, inline_body_schema, schema_error_text
 from pytest_httpchain.errors import SaveError, SchemaFileError, SchemaPointerError, StageExecutionError, VerificationError
-from pytest_httpchain.failure_text import _JMESPATH_EVALUATION_ERRORS, _SHOWN_MAX, BodyView, _shown, json_type, jsonschema_words
+from pytest_httpchain.failure_text import _JMESPATH_EVALUATION_ERRORS, _SHOWN_MAX, BodyView, _shown, first_difference, json_type, jsonschema_words
 from pytest_httpchain.jsonref import json_equal
 from pytest_httpchain.models import (
     JSON_TYPE_NAMES,
@@ -748,8 +748,17 @@ def _verify_jmespath(expression: str, expected: Any, body: Any, failures: _Failu
     if isinstance(expected, JMESPathMatcher):
         failures.extend(_jmespath_matcher_failures(expression, expected, actual, view))
     elif not json_equal(actual, expected):
-        found = view.found(expression, actual)
-        failures.add(f"JMESPath {expression!r} doesn't match: expected {_shown(view.expected(expression, expected, actual, found))}, got {_shown(found.value)}")
+        failures.add(f"JMESPath {expression!r} doesn't match: expected {_unequal(expression, expected, actual, view)}")
+
+
+def _unequal(expression: str, expected: Any, actual: Any, view: BodyView) -> str:
+    """What a mismatch says of ``expected`` and of ``actual``, the value
+    ``expression`` found, which is not equal to it: the two as ``view`` lets
+    them show, then where two objects or arrays first differ
+    (`first_difference`)."""
+    found = view.found(expression, actual)
+    wanted = view.expected(expression, expected, actual, found)
+    return f"{_shown(wanted)}, got {_shown(found.value)}{first_difference(expected, actual, wanted, found.value)}"
 
 
 # JMESPath's names for its types, which its type error gives for an argument
@@ -849,7 +858,8 @@ def _matcher_failure(key: str, operand: Any, actual: Any, expression: str, view:
 
     ``actual`` shows as ``view`` lets it, its type and length being the real
     ones, and so does an operand that is a value or text to look for. A
-    number, a type or a length to compare with is shown as written.
+    number, a type or a length to compare with is shown as written. An ``eq``
+    of two objects or arrays goes on to where they first differ (`_unequal`).
     """
 
     def got() -> str:
@@ -862,8 +872,10 @@ def _matcher_failure(key: str, operand: Any, actual: Any, expression: str, view:
         return f": {key} needs {what}, got {got()} ({json_type(actual)})"
 
     match key:
-        case "eq" | "ne":
-            return None if json_equal(actual, operand) == (key == "eq") else f" doesn't match: expected {key} {_shown(wanted())}, got {got()}"
+        case "eq":
+            return None if json_equal(actual, operand) else f" doesn't match: expected eq {_unequal(expression, operand, actual, view)}"
+        case "ne":
+            return f" doesn't match: expected ne {_shown(wanted())}, got {got()}" if json_equal(actual, operand) else None
         case "gt" | "ge" | "lt" | "le":
             if not is_json_type(operand, "number"):
                 return _Unusable(f": {key} must resolve to a number, got {operand!r}")

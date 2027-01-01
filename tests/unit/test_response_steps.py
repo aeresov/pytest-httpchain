@@ -1352,11 +1352,22 @@ class TestJmespath:
             pytest.param({"active": 1}, "JMESPath 'active' doesn't match: expected 1, got true", id="bool-is-not-1"),
             pytest.param({"count": True}, "JMESPath 'count' doesn't match: expected true, got 3", id="1-is-not-bool"),
             pytest.param({"data.id": "42"}, "JMESPath 'data.id' doesn't match: expected \"42\", got 42", id="text-is-not-a-number"),
-            pytest.param({"data.tags": ["new"]}, 'JMESPath \'data.tags\' doesn\'t match: expected ["new"], got ["new", "sale"]', id="array"),
-            pytest.param({"data.meta": {"eq": {"page": True}}}, 'JMESPath \'data.meta\' doesn\'t match: expected eq {"page": true}, got {"page": 1}', id="nested-bool-is-not-1"),
+            # Two arrays, or two objects, and where they first differ.
+            pytest.param(
+                {"data.tags": ["new"]},
+                'JMESPath \'data.tags\' doesn\'t match: expected ["new"], got ["new", "sale"]; first difference at [1]: expected no such element, got "sale"',
+                id="array",
+            ),
+            pytest.param(
+                {"data.meta": {"eq": {"page": True}}},
+                'JMESPath \'data.meta\' doesn\'t match: expected eq {"page": true}, got {"page": 1}; first difference at page: expected true, got 1',
+                id="nested-bool-is-not-1",
+            ),
             # null cannot tell a missing path from a null value either way.
             pytest.param({"data.missing": {"ne": None}}, "JMESPath 'data.missing' doesn't match: expected ne null, got null", id="ne-null-on-missing"),
             pytest.param({"deleted_at": {"ne": None}}, "JMESPath 'deleted_at' doesn't match: expected ne null, got null", id="ne-null-on-null"),
+            # Equal values have no first difference.
+            pytest.param({"data.meta": {"ne": {"page": 1.0}}}, 'JMESPath \'data.meta\' doesn\'t match: expected ne {"page": 1.0}, got {"page": 1}', id="ne-object"),
             pytest.param({"count": {"gt": 3}}, "JMESPath 'count' doesn't match: expected gt 3, got 3", id="gt"),
             pytest.param({"count": {"ge": 3.5}}, "JMESPath 'count' doesn't match: expected ge 3.5, got 3", id="ge"),
             pytest.param({"count": {"lt": 3}}, "JMESPath 'count' doesn't match: expected lt 3, got 3", id="lt"),
@@ -1607,6 +1618,28 @@ class TestJmespath:
         assert re.search(r"\.\.\. \(\d+ characters\) \(length 1000\)$", message)
         assert len(message) < 300
 
+    @pytest.mark.parametrize(
+        ("expression", "expected", "place"),
+        [
+            pytest.param("@", lambda body: {"eq": body}, "items[57].nested.b[1]", id="eq"),
+            pytest.param("items", lambda body: body["items"], "[57].nested.b[1]", id="value"),
+        ],
+    )
+    def test_structured_mismatch_names_the_first_difference(self, expression, expected, place):
+        """Two large values are each cut where they are still the same: the
+        message goes on to where they are not, read from what the expression
+        gave."""
+
+        def body(changed: int) -> dict:
+            return {"items": [{"n": n, "nested": {"a": "x" * 80, "b": [n, changed if n == 57 else n + 1]}} for n in range(60)]}
+
+        with pytest.raises(VerificationError) as excinfo:
+            _verify_jmespath({expression: expected(body(999))}, httpx.Response(200, json=body(58)))
+        message = str(excinfo.value)
+        assert message.startswith(f"JMESPath {expression!r} doesn't match: expected ")
+        assert message.endswith(f" characters); first difference at {place}: expected 999, got 58")
+        assert len(message) < 600
+
 
 HELPERS = "tests.unit.response_steps_test_helpers"
 
@@ -1634,21 +1667,53 @@ class TestJmespathHidesSecrets:
                 "@",
                 {"eq": {"user": "bob"}},
                 {"user": "ann", "access_token": "s3cret"},
-                ' doesn\'t match: expected eq "[REDACTED]", got {"user": "ann", "access_token": "[REDACTED]"}',
+                ' doesn\'t match: expected eq "[REDACTED]", got {"user": "ann", "access_token": "[REDACTED]"}; first difference at user: expected "[REDACTED]", got "ann"',
                 id="object",
             ),
             pytest.param(
                 "user",
                 {"eq": {"id": 7, "password": "x"}},
                 {"user": {"id": 8}},
-                ' doesn\'t match: expected eq {"id": 7, "password": "[REDACTED]"}, got {"id": 8}',
+                ' doesn\'t match: expected eq {"id": 7, "password": "[REDACTED]"}, got {"id": 8}; first difference at id: expected 7, got 8',
                 id="expected-object",
+            ),
+            # The first difference is read from the two values as shown.
+            pytest.param(
+                "@",
+                {"eq": {"id": 1, "access_token": "guess"}},
+                {"id": 1, "access_token": "s3cret"},
+                ' doesn\'t match: expected eq "[REDACTED]", got {"id": 1, "access_token": "[REDACTED]"}; first difference at access_token: expected "[REDACTED]", got "[REDACTED]"',
+                id="difference-in-a-hidden-member",
+            ),
+            pytest.param(
+                "@",
+                {"eq": {"otp": 1234, "user": {"name": "bob"}}},
+                {"otp": 1234, "user": {"name": "ann"}},
+                ' doesn\'t match: expected eq "[REDACTED]", got {"otp": "[REDACTED]", "user": {"name": "ann"}}; first difference at user.name: expected "[REDACTED]", got "ann"',
+                id="difference-after-a-hidden-member",
+            ),
+            pytest.param(
+                "user",
+                {"eq": {"id": 8, "password": "x"}},
+                {"user": {"id": 8}},
+                ' doesn\'t match: expected eq {"id": 8, "password": "[REDACTED]"}, got {"id": 8}; first difference at password: expected "[REDACTED]", got no such key',
+                id="difference-in-an-expected-secret",
+            ),
+            # How many items a filter on a secret takes is hidden, with the items.
+            pytest.param(
+                "items[?token=='abc']",
+                [{"id": 2, "token": "abc"}],
+                {"items": [{"id": 1, "token": "abc"}]},
+                ' doesn\'t match: expected "[REDACTED]", got "[REDACTED]"',
+                id="no-difference-in-a-hidden-array",
             ),
             pytest.param("Parameters[?Name=='DB_PASSWORD'].Value | [0]", "x", {"Parameters": []}, ' doesn\'t match: expected "[REDACTED]", got null', id="name-in-a-filter"),
             pytest.param("{password: pw}.password", "x", {"id": 1}, ' doesn\'t match: expected "[REDACTED]", got null', id="name-of-the-expression-s-own"),
             pytest.param('merge(`{"password": null}`, @).id', "x", {"id": None}, ' doesn\'t match: expected "[REDACTED]", got null', id="name-in-a-literal"),
             # A slice's bounds are no part of an expression to look for names in.
-            pytest.param("items[:2].id", [1, 2], {"items": [{"id": 1}, {"id": 3}]}, " doesn't match: expected [1, 2], got [1, 3]", id="slice"),
+            pytest.param(
+                "items[:2].id", [1, 2], {"items": [{"id": 1}, {"id": 3}]}, " doesn't match: expected [1, 2], got [1, 3]; first difference at [1]: expected 2, got 3", id="slice"
+            ),
             pytest.param("items[::-1]", {"contains": 7}, {"items": [1]}, " doesn't match: expected contains 7, got [1]", id="slice-in-a-matcher"),
             pytest.param("api_keys[1:]", ["k"], {"id": 1}, ' doesn\'t match: expected "[REDACTED]", got null', id="slice-of-a-secret"),
             # The body holds this very text: nothing was hidden.
@@ -1722,6 +1787,17 @@ class TestJmespathHidesSecrets:
         with pytest.raises(VerificationError) as failure:
             process_verify(Verify.model_validate({"jmespath": {expression: expected}}), subject)
         assert str(failure.value) == f"JMESPath {expression!r} doesn't match: {message}"
+
+    def test_message_subject_first_difference_stops_at_a_hidden_object(self):
+        """A message hides an object whole under a secret's name: the first
+        difference names no key of it."""
+        subject = MessageSubject({"id": 1, "credentials": {"user": "ann", "pin": 1234}})
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"jmespath": {"@": {"eq": {"id": 1, "credentials": {"user": "ann", "pin": 4321}}}}}), subject)
+        assert str(failure.value) == (
+            'JMESPath \'@\' doesn\'t match: expected eq "[REDACTED]", got {"id": 1, "credentials": "[REDACTED]"}'
+            '; first difference at credentials: expected "[REDACTED]", got "[REDACTED]"'
+        )
 
     @pytest.mark.parametrize(
         ("redaction", "reason"),
@@ -2410,6 +2486,15 @@ class TestMessageMatches:
         assert message_matches(match, match, {"op": "pong", "id": 2}) == MATCH
         assert message_matches(match, match, {"op": "pong", "id": 1}) == NoMatch("JMESPath 'id' doesn't match: expected gt 1, got 1")
         assert message_matches(match, match, {"op": "ping", "id": 2}) == NoMatch('JMESPath \'op\' doesn\'t match: expected "pong", got "ping"')
+
+    def test_object_form_miss_names_the_first_difference(self):
+        match = {"data": JMESPathMatcher(eq={"id": 1, "tags": ["a"]}), "ids": [1, 2]}
+        assert message_matches(match, match, {"data": {"id": 1, "tags": ["b"]}, "ids": [1, 2]}) == NoMatch(
+            'JMESPath \'data\' doesn\'t match: expected eq {"id": 1, "tags": ["a"]}, got {"id": 1, "tags": ["b"]}; first difference at tags[0]: expected "a", got "b"'
+        )
+        assert message_matches(match, match, {"data": {"id": 1, "tags": ["a"]}, "ids": [1]}) == NoMatch(
+            "JMESPath 'ids' doesn't match: expected [1, 2], got [1]; first difference at [1]: expected 2, got no such element"
+        )
 
     def test_object_form_evaluation_error_is_no_match(self):
         match = {"length(body)": 1}

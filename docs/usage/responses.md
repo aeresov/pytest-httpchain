@@ -318,6 +318,22 @@ JMESPath 'tags' doesn't match: expected length 2, got ["new"] (length 1)
 JMESPath 'name': gt needs a number, got "Alice" (string)
 ```
 
+Where two objects, or two arrays, are not equal, the message goes on to the
+first place they differ at, a path from what the expression gave, and what each
+has there. A key, or an element, that one of them has not reads `no such key`,
+`no such element`:
+
+```
+JMESPath 'meta' doesn't match: expected eq {"page": 1, "size": 20}, got {"page": 1, "size": 50}; first difference at size: expected 20, got 50
+JMESPath 'tags' doesn't match: expected ["new"], got ["new", "sale"]; first difference at [1]: expected no such element, got "sale"
+```
+
+The place is named however long the two are: a whole body compared as
+`"@": {"eq": {...}}` shows the first 200 characters of each, then
+`; first difference at items[57].price: expected 999, got 58`. Of several
+differences, the first is the one that comes first in the expected value, as
+the scenario writes it.
+
 A value the report [hides](../getting-started.md#secrets-in-reports), such as a
 token's, is hidden in the message too, and so is the value expected of it. The
 rest shows, what a server says about a secret included:
@@ -347,6 +363,12 @@ What an expression works out from a hidden value is hidden as well, whole
 (`length(access_token)`) or where the hidden value is in it
 (`join('-', [access_token, role])` shows `"[REDACTED]-admin"`): what is shown is
 real, never worked out from the text `[REDACTED]`.
+
+The first difference of two objects or arrays shows what the two values before
+it show: what they hide is hidden there too
+(`first difference at access_token: expected "[REDACTED]", got "[REDACTED]"`),
+and the path stops at a value found that is hidden whole, with nothing inside
+it named.
 
 The body is parsed once per verify step, by the first check that reads it,
 `jmespath` or `body.schema`; one that is not JSON fails the stage, once for

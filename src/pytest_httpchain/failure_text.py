@@ -1,5 +1,6 @@
 """What a failure message may show of a response's body, or of a connection
-stage's message (`BodyView`), how it writes a value (`_shown`), and how long
+stage's message (`BodyView`), how it writes a value (`_shown`), where it finds
+two objects or arrays to differ (`first_difference`), and how long
 jsonschema's own words for a schema violation may run (`jsonschema_words`).
 
 A message is built from the body's redacted copy, not searched for secrets
@@ -45,6 +46,7 @@ from pytest_httpchain.body_redaction import (
     url_forms,
     writings,
 )
+from pytest_httpchain.jsonref import json_equal
 from pytest_httpchain.redaction import REDACTED, SHOWN_BYTES, URL_HEADERS, Redaction, cut, shown_bytes
 from pytest_httpchain.utils import request_content, response_text
 from pytest_httpchain.wire_codec import ResponseCodec, selected_codec, unpack_msgpack
@@ -825,3 +827,121 @@ def _shown_non_json(value: Any) -> str:
     if issubclass(type(value), bytes):
         return _shown(value)
     raise TypeError(f"Cannot show {type(value).__name__} as JSON")
+
+
+# A key JMESPath reads without quotes.
+_BARE_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def first_difference(expected: Any, actual: Any, shown_expected: Any, shown_actual: Any) -> str:
+    """What a mismatch's line goes on with where the two values are objects,
+    or arrays: the first place they differ at, as a JMESPath expression reads
+    it from either, and what each has there (``; first difference at
+    items[2].name: expected "a", got "b"``), ``no such key`` or ``no such
+    element`` for the one that has none. The line cuts each of the two at
+    `_SHOWN_MAX`, which two long ones are the same up to. Nothing for any
+    other two values: they are the difference.
+
+    ``expected`` and ``actual`` are not equal (`json_equal`), and a place is
+    where that finds them unequal: the first in the order the expected value
+    has its keys, then the first key the other has alone; in an array, the
+    first element that differs, then the first that one of the two has not.
+
+    ``shown_expected`` and ``shown_actual`` are the two as the line shows
+    them (`BodyView.expected`, `BodyView.found`), and what is written here is
+    read from those alone: their members, hidden where they hide them, and
+    the keys they have. So the place leads into nothing of the value found
+    that is hidden whole, whose keys and length are hidden with it
+    (`compared`). An expected value hidden whole is hidden at the place too,
+    which then leads on only where both have the key, or the element: what
+    keys a hidden value has, or how many elements, is not told.
+    """
+    path: list[str] = []
+    wanted, got = shown_expected, shown_actual
+    for key, in_expected, in_actual in _way_to_difference(expected, actual):
+        shows_expected = _shows_members(wanted, expected)
+        if not _shows_members(got, actual) or not (shows_expected or (in_expected and in_actual)):
+            break
+        if isinstance(expected, list):
+            step = f"[{key}]"
+        elif issubclass(type(key), str):
+            name = str.__str__(key)
+            step = ("." if path else "") + (name if _BARE_KEY.fullmatch(name) else json.dumps(name, ensure_ascii=False))
+        else:
+            # A number or bytes for a key, as a MessagePack body or a
+            # connection's message may have: no path names it.
+            break
+        path.append(step)
+        nothing = "no such element" if isinstance(expected, list) else "no such key"
+        if in_expected:
+            expected, wanted = expected[key], wanted[key] if shows_expected else REDACTED
+        if in_actual:
+            actual, got = actual[key], got[key]
+        if not (in_expected and in_actual):
+            return _difference_at(path, _shown(wanted) if in_expected else nothing, _shown(got) if in_actual else nothing)
+    return _difference_at(path, _shown(wanted), _shown(got)) if path else ""
+
+
+def _difference_at(path: list[str], wanted: str, got: str) -> str:
+    """The sentence of `first_difference`: the place, cut as a value is, and
+    what each of the two has there, as written."""
+    return f"; first difference at {cut(''.join(path), _SHOWN_MAX)}: expected {wanted}, got {got}"
+
+
+# A key, or an index, of two objects or arrays, and whether each has it.
+type _Step = tuple[Any, bool, bool]
+
+
+def _way_to_difference(expected: Any, actual: Any) -> list[_Step]:
+    """The keys and indexes that lead to the first place two values that are
+    not equal (`json_equal`) differ at, through the objects and arrays both
+    have. Only the last may be one that one of the two has not. No way for
+    two values that are not both objects, or both arrays.
+
+    One walk, over what stands before the place: two large values that differ
+    near their end are compared once, as the check compared them, not once
+    more for each object the place is in. Iterative, at any depth.
+    """
+    way: list[_Step] = []
+    # The objects and arrays the way leads through so far, as the members of
+    # each that are still to compare.
+    entered: list[tuple[Any, Any, Iterator[_Step]]] = []
+    if (members := _members(expected, actual)) is not None:
+        entered.append((expected, actual, members))
+    while entered:
+        expected, actual, members = entered[-1]
+        for key, in_expected, in_actual in members:
+            if not (in_expected and in_actual):
+                return [*way, (key, in_expected, in_actual)]
+            if (inner := _members(expected[key], actual[key])) is not None:
+                way.append((key, True, True))
+                entered.append((expected[key], actual[key], inner))
+                break
+            if not json_equal(actual[key], expected[key]):
+                return [*way, (key, True, True)]
+        else:
+            # Equal: the place is further on in what holds these two.
+            entered.pop()
+            del way[-1:]
+    return []
+
+
+def _members(expected: Any, actual: Any) -> Iterator[_Step] | None:
+    """Each key of two objects, or each index of two arrays, in the order a
+    first difference is looked for: the expected value's keys, then those the
+    other has alone. None for any other two values, which `json_equal`
+    compares whole."""
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        return itertools.chain(((key, True, key in actual) for key in expected), ((key, False, True) for key in actual if key not in expected))
+    if isinstance(expected, list) and isinstance(actual, list):
+        return ((index, index < len(expected), index < len(actual)) for index in range(max(len(expected), len(actual))))
+    return None
+
+
+def _shows_members(shown: Any, real: Any) -> bool:
+    """Whether what a line shows of an object, or of an array, has its
+    members, each as the line shows it: the marker stands for one hidden
+    whole."""
+    if isinstance(real, dict):
+        return isinstance(shown, dict) and shown.keys() == real.keys()
+    return isinstance(shown, list) and len(shown) == len(real)

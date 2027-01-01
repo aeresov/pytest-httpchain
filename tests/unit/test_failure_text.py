@@ -11,7 +11,7 @@ import jsonschema
 import msgpack
 import pytest
 
-from pytest_httpchain.failure_text import BodyView, Shown, compared, jsonschema_words, replacer
+from pytest_httpchain.failure_text import BodyView, Shown, compared, first_difference, jsonschema_words, replacer
 from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, Redaction
 from pytest_httpchain.redaction import REDACTED as R
 from tests.unit.helpers import in_less_than
@@ -778,3 +778,119 @@ def test_jsonschema_words_with_a_part_too_long_are_not_pretty_printed(monkeypatc
 )
 def test_jsonschema_words_that_cannot_be_printed(instance):
     assert jsonschema_words(_violation({"required": ["phone"]}, instance)) is None
+
+
+@pytest.mark.parametrize(
+    ("expected", "actual", "difference"),
+    [
+        pytest.param({"a": 1, "b": 2}, {"a": 1, "b": 3}, "b: expected 2, got 3", id="member"),
+        pytest.param({"items": [{"n": 0}, {"n": [1, 2]}]}, {"items": [{"n": 0}, {"n": [1, 9]}]}, "items[1].n[1]: expected 2, got 9", id="nested"),
+        pytest.param([[1], [2]], [[1], [3]], "[1][0]: expected 2, got 3", id="array-of-arrays"),
+        # JSON equality, as the check's own: 1 is 1.0, true is not 1.
+        pytest.param({"a": 1, "b": True}, {"a": 1.0, "b": 1}, "b: expected true, got 1", id="json-equality"),
+        # In the order the expected value has its keys, then the keys it has not.
+        pytest.param({"b": 1, "a": 1}, {"a": 2, "b": 2}, "b: expected 1, got 2", id="expected-order"),
+        pytest.param({"a": 1, "b": None}, {"a": 1}, "b: expected null, got no such key", id="missing-key"),
+        pytest.param({"a": 1}, {"z": 0, "a": 1}, "z: expected no such key, got 0", id="unexpected-key"),
+        pytest.param({"a": 1, "b": 2}, {"z": 0, "a": 1}, "b: expected 2, got no such key", id="missing-before-unexpected"),
+        pytest.param({"a": [1, 2]}, {"a": [1]}, "a[1]: expected 2, got no such element", id="shorter"),
+        pytest.param([1], [1, {"b": 2}], '[1]: expected no such element, got {"b": 2}', id="longer"),
+        # An element that differs comes before one the other array has not.
+        pytest.param([1, 2, 3], [1, 9], "[1]: expected 2, got 9", id="differs-before-the-end"),
+        # A key JMESPath reads in quotes only.
+        pytest.param({"content-type": {"a b": 1, "": 1}}, {"content-type": {"a b": 2, "": 1}}, '"content-type"."a b": expected 1, got 2', id="quoted-keys"),
+        pytest.param({"a": {"b": 1}}, {"a": [1]}, 'a: expected {"b": 1}, got [1]', id="other-kind"),
+        pytest.param({"a": "x" * 300}, {"a": None}, f'a: expected "{"x" * 199}... (302 characters), got null', id="long-value"),
+        # A key that is no text has no place in a path: the object it is in does.
+        pytest.param({"a": {"x": 1}}, {"a": {"x": 1, 2: 0}}, 'a: expected {"x": 1}, got {"x": 1, "2": 0}', id="key-that-is-no-text"),
+    ],
+)
+def test_first_difference(expected, actual, difference):
+    assert first_difference(expected, actual, expected, actual) == f"; first difference at {difference}"
+
+
+@pytest.mark.parametrize(
+    ("expected", "actual"),
+    [
+        pytest.param(1, 2, id="numbers"),
+        pytest.param("a", {"a": 1}, id="text-and-object"),
+        pytest.param({"a": 1}, [1], id="object-and-array"),
+        pytest.param({"a": 1}, {"a": 1, 2: 0}, id="key-that-is-no-text"),
+        # Nothing to look for.
+        pytest.param({"a": [1, {}]}, {"a": [1.0, {}]}, id="equal"),
+    ],
+)
+def test_first_difference_of_values_with_no_place_to_name(expected, actual):
+    """The two values are the difference, and the message has them."""
+    assert first_difference(expected, actual, expected, actual) == ""
+
+
+def test_first_difference_at_a_long_path_is_cut():
+    expected, actual = _nested(200, 1), _nested(200, 2)
+    assert first_difference(expected, actual, expected, actual) == f"; first difference at {'[0]' * 66}[0... (600 characters): expected 1, got 2"
+
+
+def test_first_difference_never_recurses():
+    expected, actual = _nested(100_000, {"a": 1}), _nested(100_000, {"a": 2})
+    assert first_difference(expected, actual, expected, actual) == f"; first difference at {'[0]' * 66}[0... (300002 characters): expected 1, got 2"
+
+
+def test_first_difference_compares_what_stands_before_it_once():
+    """Not once more for each object the place is in, which grows with the
+    square of the depth: a minute here."""
+
+    def comb(end: int) -> object:
+        value: object = end
+        for _ in range(300):
+            value = {"same": list(range(2_000)), "other": value}
+        return value
+
+    expected, actual = comb(1), comb(2)
+    with in_less_than(10):
+        difference = first_difference(expected, actual, expected, actual)
+    assert difference == f"; first difference at {'other.' * 33}ot... (1799 characters): expected 1, got 2"
+
+
+@pytest.mark.parametrize(
+    ("expected", "actual", "shown_expected", "shown_actual", "difference"),
+    [
+        pytest.param({"t": "a", "n": 1}, {"t": "b", "n": 1}, {"t": R, "n": 1}, {"t": R, "n": 1}, f't: expected "{R}", got "{R}"', id="hidden-members"),
+        pytest.param({"t": "a", "n": 1}, {"t": "a", "n": 2}, {"t": R, "n": 1}, {"t": R, "n": 2}, "n: expected 1, got 2", id="after-a-hidden-member"),
+        pytest.param(
+            {"url": "https://a.test/?token=a"},
+            {"url": "https://b.test/?token=b"},
+            {"url": "https://a.test/?token=a"},
+            {"url": f"https://b.test/?token={R}"},
+            f'url: expected "https://a.test/?token=a", got "https://b.test/?token={R}"',
+            id="hidden-in-part",
+        ),
+        # The expected value is hidden whole: so is what it has at the place.
+        pytest.param({"user": "bob", "n": [1, 2]}, {"user": "bob", "n": [1, 3]}, R, {"user": "bob", "n": [1, 3]}, f'n[1]: expected "{R}", got 3', id="expected-hidden-whole"),
+        pytest.param({"a": {"b": 1}}, {"a": {"b": 2}}, {"a": R}, {"a": {"b": 2}}, f'a.b: expected "{R}", got 2', id="expected-hidden-below"),
+        # No key or length of a hidden value is told: the place is as far as
+        # the two hold the same keys.
+        pytest.param({"a": {"b": 1, "c": 2}}, {"a": {"b": 1}}, R, {"a": {"b": 1}}, f'a: expected "{R}", got {{"b": 1}}', id="expected-hidden-with-another-key"),
+        pytest.param({"a": {"b": 1}}, {"a": {"b": 1, "c": 2}}, R, {"a": {"b": 1, "c": 2}}, f'a: expected "{R}", got {{"b": 1, "c": 2}}', id="expected-hidden-without-a-key"),
+        pytest.param({"a": [1]}, {"a": [1, 2]}, R, {"a": [1, 2]}, f'a: expected "{R}", got [1, 2]', id="expected-hidden-of-another-length"),
+        # What the message hides whole of the value found, no path leads into.
+        pytest.param({"user": {"id": 1}}, {"user": {"id": 2}}, {"user": {"id": 1}}, {"user": R}, f'user: expected {{"id": 1}}, got "{R}"', id="found-hidden-below"),
+        pytest.param({"user": {"id": 1}}, {"user": {"id": 2}}, R, {"user": R}, f'user: expected "{R}", got "{R}"', id="both-hidden-below"),
+    ],
+)
+def test_first_difference_shows_what_the_message_shows(expected, actual, shown_expected, shown_actual, difference):
+    """The place is where the values differ. What stands there is read from
+    the two as the message shows them: hidden where they are."""
+    assert first_difference(expected, actual, shown_expected, shown_actual) == f"; first difference at {difference}"
+
+
+@pytest.mark.parametrize(
+    ("expected", "actual", "shown_expected", "shown_actual"),
+    [
+        pytest.param({"id": 1}, {"id": 2}, {"id": 1}, R, id="found-hidden-whole"),
+        pytest.param({"id": 1}, {"id": 2}, R, R, id="both-hidden-whole"),
+        pytest.param({"id": 1, "x": 0}, {"id": 1}, R, {"id": 1}, id="expected-hidden-with-another-key"),
+        pytest.param([1, 2], [1], R, [1], id="expected-hidden-of-another-length"),
+    ],
+)
+def test_first_difference_in_a_hidden_value_is_not_named(expected, actual, shown_expected, shown_actual):
+    assert first_difference(expected, actual, shown_expected, shown_actual) == ""
