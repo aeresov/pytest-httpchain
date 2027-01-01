@@ -37,6 +37,62 @@ def test_messagepack_report_shows_binary_values_readably():
     assert '"b": "<bytes: 00ff>"' in format_response(response)
 
 
+def _messagepack_bodies(content: bytes) -> list[str]:
+    """What the report shows of ``content``, sent and answered as MessagePack."""
+    headers = {"content-type": "application/msgpack"}
+    sections = [
+        format_request(httpx.Request("POST", "https://example.com/", content=content, headers=headers)),
+        format_response(httpx.Response(200, content=content, headers=headers)),
+    ]
+    return [section.split("\n\n", 1)[1] for section in sections]
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [
+        # The timestamp extension: ISO 8601, in UTC, to the nanosecond it holds.
+        pytest.param(msgpack.Timestamp(1_700_000_000, 123_456_789), "2023-11-14T22:13:20.123456789Z", id="timestamp"),
+        pytest.param(msgpack.Timestamp(1_700_000_000, 500_000_000), "2023-11-14T22:13:20.5Z", id="timestamp-of-half-a-second"),
+        pytest.param(msgpack.Timestamp(1_700_000_000), "2023-11-14T22:13:20Z", id="timestamp-of-a-whole-second"),
+        pytest.param(msgpack.Timestamp(-1, 1), "1969-12-31T23:59:59.000000001Z", id="timestamp-before-1970"),
+        # Its seconds are 64 bits, more than a date has years for: its repr.
+        pytest.param(msgpack.Timestamp(2**50), "Timestamp(seconds=1125899906842624, nanoseconds=0)", id="timestamp-past-the-year-9999"),
+        pytest.param(msgpack.Timestamp(-(2**62)), "Timestamp(seconds=-4611686018427387904, nanoseconds=0)", id="timestamp-before-the-year-1"),
+        # An application's extension value: its code, then its data as bytes are shown.
+        pytest.param(msgpack.ExtType(5, b"abc"), "<ext 5: 616263>", id="extension"),
+        pytest.param(msgpack.ExtType(127, b"\x01" * 65), f"<ext 127: {'01' * 64}... (65 bytes)>", id="long-extension"),
+    ],
+)
+def test_messagepack_report_shows_a_value_json_has_no_form_for(value, shown):
+    """One timestamp hid the whole body behind ``<Binary content>``, and an
+    extension value showed as a list of its code and its data."""
+    for body in _messagepack_bodies(msgpack.packb({"at": value, "name": "device"})):
+        assert body == f'{{\n  "at": "{shown}",\n  "name": "device"\n}}'
+
+
+def test_messagepack_timestamp_and_extension_under_a_secret_s_name_are_hidden():
+    """What is shown is the redacted copy, packed and read again with them in it."""
+    content = msgpack.packb({"token": msgpack.ExtType(7, b"s3cret"), "password": msgpack.Timestamp(1), "at": msgpack.Timestamp(1), "kind": msgpack.ExtType(5, b"abc")})
+    for body in _messagepack_bodies(content):
+        assert body == '{\n  "token": "[REDACTED]",\n  "password": "[REDACTED]",\n  "at": "1970-01-01T00:00:01Z",\n  "kind": "<ext 5: 616263>"\n}'
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(msgpack.packb({1: "a", "password": "s3cret"}), id="int"),
+        pytest.param(msgpack.packb({b"password": "s3cret"}), id="binary"),
+        pytest.param(b"\x81" + msgpack.packb(msgpack.ExtType(5, b"k")) + msgpack.packb({"password": "s3cret"}), id="extension"),
+    ],
+)
+def test_messagepack_body_with_a_map_key_that_is_not_text_is_shown_by_its_size(content):
+    """None of it, for its copy hides nothing: a name is judged where the keys
+    are text (`copy_body`). So a value JSON has no form for is shown only in a
+    body it could write, and an extension value passes for no key."""
+    for body in _messagepack_bodies(content):
+        assert body == f"<Binary content: {len(content)} bytes>"
+
+
 @pytest.mark.parametrize(
     ("request_", "expected"),
     [

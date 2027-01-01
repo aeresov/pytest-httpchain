@@ -89,6 +89,27 @@ def test_invalid_msgpack_is_step_failure():
         process_verify(Verify(jmespath={"b": 1}), response)
 
 
+@pytest.mark.parametrize(
+    ("step", "purpose"),
+    [
+        pytest.param(JMESPathSave(jmespath={"name": "name"}), "extract variables", id="save-jmespath"),
+        pytest.param(Verify(jmespath={"name": "x"}), "check verify.jmespath", id="verify-jmespath"),
+        pytest.param(Verify(body=ResponseBody(schema={"type": "object"})), "validate schema", id="verify-body-schema"),
+    ],
+)
+def test_msgpack_map_keyed_by_other_than_text_is_refused_as_valid_messagepack(step, purpose):
+    """Integer keys are common in compact protocols: such a body is
+    MessagePack, so it is not called invalid, nor refused in msgpack's words
+    (`int is not allowed for map key when strict_map_key=True`). It is still
+    refused: no expression or schema addresses such a key. A retry may get
+    another body, as for one that is not valid."""
+    response = httpx.Response(200, content=msgpack.packb({1: "a", 2: "b", "name": "x"}), headers={"content-type": "application/msgpack"})
+    with pytest.raises(SaveError if isinstance(step, JMESPathSave) else VerificationError) as excinfo:
+        process_save(step, response, ChainMap()) if isinstance(step, JMESPathSave) else process_verify(step, response)
+    assert str(excinfo.value) == f"Cannot {purpose}, response is MessagePack with map keys that are not text (int): JMESPath and JSON Schema address text keys only"
+    assert excinfo.value.retryable is True
+
+
 def test_msgpack_mismatch_shows_nested_binary_as_hex():
     response = httpx.Response(200, content=msgpack.packb({"b": b"\x00\xff"}, use_bin_type=True), headers={"content-type": "application/msgpack"})
     with pytest.raises(VerificationError, match="0x00ff"):

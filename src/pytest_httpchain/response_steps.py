@@ -55,7 +55,7 @@ from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, REDACTED
 from pytest_httpchain.templates import TemplatesError, contains_template
 from pytest_httpchain.userfunc import UserFunctionError, call_target, call_user_function
 from pytest_httpchain.utils import optional_as_list, path_segment, process_substitutions
-from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, ResponseCodec, selected_codec, unpack_msgpack
+from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, NonTextKeys, ResponseCodec, selected_codec, unpack_msgpack
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +115,8 @@ def _parse_structured(response: httpx.Response, codec: ResponseCodec) -> Any:
 def _parse_failure(error: Exception, codec: Literal["json", "msgpack"], purpose: str) -> str:
     if isinstance(error, RecursionError) and codec == "json":
         return f"Cannot {purpose}, response JSON is nested too deeply to parse: {error}"
+    if isinstance(error, NonTextKeys):
+        return f"Cannot {purpose}, response is MessagePack with {error}: JMESPath and JSON Schema address text keys only"
     label = "JSON" if codec == "json" else "MessagePack"
     return f"Cannot {purpose}, response is not valid {label}: {str(error) or type(error).__name__}"
 

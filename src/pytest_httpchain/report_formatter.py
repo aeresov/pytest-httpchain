@@ -9,11 +9,15 @@ is always that of what was sent.
 """
 
 import codecs
+import contextlib
 import json
 import shlex
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
+import msgpack
 
 from pytest_httpchain.body_redaction import Multipart, MultipartPart, copy_body, copy_response, split_multipart
 from pytest_httpchain.connections import LATE_WINDOW, Arrival, ConnectionExchange, count, dumped_match
@@ -29,12 +33,40 @@ _DECODE_CHUNK = 1 << 20
 _PRETTY_JSON = json.JSONEncoder(indent=2, ensure_ascii=False)
 
 
+@dataclass(frozen=True, slots=True)
+class _Extension:
+    """An application's MessagePack extension value, as `_msgpack_body` reads
+    one. Not msgpack's own ``ExtType``, a tuple, which JSON writes as a list;
+    and no text, which a map could be keyed by: a map keyed by an extension
+    value stays refused, as it is where the body's copy is made."""
+
+    code: int
+    data: bytes
+
+
+# What a MessagePack timestamp counts its seconds from, in UTC.
+_EPOCH = datetime(1970, 1, 1)
+
+
+def _hex(value: bytes) -> str:
+    shown = value[:64].hex()
+    return f"{shown}... ({len(value)} bytes)" if len(value) > 64 else shown
+
+
 def _msgpack_display(value: Any) -> Any:
+    """A MessagePack value JSON has no form for: bytes as hex, an extension
+    value as its code and its data in hex, a timestamp as ISO 8601 text, in
+    UTC and to the nanosecond it holds. Anything else is its repr, as a
+    timestamp outside the years a date has is: one value hides no body."""
     if isinstance(value, bytes):
-        shown = value[:64].hex()
-        suffix = f"... ({len(value)} bytes)" if len(value) > 64 else ""
-        return f"<bytes: {shown}{suffix}>"
-    raise TypeError(f"Cannot display {type(value).__name__} as MessagePack data")
+        return f"<bytes: {_hex(value)}>"
+    if isinstance(value, _Extension):
+        return f"<ext {value.code}: {_hex(value.data)}>"
+    if isinstance(value, msgpack.Timestamp):
+        with contextlib.suppress(OverflowError):
+            fraction = f".{value.nanoseconds:09d}".rstrip("0") if value.nanoseconds else ""
+            return f"{(_EPOCH + timedelta(seconds=value.seconds)).isoformat()}{fraction}Z"
+    return repr(value)
 
 
 _PRETTY_MSGPACK = json.JSONEncoder(indent=2, ensure_ascii=False, default=_msgpack_display)
@@ -171,10 +203,11 @@ def format_response(response: httpx.Response, redaction: Redaction = DEFAULT_RED
 
 def _msgpack_body(shown: bytes, size: int) -> str:
     """The copy of a MessagePack body, a request's or a response's, as pretty
-    JSON (its bytes as `_msgpack_display` shows them), or the body's ``size``
-    where it does not decode."""
+    JSON (what JSON has no form for as `_msgpack_display` shows it), or the
+    body's ``size`` where it does not decode, or JSON cannot write it: a map
+    keyed by binary, which names nothing for the copy to hide by."""
     try:
-        return _format_encoded(_PRETTY_MSGPACK, unpack_msgpack(shown))
+        return _format_encoded(_PRETTY_MSGPACK, unpack_msgpack(shown, ext_hook=_Extension))
     except MSGPACK_DECODE_ERRORS:
         return _binary(size)
 
