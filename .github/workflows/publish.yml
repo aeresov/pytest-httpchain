@@ -77,29 +77,75 @@ jobs:
                   echo "Built packages:"
                   ls -la dist/
 
-            # The tests ran against the editable checkout, with every dev
-            # dependency importable. What is published is the wheel: installed
-            # alone in a fresh environment, every module of it must import, so
-            # one the build left out, or an import of a package the project
-            # does not declare, stops the release here.
-            - name: Smoke-test the built wheel
-              run: |
-                  uv venv --python 3.13 "$RUNNER_TEMP/wheel-smoke"
-                  uv pip install --python "$RUNNER_TEMP/wheel-smoke" dist/*.whl
-                  "$RUNNER_TEMP/wheel-smoke/bin/python" -I -c "import importlib, pkgutil, pytest_httpchain; [importlib.import_module(module.name) for module in pkgutil.walk_packages(pytest_httpchain.__path__, 'pytest_httpchain.')]"
-                  "$RUNNER_TEMP/wheel-smoke/bin/pytest-httpchain" --help
-
             - name: Upload distribution artifact
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               with:
                   name: dist
                   path: dist/
 
+    # The tests ran against the editable checkout, with every dev dependency
+    # importable. What is published is the wheel: installed without them in a
+    # fresh environment, every module under src/ must import from it, so one
+    # the build left out, or an import of a package the project does not
+    # declare, stops the release here. A job of its own, on the uploaded
+    # artifact: the build job runs nothing that comes from PyPI, and the
+    # packages imported here never see the dist/ that is uploaded.
+    smoke:
+        name: Smoke-test the built wheel
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        needs: build
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            # No cache, as in the build job.
+            - name: Install uv
+              uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+              with:
+                  version: "0.13.9"
+                  enable-cache: false
+
+            - name: Set up Python
+              run: uv python install 3.13
+
+            - name: Download distribution artifact
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              with:
+                  name: dist
+                  path: dist/
+
+            # The dependencies are uv.lock's, held to its hashes: the versions
+            # the Test job ran, where installing the wheel alone would resolve
+            # each to its newest release. No dependency group, and the project
+            # itself only from the wheel.
+            - name: Install the wheel beside the locked dependencies
+              run: |
+                  uv sync --locked --python 3.13 --no-default-groups --no-install-project
+                  uv pip install --python .venv --no-deps dist/*.whl
+
+            # The module names come from the checkout: the installed package
+            # cannot name a module the build left out of it, and no other
+            # module imports plugin.py, the pytest11 entry point, as it loads.
+            # A package left without its __init__.py still imports, as a
+            # namespace package that has no file: that is refused as well.
+            - name: Import every module from the wheel
+              run: |
+                  .venv/bin/python -I -c "
+                  import importlib, pathlib, sys
+                  for path in sorted(pathlib.Path('src').rglob('*.py')) or sys.exit('no module under src/'):
+                      name = '.'.join(path.relative_to('src').with_suffix('').parts).removesuffix('.__init__')
+                      if importlib.import_module(name).__file__ is None:
+                          sys.exit(f'{name} is in the wheel without its __init__.py')
+                  "
+                  .venv/bin/pytest-httpchain --help
+
     publish:
         name: Publish to PyPI
         runs-on: ubuntu-latest
         timeout-minutes: 15
-        needs: build
+        needs: [build, smoke]
         environment: pypi
         permissions:
             id-token: write # IMPORTANT: mandatory for trusted publishing

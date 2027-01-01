@@ -223,8 +223,9 @@ norecursedirs = ["examples"]
 pytester_example_dir = "tests/integration/examples"
 # `--dist=worksteal` is for the runs with `-n`. xdist's default hands each worker
 # a large first batch, by count, and never takes any of it back: one worker was
-# left with the integration tests, which take a second each, while the others
-# ran out of work. Here an idle worker takes over tests waiting at another.
+# left with the integration tests, each many times as long as a unit test, while
+# the others ran out of work. Here an idle worker takes over tests waiting at
+# another.
 addopts = ["--log-disable=werkzeug", "--import-mode=importlib", "--dist=worksteal"]
 pythonpath = [
     ".",
