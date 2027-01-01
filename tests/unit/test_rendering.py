@@ -343,6 +343,21 @@ class TestRenderedAwayFields:
             render_declared(Request.model_validate({"url": "http://t/", "timeout": "{{ x }}"}), {"x": "slow"}, "request")
 
     @pytest.mark.parametrize(
+        ("url", "reason"),
+        [
+            pytest.param("http://t/?key=s3cret ", "URL must not start or end with a space or control character", id="space"),
+            pytest.param("http://t%2e/?key=s3cret", "URL host must not be percent-encoded (httpx sends it undecoded)", id="host"),
+        ],
+    )
+    def test_a_url_a_template_rendered_is_refused_without_quoting_it(self, url, reason):
+        """The reason, less the URL it ends with for one written out: a
+        rendered one can hold a key in its query."""
+        with pytest.raises(ValidationError) as excinfo:
+            render_declared(Request.model_validate({"url": "{{ x }}"}), {"x": url}, "request")
+        assert str(excinfo.value).splitlines()[2] == f"  Value error, {reason} [type=value_error]"
+        assert "s3cret" not in str(excinfo.value)
+
+    @pytest.mark.parametrize(
         ("graphql", "context", "error"),
         [
             pytest.param(
@@ -812,6 +827,80 @@ class TestNothingRenderedIsShown:
         takes_any = {"kwargs", "individual", "combinations", "params", "form", "msgpack", "expressions"}
         assert {at for at in never_fails if takes_any.isdisjoint(at)} == set()
 
+    @pytest.mark.parametrize(
+        ("where", "model", "block", "rendered", "place", "message"),
+        [
+            pytest.param(
+                "verify",
+                Verify,
+                {"headers": {"A": "{{ canary }}"}},
+                {},
+                "headers.A",
+                "Header matcher must set at least one of: contains, not_contains, matches, not_matches",
+                id="header-matcher",
+            ),
+            pytest.param(
+                "parallel",
+                ParallelForeachConfig,
+                {"foreach": [{"individual": {"a": "{{ canary }}"}, "ids": ["x", "y"]}]},
+                [1],
+                "foreach.0.individual",
+                "Number of ids (2) must match number of values (1)",
+                id="ids-of-values",
+            ),
+            pytest.param(
+                "parallel",
+                ParallelForeachConfig,
+                {"foreach": [{"combinations": "{{ canary }}", "ids": ["x", "y"]}]},
+                [{"a": 1}],
+                "foreach.0.combinations",
+                "Number of ids (2) must match number of combinations (1)",
+                id="ids-of-combinations",
+            ),
+            pytest.param(
+                "parallel",
+                ParallelForeachConfig,
+                {"foreach": [{"combinations": "{{ canary }}"}]},
+                [{"a": 1}, {CANARY: 1}],
+                "foreach.0.combinations",
+                "Combination 1 has different parameters than combination 0",
+                id="names-of-combinations",
+            ),
+            pytest.param(
+                "request",
+                Request,
+                {"url": "http://t/", "body": {"files": {"f": "{{ canary }}"}}},
+                {"path": CANARY, "content": CANARY},
+                "body.files.files.f",
+                "A file object sets exactly one of: path, content, base64, got path and content",
+                id="file-object",
+            ),
+            pytest.param(
+                "request",
+                Request,
+                {"url": "http://t/", "body": {"multipart": {"fields": {"f": "{{ canary }}"}}}},
+                [CANARY, {"k": CANARY}],
+                "body.multipart.multipart.fields.f",
+                "A multipart field's list holds text, numbers or booleans, got an object at [1]",
+                id="multipart-field",
+            ),
+            pytest.param(
+                "client",
+                ClientConfig,
+                {"base_url": "{{ canary }}"},
+                f"http://t/?key={CANARY}",
+                "base_url.function-wrap[validate_base_url()]",
+                "base_url must not have a query or fragment (the stage's URL would be appended after it; put default query parameters in client.params)",
+                id="base-url",
+            ),
+        ],
+    )
+    def test_a_check_whose_message_quotes_nothing_keeps_it(self, where, model, block, rendered, place, message):
+        [failure] = self._failures(where, model.model_validate(block), rendered)
+        lines = str(failure).splitlines()
+        assert (place, f"  Value error, {message} [type=value_error]") in zip(lines, lines[1:], strict=False)
+        assert CANARY not in str(failure)
+
     def test_the_blocks_set_every_field(self):
         """So a field added to a model is swept once it is written above,
         which this test asks for. A ``substitutions`` save is rendered entry
@@ -832,6 +921,11 @@ class TestNothingRenderedIsShown:
                 lambda v: PydanticKnownError("union_tag_invalid", {"tag": v, "discriminator": "d()", "expected_tags": "'a'"}), NOT_SHOWN, id="one-of-pydantic-s-that-quotes"
             ),
             pytest.param(lambda v: PydanticKnownError("greater_than", {"gt": 1}), "Input should be greater than 1", id="one-of-pydantic-s-that-does-not"),
+            pytest.param(
+                lambda v: PydanticKnownError("too_long", {"field_type": "Tuple", "max_length": 2, "actual_length": 3}),
+                "Tuple should have at most 2 items after validation, not 3",
+                id="one-of-pydantic-s-that-counts",
+            ),
             pytest.param(lambda v: UnquotedRefusal("The value is no good"), "Value error, The value is no good", id="a-validator-that-says-it-quotes-nothing"),
         ],
     )

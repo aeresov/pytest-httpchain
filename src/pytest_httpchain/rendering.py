@@ -457,9 +457,7 @@ _NOT_SHOWN = "Not valid (the check's own message is not shown, as it can quote t
 
 # What can be in the context of an error of pydantic's own, which its message
 # is written from, and is of the model or a count of items, not of the value.
-_OF_THE_MODEL = frozenset(
-    {"expected", "gt", "ge", "lt", "le", "pattern", "class", "class_name", "discriminator", "expected_schemes", "field_type", "min_length", "max_length", "actual_length"}
-)
+_OF_THE_MODEL = frozenset({"expected", "gt", "ge", "lt", "le", "pattern", "class_name", "expected_schemes", "field_type", "min_length", "max_length", "actual_length"})
 
 # Pydantic's other errors whose message is one of its fixed sentences: no path,
 # no JSON value, and no URL, for a reason its URL parser words.
