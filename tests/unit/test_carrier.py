@@ -12,6 +12,7 @@ site of a stage, is pinned here.
 
 import contextvars
 import fnmatch
+import gc
 import json
 import logging
 import math
@@ -22,6 +23,7 @@ import threading
 import time
 import types
 import warnings
+import weakref
 from collections import ChainMap
 from collections.abc import Callable, Generator
 from concurrent.futures import Future
@@ -3556,6 +3558,124 @@ class TestFailedExchangeShownFlag:
 
         assert cls.last_shown_exchange_is_failed is True
         assert cls.last_request is failed_req
+
+
+class TestParallelStageKeepsOneExchange:
+    """Without HAR output a parallel stage keeps the one exchange its report
+    shows, whatever the number of its iterations: each drops its response as
+    it ends. Kept until the stage ended, they were a body per iteration in
+    memory at once. What the report shows is as it was: the exchange of the
+    passed iteration of the highest index, whichever ended last."""
+
+    @staticmethod
+    def _run(
+        parallel: dict, respond: Callable[[httpx.Request], httpx.Response], carrier: type[Carrier] | None = None, fixtures: dict | None = None, **stage_fields
+    ) -> type[Carrier]:
+        """Run a stage fetching ``/item/{{ n }}`` in parallel from ``respond``,
+        on ``carrier`` (a fresh one by default); the stage verifies a 200."""
+        fields = {"name": "s", "parallel": parallel, "request": {"url": "http://mock/item/{{ n }}"}, "response": [{"verify": {"status": 200}}], **stage_fields}
+        with _answered(respond, carrier=carrier) as carrier:
+            carrier.execute_stage(Stage.model_validate(fields), fixtures or {})
+        return carrier
+
+    @staticmethod
+    def _foreach(count: int, **settings) -> dict:
+        return {"foreach": [{"individual": {"n": list(range(count))}}], **settings}
+
+    @staticmethod
+    def _item(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"path": request.url.path})
+
+    def test_one_response_is_held_while_the_iterations_run(self):
+        """One worker, so the iterations run in order: as the last of 50 is
+        answered, the 49 before it have ended, and one of their responses is
+        still alive, the one the report would show. Then the stage's is the
+        last iteration's, the only one left."""
+        responses: list[weakref.ref[httpx.Response]] = []
+        alive: list[int] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/item/49":
+                # Collected first: a response and its stream refer to each other.
+                gc.collect()
+                alive.append(sum(response() is not None for response in responses))
+            response = self._item(request)
+            responses.append(weakref.ref(response))
+            return response
+
+        cls = self._run(self._foreach(50, max_concurrency=1), respond)
+        assert alive == [1]
+        gc.collect()
+        assert [response() for response in responses if response() is not None] == [cls.last_response]
+        assert [(request, response) for request, response, _started in cls.last_exchanges] == [(cls.last_request, cls.last_response)]
+        assert cls.last_response.json() == {"path": "/item/49"}
+
+    def test_the_report_shows_the_highest_iteration_whichever_ends_last(self):
+        """Iteration 0 is answered only once iteration 1 has ended, so it is
+        the last to end: the exchange kept is iteration 1's all the same."""
+        ended = threading.Event()
+
+        def run_iteration(cls, *args, idx: int, **kwargs):
+            result = Carrier._run_iteration.__func__(cls, *args, idx=idx, **kwargs)
+            if idx == 1:
+                ended.set()
+            return result
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/item/0":
+                assert ended.wait(timeout=5)
+            return self._item(request)
+
+        cls = self._run(self._foreach(2, max_concurrency=2), respond, carrier=_make_carrier_subclass(_run_iteration=classmethod(run_iteration)))
+        assert cls.last_request.url.path == "/item/1"
+        assert cls.last_response.json() == {"path": "/item/1"}
+        assert [(request, response) for request, response, _started in cls.last_exchanges] == [(cls.last_request, cls.last_response)]
+        assert not cls.last_shown_exchange_is_failed
+
+    def test_the_report_numbers_the_attempt_shown(self, monkeypatch):
+        """Iteration n passes at its attempt n + 1: the report shows iteration
+        1's second attempt, and says which it is."""
+        monkeypatch.setattr(carrier_module, "_wait_to_retry", lambda seconds, cancel: True)
+        attempts: dict[str, int] = {}
+        lock = threading.Lock()
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            with lock:
+                attempts[path] = attempts.get(path, 0) + 1
+                attempt = attempts[path]
+            return httpx.Response(200 if attempt > int(path.rsplit("/", 1)[-1]) else 503, json={"path": path, "attempt": attempt})
+
+        cls = self._run(self._foreach(2), respond, retry={"attempts": 3})
+        assert (cls.last_response.json(), cls.last_shown_attempt) == ({"path": "/item/1", "attempt": 2}, (2, 3))
+
+    def test_a_failure_that_sent_nothing_shows_the_last_passed_iteration(self):
+        """Iteration n fetches ``/item/<10 // (2 - n)>``: iteration 2's URL
+        does not render, so the stage fails with nothing of its own to show,
+        and the report has iteration 1's ``/item/10``, not as the one that failed."""
+        cls = _make_carrier_subclass()
+        with pytest.raises(pytest.fail.Exception, match=r"^Parallel execution failed at iteration 2: ZeroDivisionError in expression "):
+            self._run(self._foreach(3, max_concurrency=1), self._item, carrier=cls, request={"url": "http://mock/item/{{ 10 // (2 - n) }}"})
+        assert cls.last_request.url.path == "/item/10"
+        assert [request.url.path for request, _response, _started in cls.last_exchanges] == ["/item/10"]
+        assert not cls.last_shown_exchange_is_failed
+
+    def test_an_iteration_its_exit_failed_still_shows_its_exchange(self):
+        """Iteration 1's request was answered before its context manager
+        raised on exit: the failure carries that exchange for the report."""
+
+        @contextmanager
+        def rollback(n):
+            yield n
+            if n == 1:
+                raise RuntimeError("rollback failed")
+
+        cls = _make_carrier_subclass()
+        with pytest.raises(pytest.fail.Exception, match=r"^Parallel execution failed at iteration 1: Exiting the context manager from fixture 'rollback' failed: "):
+            self._run(self._foreach(3, max_concurrency=1), self._item, carrier=cls, request={"url": "http://mock/item/{{ rollback(n) }}"}, fixtures={"rollback": rollback})
+        assert cls.last_request.url.path == "/item/1"
+        assert cls.last_response.json() == {"path": "/item/1"}
+        assert cls.last_shown_exchange_is_failed
 
 
 class TestScenarioRerunReset:

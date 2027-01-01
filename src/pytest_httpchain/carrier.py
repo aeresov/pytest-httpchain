@@ -659,7 +659,8 @@ class IterationResult:
     its attempts' requests spent in the HTTP client, the iteration's latency
     in a parallel stage's stats (see `parallel_stats`). A connection stage's
     attempt makes no HTTP exchange: its ``request``, ``response`` and
-    ``started`` are None."""
+    ``started`` are None. So are those of a parallel stage's iteration that
+    gave its exchange up as it ended (`_ParallelRun.keep`)."""
 
     saved_context: dict[str, Any]
     request: httpx.Request | None = None
@@ -705,7 +706,8 @@ class _ParallelRun:
 
     Each thread writes its own iteration's entries, and the stage's thread
     reads them only once the pool has shut down, so they need no lock; the
-    stage's thread alone writes the failures tolerated.
+    stage's thread alone writes the failures tolerated. The one result kept
+    whole (`keep`) is any iteration's thread's to replace, under a lock.
     """
 
     def __init__(self, stage: str, total: int, tolerate: bool = False) -> None:
@@ -716,6 +718,9 @@ class _ParallelRun:
         self.tolerated: dict[int, Exception] = {}
         self._began: float | None = None
         self.wall_seconds = 0.0
+        # The passed iteration of the highest index so far, and its result.
+        self._kept: tuple[int, IterationResult] | None = None
+        self._kept_lock = threading.Lock()
 
     @property
     def began(self) -> bool:
@@ -735,6 +740,25 @@ class _ParallelRun:
         self.ends[idx] = _iteration_end(outcome)
         if result is not None:
             self.durations[idx] = result.duration
+
+    def keep(self, idx: int, result: IterationResult) -> IterationResult:
+        """``result``, with which iteration ``idx`` passed, without its
+        exchange: what a stage that keeps one exchange for its report, not
+        each for the HAR file, holds of an iteration. Only the passed
+        iteration of the highest index stays whole, here, for `restore`: it
+        is the one whose exchange the report shows
+        (`Carrier._record_exchanges`), whichever iteration ends last."""
+        with self._kept_lock:
+            if self._kept is None or idx > self._kept[0]:
+                self._kept = (idx, result)
+        return replace(result, request=None, response=None, started=None)
+
+    def restore(self, results: list[IterationResult | None]) -> None:
+        """Put the result kept whole (`keep`) back in its place in
+        ``results``, the iterations' by index, once they have all ended."""
+        if self._kept is not None:
+            idx, result = self._kept
+            results[idx] = result
 
     def tolerates(self, outcome: BaseException) -> TypeGuard[Exception]:
         """Whether ``outcome``, how an iteration ended, is a failure the stage
@@ -1591,6 +1615,10 @@ class Carrier:
         (`_parallel_failure`).
         """
         total = len(plan.iterations)
+        if run is not None:
+            # The passed iteration of the highest index has its exchange
+            # again: the others gave theirs up as they ended (`_ParallelRun.keep`).
+            run.restore(results)
         completed = [iter_result for iter_result in results if iter_result is not None]
 
         if first_error is None:
@@ -2011,6 +2039,12 @@ class Carrier:
         during which the queued iterations would go on sending. Where ``run``
         tolerates failures, a failure of its own (`_ParallelRun.tolerates`) does
         not cancel the pool, but a pytest outcome and an exit error still do.
+
+        Where the HAR file does not record every exchange, a parallel stage's
+        iteration that passed returns its result without its exchange
+        (`_ParallelRun.keep`): the stage holds every iteration's result until
+        the last one ends, which must not be a response for each. An exit
+        error is built before that, from the result whole.
         """
         entered = _IterationContextManagers()
         token = _ITERATION_CONTEXT_MANAGERS.set(entered)
@@ -2046,6 +2080,8 @@ class Carrier:
                 raise exit_failure
             if run is not None:
                 run.record(idx, None, result)
+                if not cls.record_all_exchanges:
+                    return run.keep(idx, result)
             return result
         finally:
             _ITERATION_CONTEXT_MANAGERS.reset(token)
