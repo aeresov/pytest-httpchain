@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scope='class'` and the parameter's name in `fixtures`. It says what happens without either: without the
   scope the stages vary in place in one chain, and nothing warns of it
   ([Parametrizing the Whole Scenario](https://aeresov.github.io/pytest-httpchain/advanced/parametrization/#parametrizing-the-whole-scenario)).
-  Parameter values and `foreach` lists can come from a file through `$include`.
+  It also shows parameter values and `foreach` lists taken from a file through `$include`.
 - The documentation has a recipe for
   [values per environment](https://aeresov.github.io/pytest-httpchain/usage/substitutions/#values-per-environment):
   each environment's values as an object in one file, taken into `vars` with `$include`, and one
@@ -63,13 +63,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   say `Flow aborted: an earlier instance of stage 'create' failed`. A report that lists skips apart from
   failures, such as `-rs` or a JUnit file, shows which failure each skip belongs to, and `-rs` groups them by
   that stage. A filter on `Flow aborted` still matches.
-- A stage that fails because a saved value is `null` inside text says where the null came from, on a second
-  line: `user_id is null: stage 'create' saved it from save.jmespath 'data.usr.id', which matched nothing,
-  or a null`. A `save.jmespath` whose path matches nothing saves `null` and its stage passes, so the failure
-  came from a later stage, and `Null value in expression '{{ user_id }}': ...` named neither the stage to
-  fix nor the path. The line is there where the template is the name alone, in a stage's request, connection
-  step or response steps; not inside `substitutions`, nor among several failures of one verify step. What a
-  save stores has not changed.
+- A stage that fails because a value `save.jmespath` saved is `null` inside text says where the null came
+  from, on a second line: `user_id is null: stage 'create' saved it from save.jmespath 'data.usr.id', which
+  matched nothing, or a null`. A `save.jmespath` whose path matches nothing saves `null` and its stage
+  passes, so the failure came from a later stage, and `Null value in expression '{{ user_id }}': ...` named
+  neither the stage to fix nor the path. The line is there where the template is the name alone, in a
+  stage's request, connection step or response steps; not inside `substitutions`, nor among several failures
+  of one verify step. What a save stores has not changed.
 - A `verify.jmespath` check that compares two objects or two arrays now says where they first differ:
   `JMESPath 'meta' doesn't match: expected eq {"page": 1, "size": 20}, got {"page": 1, "size": 50}; first
   difference at size: expected 20, got 50`. The message shows the first 200 characters of each value, and
@@ -117,11 +117,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keys are the steps' names. A body of an unknown kind, such as `{"jsn": ...}`, lists the kinds in the same
   words.
 - A JMESPath expression that does not parse says why. `Invalid JMESPath expression` is now followed by the
-  parser's reason and the column, as in `Invalid JMESPath expression: invalid token: Parse error at column
-  11, token "1" (NUMBER)`. This holds for `save.jmespath`, the keys of `verify.jmespath` and a connection's
-  `expect.match`, for the scenario's own text, at load and in `validate`. An expression a template rendered
-  keeps the short message at run time: the parser's reason quotes a piece of the rendered text, which may be
-  a saved value.
+  parser's reason, with the column where it names one, as in `Invalid JMESPath expression: invalid token:
+  Parse error at column 11, token "1" (NUMBER)`. This holds for `save.jmespath`, the keys of
+  `verify.jmespath` and a connection's `expect.match`, for the scenario's own text, at load and in
+  `validate`. An expression a template rendered keeps the short message at run time: the parser's reason
+  quotes a piece of the rendered text, which may be a saved value.
 - A merge conflict of `$include`, `$merge` or `$ref` says where it is and which reference it came by. `Merge
   conflict at request.timeout` gave a position below the reference, the same for every stage that included
   the fragment. Now: `Merge conflict at stages[2].request.timeout between $include 'frag.json#/login' and
