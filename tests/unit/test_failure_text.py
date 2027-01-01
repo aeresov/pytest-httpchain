@@ -821,13 +821,29 @@ def test_jsonschema_words_that_cannot_be_printed(instance):
     assert jsonschema_words(_violation({"required": ["phone"]}, instance)) is None
 
 
+class _Loud(str):
+    """A key whose own text is not what it is keyed by."""
+
+    def __str__(self) -> str:
+        return "LOUD"
+
+
 @pytest.mark.parametrize(
     ("path", "place"),
     [
         pytest.param([], "$", id="the-body"),
         pytest.param(["items", 0, "name"], "$.items[0].name", id="keys-and-indexes"),
+        pytest.param(["a_1", "Z9"], "$.a_1.Z9", id="digits-and-underscores-after-a-letter"),
         # A key that JSONPath reads in brackets only.
         pytest.param(["a b", "", "_x", "it's", "a\\b"], "$['a b']['']['_x']['it\\'s']['a\\\\b']", id="quoted-keys"),
+        pytest.param(["content-type"], "$['content-type']", id="hyphen"),
+        pytest.param(["0a", "1"], "$['0a']['1']", id="digit-first"),
+        pytest.param(["größe", "a.b"], "$['größe']['a.b']", id="not-ascii-and-a-dot"),
+        # jsonschema's own pattern ends in ``$``, which a final newline
+        # passes: it writes this one after a dot, the newline with it.
+        pytest.param(["A\n"], "$['A\n']", id="ends-in-a-newline"),
+        # The text a key is, not what a subclass's ``__str__`` makes of it.
+        pytest.param([_Loud("id"), _Loud("a b")], "$.id['a b']", id="str-subclass"),
         # A MessagePack map's binary key, as a failure's line shows bytes.
         pytest.param([b"raw", "id"], "$[0x726177].id", id="binary-key"),
         pytest.param([b"\x01" * 70, 0], f"$[0x{'01' * 64}... (70 bytes)][0]", id="long-binary-key"),
@@ -839,12 +855,46 @@ def test_place(path, place):
     assert _place(path) == place
 
 
-def test_place_of_text_keys_and_indexes_is_as_jsonschema_writes_it():
-    """`ValidationError.json_path`, which the place is not asked of: it
-    raises a TypeError for a key that is no text."""
-    schema = {"properties": {"items": {"items": {"properties": {"name": {"type": "string"}}}}}}
-    error = _violation(schema, {"items": [{"name": 5}]})
-    assert _place(error.absolute_path) == error.json_path == "$.items[0].name"
+def _json_path(path: list) -> str:
+    """How the installed jsonschema writes the place ``path`` leads to."""
+    schema: dict = {"type": "null"}
+    instance: object = 5
+    for step in reversed(path):
+        schema = {"items": schema} if isinstance(step, int) else {"properties": {step: schema}}
+        instance = [5] * step + [instance] if isinstance(step, int) else {step: instance}
+    return _violation(schema, instance).json_path
+
+
+# Since 4.24.1 jsonschema writes in brackets a key that is no plain name;
+# before, every key after a dot (``$.content-type``).
+_JSONSCHEMA_BRACKETS = _json_path(["a-b"]) == "$['a-b']"
+
+
+@pytest.mark.skipif(not _JSONSCHEMA_BRACKETS, reason="this jsonschema writes every key after a dot, which the place does for a plain name alone")
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param(["items", 0, "name"], id="keys-and-indexes"),
+        pytest.param(["a_1", "Z9", 2, 0], id="digits-and-underscores-after-a-letter"),
+        pytest.param(["content-type"], id="hyphen"),
+        pytest.param(["0a", "1"], id="digit-first"),
+        pytest.param(["_x", "a b", ""], id="underscore-first-space-and-empty"),
+        pytest.param(["it's", "a\\b", "\\'"], id="quote-and-backslash"),
+        pytest.param(["größe", "a.b", "a\nb"], id="not-ascii-dot-and-newline-inside"),
+    ],
+)
+def test_place_of_text_keys_and_indexes_is_as_jsonschema_writes_it(path):
+    """The form is JSONPath's, which `ValidationError.json_path` writes too
+    since jsonschema 4.24.1: the two agree on text keys and indexes there, but
+    for a plain name that ends in a newline (`test_place`). The place is not
+    asked of jsonschema all the same: its ``json_path`` raises a TypeError
+    for a key that is no text, and before 4.24.1 wrote every key after a dot,
+    so the place reads the same whatever jsonschema is installed."""
+    assert _place(path) == _json_path(path)
+
+
+def test_place_of_plain_names_is_as_every_jsonschema_writes_it():
+    assert _place(["items", 0, "name"]) == _json_path(["items", 0, "name"]) == "$.items[0].name"
 
 
 @pytest.mark.parametrize(

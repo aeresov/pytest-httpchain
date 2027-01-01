@@ -790,14 +790,32 @@ def _unequal(expression: str, expected: Any, actual: Any, view: BodyView) -> str
 _JMESPATH_TYPE_NAMES = frozenset(jmespath.functions.TYPES_MAP.values())
 
 # What jmespath calls the type of an argument, or of what a ``*_by()``
-# function's expression gave, that it has no name for: a MessagePack body's
-# binary, timestamp or extension value. It is no Python type's name, which
-# is what an element of an array argument is named by.
+# function's expression gave, that it has no name for. It knows a type by
+# the name of the value's class, so that is a MessagePack body's binary,
+# timestamp or extension value, and any value of a connection's message
+# whose class is a subclass of a JSON type's, an enum's member for one
+# (`_unread_class`). It is no Python type's name, which is what an element
+# of an array argument is named by.
 _JMESPATH_UNNAMED = "unknown"
 
 # The functions that sort or pick an array's elements by what an expression
 # reference gives for each one.
 _BY_FUNCTIONS = frozenset({"sort_by", "min_by", "max_by"})
+
+# The JSON types a class can be a subclass of.
+_SUBCLASSED = frozenset({"number", "string", "array", "object"})
+
+
+def _unread_class(value: Any) -> str:
+    """What a type error goes on with for a value that is of a JSON type and
+    that jmespath reads as of none, its class being a subclass of the type's,
+    under a name jmespath does not know: ``; JMESPath does not read the
+    class Code as a number``, which says what the adapter that returned it
+    can change. Nothing for any other value."""
+    kind, name = json_type(value), type(value).__name__
+    if kind not in _SUBCLASSED or name in jmespath.functions.TYPES_MAP:
+        return ""
+    return f"; JMESPath does not read the class {name} as {_A_TYPE[kind]}"
 
 
 def _evaluation_error(error: Exception, hides: bool = False) -> str:
@@ -822,7 +840,15 @@ def _evaluation_error(error: Exception, hides: bool = False) -> str:
     A type jmespath has no name for (`_JMESPATH_UNNAMED`) is an argument's,
     not an element's: ``abs() needs number, got "2023-11-14T22:13:20Z"
     (timestamp)``. Given by a ``*_by()`` function's expression it is ``a
-    value of another type``, the error holding nothing that says which.
+    value of a type JMESPath has no name for``, the error holding nothing
+    that says which.
+
+    A value of a connection's message may be of a JSON type and of a class
+    jmespath does not read as that type (`_unread_class`): the sentence goes
+    on to name the class, where it would else say ``abs() needs number, got
+    200 (number)`` and no more. Such an element is of no mixed types. Not for
+    the first element ``sort_by()`` holds, which is not what the expression
+    gave.
 
     ``hides`` says that something in the body is not to be shown. The value
     refused is then named by its type alone (``got a string``): it comes from
@@ -834,14 +860,18 @@ def _evaluation_error(error: Exception, hides: bool = False) -> str:
     value = error.current_value
     got = _A_TYPE[json_type(value)] if hides else f"{_shown(value)} ({json_type(value)})"
     unnamed = error.actual_type == _JMESPATH_UNNAMED
+    unread = _unread_class(value)
     if error.actual_type not in _JMESPATH_TYPE_NAMES and not unnamed:
         element_type = json_type(value)
-        mixed = " of mixed types" if f"array-{element_type}" in error.expected_types else ""
-        return f"{error.function_name}() needs {expected}, got an array{mixed} holding {got}"
+        mixed = " of mixed types" if f"array-{element_type}" in error.expected_types and not unread else ""
+        return f"{error.function_name}() needs {expected}, got an array{mixed} holding {got}{unread}"
     if error.function_name in _BY_FUNCTIONS and not {"array", "expref"} & set(error.expected_types):
-        gave = "a value of another type" if unnamed else error.actual_type
-        return f"{error.function_name}() needs its expression to give {expected} for every element, got {gave} for one"
-    return f"{error.function_name}() needs {expected}, got {got}"
+        # `sort_by()` refuses what its expression gave for the first element
+        # with both the types it takes, and holds the element.
+        holds_element = error.function_name == "sort_by" and len(error.expected_types) > 1
+        gave = f"got for one a value of a type JMESPath has no name for{'' if holds_element else unread}" if unnamed else f"got {error.actual_type} for one"
+        return f"{error.function_name}() needs its expression to give {expected} for every element, {gave}"
+    return f"{error.function_name}() needs {expected}, got {got}{unread}"
 
 
 def _cannot_evaluate(expression: str, against: str, error: Exception, hides: bool = False) -> str:

@@ -624,17 +624,20 @@ def _hidden_container(real: Any, copy: Any) -> bool:
     return isinstance(real, Mapping | list) and isinstance(copy, str) and copy == REDACTED
 
 
-# A key that JSONPath reads after a dot, as jsonschema's ``json_path`` has it.
+# A key that JSONPath reads after a dot: a plain name, all of it (matched
+# whole, so one that ends in a newline is none).
 _DOTTED_KEY = re.compile(r"[a-zA-Z][a-zA-Z0-9_]*")
 
 
 def _place(path: Iterable[Any]) -> str:
     """Where in a body a schema violation is, by the keys and indexes of
-    ``path`` that lead there, as jsonschema's ``json_path`` writes them:
-    ``$.items[0]['a key']``. Written here, for jsonschema's raises a
-    TypeError on a key that is no text, which a MessagePack map's binary key
-    is, and a connection's message may have others: each of those stands in
-    brackets as a failure's line writes a value (``$[0x726177].id``)."""
+    ``path`` that lead there, in JSONPath's form: ``$.items[0]['a key']``, a
+    key that is no plain name in brackets and quotes. Written here, the same
+    whatever jsonschema is installed: its own ``json_path`` writes this form
+    since 4.24.1 and every key after a dot before, and raises a TypeError on
+    a key that is no text, which a MessagePack map's binary key is, and a
+    connection's message may have others: each of those stands in brackets
+    as a failure's line writes a value (``$[0x726177].id``)."""
     steps = ["$"]
     for step in path:
         if not issubclass(type(step), str):

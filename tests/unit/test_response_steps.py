@@ -5,6 +5,7 @@ tests/integration/test_verify.py and test_save.py; this pins the failure
 messages and the edge cases a mock server cannot produce cheaply.
 """
 
+import collections
 import enum
 import functools
 import json
@@ -183,7 +184,7 @@ def test_contains_names_an_element_that_is_written_as_the_operand_is(value, oper
     written as the operand is, and is none, fails it: the line read
     ``expected contains X, got [X]``. It names the first such element, by
     its type and its place; no other, and none where the operand is found."""
-    response = _msgpack({"v": ["a", value, value], "plain": ["a", operand]})
+    response = _msgpack({"v": ["a", value, value], "plain": [value, operand]})
     shown_operand = json.dumps(operand)
     with pytest.raises(VerificationError) as excinfo:
         process_verify(Verify.model_validate({"jmespath": {"v": {"contains": operand}}}), response)
@@ -192,7 +193,7 @@ def test_contains_names_an_element_that_is_written_as_the_operand_is(value, oper
         process_verify(Verify.model_validate({"jmespath": {"v": {"contains": "b"}, "plain": {"not_contains": operand}}}), response)
     assert str(excinfo.value).splitlines()[1:] == [
         f'  1. JMESPath \'v\' doesn\'t match: expected contains "b", got ["a", {held}, {held}]',
-        f"  2. JMESPath 'plain' doesn't match: expected not_contains {shown_operand}, got [\"a\", {shown_operand}]",
+        f"  2. JMESPath 'plain' doesn't match: expected not_contains {shown_operand}, got [{held}, {shown_operand}]",
     ]
 
 
@@ -278,6 +279,11 @@ def test_msgpack_value_that_json_has_no_form_for_is_named_where_the_body_hides_o
         assert str(excinfo.value) == f"JMESPath {expression!r} cannot be evaluated against the response body: abs() needs number, got {got}"
 
 
+# What a ``*_by()`` function's expression gave for an element, of a type
+# jmespath calls ``unknown``.
+_NO_NAME_FOR_ONE = "got for one a value of a type JMESPath has no name for"
+
+
 @pytest.mark.parametrize(
     ("expression", "reason"),
     [
@@ -286,9 +292,9 @@ def test_msgpack_value_that_json_has_no_form_for_is_named_where_the_body_hides_o
         pytest.param("max(mixed)", 'max() needs array-number or array-string, got an array holding "1970-01-01T00:00:01Z" (timestamp)', id="later-element"),
         # What a *_by() expression gave: the error holds that, or the first
         # element itself, so its type is not said.
-        pytest.param("max_by(events, &at)", "max_by() needs its expression to give number or string for every element, got a value of another type for one", id="by-key"),
-        pytest.param("sort_by(events, &at)", "sort_by() needs its expression to give string or number for every element, got a value of another type for one", id="by-first-key"),
-        pytest.param("sort_by(unlike, &k)", "sort_by() needs its expression to give number for every element, got a value of another type for one", id="by-key-unlike-first"),
+        pytest.param("max_by(events, &at)", f"max_by() needs its expression to give number or string for every element, {_NO_NAME_FOR_ONE}", id="by-key"),
+        pytest.param("sort_by(events, &at)", f"sort_by() needs its expression to give string or number for every element, {_NO_NAME_FOR_ONE}", id="by-first-key"),
+        pytest.param("sort_by(unlike, &k)", f"sort_by() needs its expression to give number for every element, {_NO_NAME_FOR_ONE}", id="by-key-unlike-first"),
     ],
 )
 def test_evaluation_error_over_msgpack_values_that_json_has_no_form_for(expression, reason):
@@ -2807,6 +2813,79 @@ class TestMessageSubject:
             '  2. JMESPath \'kinds\' doesn\'t match: expected not_contains "pong", got ["pong"]',
             '  3. JMESPath \'topic\' doesn\'t match: expected "sensors/2", got "sensors/1"',
         ]
+
+    @pytest.mark.parametrize(
+        ("expression", "reason"),
+        [
+            pytest.param("abs(status)", "abs() needs number, got 200 (number); JMESPath does not read the class _Code as a number", id="argument"),
+            pytest.param("length(kind)", 'length() needs string or array or object, got "pong" (string); JMESPath does not read the class _Kind as a string', id="str-enum"),
+            pytest.param(
+                "starts_with(topic, 'sensors/')", 'starts_with() needs string, got "sensors/1" (string); JMESPath does not read the class _Topic as a string', id="str-subclass"
+            ),
+            pytest.param("keys(tags)", 'keys() needs object, got {"a": [1]} (object); JMESPath does not read the class defaultdict as an object', id="dict-subclass"),
+            pytest.param("length(items)", "length() needs string or array or object, got [1, 2] (array); JMESPath does not read the class _Items as an array", id="list-subclass"),
+            # jmespath knows an OrderedDict by its name, and reads it as an object.
+            pytest.param("abs(ordered)", 'abs() needs number, got {"a": 1} (object)', id="class-jmespath-knows"),
+            # Of a type the function takes none of: both are said.
+            pytest.param("abs(kind)", 'abs() needs number, got "pong" (string); JMESPath does not read the class _Kind as a string', id="of-another-type-too"),
+            # An element of an array argument, which is of no mixed types.
+            pytest.param("sum(codes)", "sum() needs array-number, got an array holding 200 (number); JMESPath does not read the class _Code as a number", id="element"),
+            pytest.param(
+                "max(mixed)", "max() needs array-number or array-string, got an array holding 200 (number); JMESPath does not read the class _Code as a number", id="later-element"
+            ),
+            # What a *_by() expression gave; `sort_by()` holds the first
+            # element in its place, which says nothing of what that gave.
+            pytest.param(
+                "max_by(rows, &k).k",
+                f"max_by() needs its expression to give number or string for every element, {_NO_NAME_FOR_ONE}; JMESPath does not read the class _Code as a number",
+                id="by-key",
+            ),
+            pytest.param(
+                "sort_by(unlike, &k)",
+                f"sort_by() needs its expression to give number for every element, {_NO_NAME_FOR_ONE}; JMESPath does not read the class _Code as a number",
+                id="by-key-unlike-first",
+            ),
+            pytest.param("sort_by(rows, &k)", f"sort_by() needs its expression to give string or number for every element, {_NO_NAME_FOR_ONE}", id="by-first-key"),
+            pytest.param(
+                "sort_by(tagged, &k)", f"sort_by() needs its expression to give string or number for every element, {_NO_NAME_FOR_ONE}", id="by-first-key-of-a-dict-subclass"
+            ),
+        ],
+    )
+    def test_function_given_a_subclass_of_a_json_type_says_jmespath_does_not_read_it(self, expression, reason):
+        """jmespath knows a value's type by the name of its class, so it takes
+        an enum's member, or a library's own text type, for a value of no
+        type: the sentence said ``abs() needs number, got 200 (number)``, and
+        ``an array of mixed types`` of one that holds numbers alone. It names
+        the class, which is what the adapter can change."""
+
+        class _Items(list): ...
+
+        message = {
+            "status": _Code.OK,
+            "kind": _Kind.PONG,
+            "topic": _Topic("sensors/1"),
+            "tags": collections.defaultdict(list, a=[1]),
+            "items": _Items([1, 2]),
+            "codes": [_Code.OK],
+            "mixed": [1, _Code.OK],
+            "rows": [{"k": _Code.OK}, {"k": _Code.OK}],
+            "unlike": [{"k": 1}, {"k": _Code.OK}],
+            "tagged": [collections.defaultdict(list, k=_Code.OK)],
+            "ordered": collections.OrderedDict(a=1),
+        }
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"jmespath": {expression: 1}}), MessageSubject(message))
+        assert str(failure.value) == f"JMESPath {expression!r} cannot be evaluated against the message: {reason}"
+
+    def test_function_given_a_subclass_names_its_class_where_the_message_hides_something(self):
+        """The value by its type alone, as any value is there, and the class."""
+        subject = MessageSubject({"status": _Code.OK, "token": "s3cret"})
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"jmespath": {"abs(status)": 1}}), subject)
+        assert (
+            str(failure.value)
+            == "JMESPath 'abs(status)' cannot be evaluated against the message: abs() needs number, got a number; JMESPath does not read the class _Code as a number"
+        )
 
     def test_value_whose_own_length_raises_fails_the_check(self):
         """Whether a value is empty, and so shown whatever its name, is asked
