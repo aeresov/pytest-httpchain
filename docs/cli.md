@@ -120,6 +120,20 @@ pytest takes it. `--syspath` is for a directory the setting does not name
 would refuse stops the command with an `error:` line before anything is
 checked, as it stops pytest.
 
+Where one command names the files of two projects, each file is checked against
+its own project's modules, also where both projects have a module of the same
+name. The files that import from the same directories are checked together, and
+before the next ones, every module imported so far is forgotten but those of the
+standard library and of installed packages (below a `site-packages` or
+`dist-packages` directory). So a module that both projects import, from a
+directory both list or through an editable install, is imported once for each,
+and its import-time code runs again in the same process: where it may run only
+once (it registers a metric, say), the second project's file gets a finding it
+does not get alone, `HTTPCHAIN022`, or `HTTPCHAIN046` for an adapter. And an
+installed package stays imported, so a project whose own module has the name of
+an installed package that an earlier project's code imported is checked against
+the package. Validate such projects with one command each.
+
 In the JSON payload, the top-level `valid` is the gate result — it matches the
 exit code and accounts for `--strict` — while each file's own `result.valid` is
 pure validity. The sibling `strict` key tells the two apart. `files` holds an
