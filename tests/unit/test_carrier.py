@@ -76,6 +76,7 @@ from pytest_httpchain.stage_settings import NO_RETRY, rate_settings
 from pytest_httpchain.templates import TemplatesError, walk
 from pytest_httpchain.utils import process_substitutions
 from pytest_httpchain.warnings import ScenarioValidationWarning
+from tests.unit import response_steps_test_helpers
 from tests.unit.connections_test_helpers import peer, readers
 from tests.unit.models.helpers import make_stage
 
@@ -3948,6 +3949,16 @@ class TestStageAFailureStops:
             carrier.execute_stage(scenario.stages[1], {})
         assert skipped.value.msg == "Flow aborted: the earlier stage 'create' failed"
 
+    def test_a_later_instance_of_the_stage_that_failed_says_so(self):
+        """A parametrized stage's other instances are stopped by their own
+        stage: no earlier one failed."""
+        scenario = Scenario.model_validate({"stages": [{"name": name, "request": {"url": "http://t.test/"}} for name in ("create", "read")]})
+        carrier = _make_carrier_subclass(scenario=scenario)
+        carrier.abort(0)
+        with pytest.raises(pytest.skip.Exception) as skipped:
+            carrier.execute_stage(scenario.stages[0], {})
+        assert skipped.value.msg == "Flow aborted: an earlier instance of stage 'create' failed"
+
 
 class TestNullSaveTraced:
     """A stage that fails over a saved value which is null inside text says
@@ -4011,6 +4022,23 @@ class TestNullSaveTraced:
         cleared = {"name": "cleared", "request": {"url": "http://t.test/user"}, "response": [{"save": {"substitutions": [{"vars": {"user_id": None}}]}}]}
         assert self._failure(self.FIND, cleared, self.READ) == self.NULL
 
+    def test_a_null_the_same_stage_saved_another_way_is_not_traced(self):
+        """The null is read from the layer of a stage on record, for another
+        name's expression: the line would name a save.jmespath that never
+        saved this one."""
+        both = [{"save": {"jmespath": {"group_id": "group"}}}, {"save": {"substitutions": [{"vars": {"user_id": None}}]}}]
+        assert self._failure(self.FIND | {"response": both}, self.READ) == self.NULL
+
+    def test_the_record_ends_with_its_chain(self):
+        """It describes the chain's saves, and goes as they do
+        (`fresh_chain_state`): the next chain's are another param's."""
+        scenario = Scenario.model_validate({"stages": [self.FIND]})
+        with _answered(lambda request: httpx.Response(200, json={"id": 7}), scenario=scenario) as carrier:
+            carrier.execute_stage(scenario.stages[0], {})
+            assert [(saved.stage, saved.paths) for saved in carrier._null_saves] == [("find", {"user_id": "ident"})]
+            carrier._end_chain()
+        assert carrier._null_saves == ()
+
     def test_a_null_no_iteration_saved_is_not_traced(self):
         """A stage that tolerates every iteration failing commits the names
         it saves as null (`_merged_saves`): no expression found that."""
@@ -4029,6 +4057,27 @@ class TestNullSaveTraced:
             with pytest.raises(pytest.fail.Exception) as failed:
                 carrier.execute_stage(scenario.stages[1], {})
         assert failed.value.msg == self.NULL
+
+    @pytest.mark.parametrize("torn_down", [False, True], ids=["class-kept", "class-torn-down"])
+    def test_a_rerun_of_the_reading_stage_is_traced_too(self, torn_down):
+        """A rerun plugin's next attempt has the null the earlier stage saved
+        (`Carrier.restart_item`), and is told where it came from as the first
+        one was: the last attempt's failure is the one reported. pytest-retry
+        tears the class down between the attempts, which drops the chain's
+        state."""
+        scenario = Scenario.model_validate({"stages": [self.FIND, self.READ]})
+        failures = []
+        with _answered(lambda request: httpx.Response(200, json={"id": 7}), scenario=scenario) as carrier:
+            carrier.execute_stage(scenario.stages[0], {})
+            start = carrier.start_item()
+            for _ in range(2):
+                with pytest.raises(pytest.fail.Exception) as failed:
+                    carrier.execute_stage(scenario.stages[1], {})
+                failures.append(failed.value.msg)
+                if torn_down:
+                    carrier.teardown_class()
+                carrier.restart_item(start)
+        assert failures == [self.NULL + self.TRACED] * 2
 
     @pytest.mark.parametrize(
         ("response", "saves", "paths"),
@@ -4141,6 +4190,55 @@ class TestUnpickedStage:
         )
         assert ended.startswith("Failed: Parallel execution failed at iteration 1: ")
         assert "'gone'" in ended
+
+
+class TestCauseThatLoops:
+    """User code can raise an exception that is its own cause (``raise error
+    from error``), or two that cause each other. What reads a stage's failure
+    along its causes (`_null_name`, `_undefined_name`) reads each once: the
+    stage fails with the function's message, where the walk never ended and
+    the run hung."""
+
+    FUNCTIONS = pytest.mark.parametrize(
+        ("function", "said"),
+        [("raises_its_own_cause", "upstream said no"), ("raises_two_causing_each_other", "second")],
+        ids=["its-own-cause", "two-causing-each-other"],
+    )
+
+    @staticmethod
+    def _failure(carrier: type[Carrier], stage: Stage, fixtures: dict[str, Any]) -> str:
+        """What ``stage`` fails with. It runs on a thread of its own: a walk
+        that never ends then fails the test, and does not hang the suite."""
+        failed: list[str] = []
+
+        def run() -> None:
+            with pytest.raises(pytest.fail.Exception) as raised:
+                carrier.execute_stage(stage, fixtures)
+            failed.append(raised.value.msg or "")
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(30)
+        assert not thread.is_alive(), "the stage never ended"
+        return failed[0]
+
+    @FUNCTIONS
+    def test_a_response_function_s_failure_fails_the_stage(self, function, said):
+        """Every stage's failure is read for a null it may be about."""
+        name = f"tests.unit.response_steps_test_helpers:{function}"
+        stage = Stage.model_validate({"name": "check", "request": {"url": "http://t.test/"}, "response": [{"verify": {"user_functions": [name]}}]})
+        with _answered() as carrier:
+            assert self._failure(carrier, stage, {}) == f"Error calling user function '{name}': Error calling function '{name}': {said}"
+
+    @FUNCTIONS
+    def test_an_unpicked_stage_s_failure_before_it_sent_anything_fails_it(self, function, said):
+        """One that is read for a value never saved (`Carrier._never_saved`):
+        here a factory fixture's call in the URL failed."""
+        raises = getattr(response_steps_test_helpers, function)
+        delete = {"name": "delete", "always_run": True, "request": {"url": "http://t.test/{{ broken() }}"}}
+        scenario = Scenario.model_validate({"stages": [NEVER_SAVED, delete]})
+        with _answered(scenario=scenario, entry=StageEntry(added=True, skips_unsaved=True)) as carrier:
+            assert self._failure(carrier, scenario.stages[1], {"broken": lambda: raises(None)}) == f"RuntimeError in expression '{{{{ broken() }}}}': {said}"
 
 
 class TestConnectionStages:

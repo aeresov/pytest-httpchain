@@ -77,6 +77,20 @@ def test_skips_are_reported_in_their_scenario_file(pytester, run_scenario):
     assert skipped == [f"{path}:1: {reason}" for path in (other.with_name("test_inline.http.json"), other) for _ in range(2)]
 
 
+def test_a_parametrized_stage_stops_its_later_instances_in_its_own_name(run_scenario):
+    """The instances after the one that failed are stopped by their own
+    stage: no earlier one failed for them, as one did for the stage after."""
+    create = stage("create", "/{{ path }}", parametrize=[{"individual": {"path": ["bad", "ok", "headers"]}}])
+    result = run_scenario({"stages": [create, stage("read")]}, args=("-rs",))
+    result.assert_outcomes(failed=1, skipped=3)
+    result.stdout.fnmatch_lines(
+        [
+            "SKIPPED [[]2[]] test_inline.http.json:1: Flow aborted: an earlier instance of stage 'create' failed",
+            "SKIPPED [[]1[]] test_inline.http.json:1: Flow aborted: the earlier stage 'create' failed",
+        ]
+    )
+
+
 def test_always_run_template_error(run_scenario):
     """A broken always_run template fails the stage with a clear message."""
     result = run_scenario("marks/test_always_run_template_error.http.json")

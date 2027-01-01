@@ -136,22 +136,28 @@ def _same_sources(one: Mapping[str, object], other: Mapping[str, object]) -> boo
     return one.keys() == other.keys() and all(one[name] is other[name] for name in one)
 
 
+def _causes(outcome: BaseException | None) -> Generator[BaseException]:
+    """``outcome``, then what each was raised from in turn, every one once:
+    what user code raised may be its own cause (``raise error from error``),
+    or one of two that cause each other, and that chain has no end."""
+    seen: set[int] = set()
+    while outcome is not None and id(outcome) not in seen:
+        seen.add(id(outcome))
+        yield outcome
+        outcome = outcome.__cause__
+
+
 def _undefined_name(outcome: BaseException) -> str | None:
     """The name a stage's failure says is not defined, if that is why it
     failed, and all that did: a context manager may have failed on exit too."""
-    cause: BaseException | None = outcome
-    while cause is not None and not isinstance(cause, UndefinedNameError | _IterationExitError):
-        cause = cause.__cause__
+    cause = next((cause for cause in _causes(outcome) if isinstance(cause, UndefinedNameError | _IterationExitError)), None)
     return cause.name if isinstance(cause, UndefinedNameError) else None
 
 
 def _null_name(outcome: BaseException | None) -> NullNameError | None:
     """The name a stage's failure says is null inside text, if that is why it
     failed, with the layer of its context that held it."""
-    cause = outcome
-    while cause is not None and not isinstance(cause, NullNameError):
-        cause = cause.__cause__
-    return cause
+    return next((cause for cause in _causes(outcome) if isinstance(cause, NullNameError)), None)
 
 
 # Makes _ensure_initialized's check-then-act atomic under thread-based runners.
@@ -710,6 +716,7 @@ class ItemStart:
     client_kwargs: dict[str, Any] | None
     client_config: ClientConfig | None
     global_context: ChainMap[str, Any]
+    null_saves: tuple[_NullSaves, ...]
     passed: frozenset[int]
     cookies: httpx.Cookies | None
     connections_opened: frozenset[str]
@@ -1144,6 +1151,7 @@ class Carrier:
             client_kwargs=cls._client_kwargs,
             client_config=cls._client_config,
             global_context=cls.global_context,
+            null_saves=cls._null_saves,
             passed=cls._passed,
             cookies=httpx.Cookies(cls.client.cookies) if cls.client is not None else cls._waiting_cookies,
             connections_opened=cls.connections.opened(),
@@ -1157,10 +1165,11 @@ class Carrier:
 
         What the failed attempt left is undone. On its abort, or the failed
         initialization, the next one would skip, which a rerun plugin takes for
-        the item's final outcome: the failure would be lost. The saves and the
-        client's cookies are those of the stages before it: an attempt that
-        failed after its stage had passed (a fixture's teardown, a strict
-        xfail) has committed its own. An earlier item's abort stands.
+        the item's final outcome: the failure would be lost. The saves, with
+        where their nulls came from (`_NullSaves`), and the client's cookies
+        are those of the stages before it: an attempt that failed after its
+        stage had passed (a fixture's teardown, a strict xfail) has committed
+        its own. An earlier item's abort stands.
 
         The class may have been torn down in between: always by pytest-retry,
         by flaky after the scenario's last item, and by pytest-rerunfailures
@@ -1178,9 +1187,9 @@ class Carrier:
             cls._initialized, cls._parts = True, start.parts
             if not cls._client_reads:
                 cls._client_kwargs, cls._client_config = start.client_kwargs, start.client_config
-            cls.global_context = start.global_context
+            cls.global_context, cls._null_saves = start.global_context, start.null_saves
         else:
-            cls.global_context = base_global_context(cls.global_context.maps[-1])
+            cls.global_context, cls._null_saves = base_global_context(cls.global_context.maps[-1]), ()
         if cls.client is not None:
             cls.client.cookies = start.cookies or httpx.Cookies()
         else:
@@ -1199,8 +1208,8 @@ class Carrier:
             cls.stopped_by = (stage, cls.entry.added)
 
     @classmethod
-    def _stop_stage(cls, detail: str = "") -> NoReturn:
-        """End a stage that the failed initialization, or else the chain's
+    def _stop_stage(cls, stage: Stage, detail: str = "") -> NoReturn:
+        """End ``stage``, which the failed initialization, or else the chain's
         abort, stops before it does anything: skipped, or failed when it was
         picked (`StageEntry.fails_if_stopped`). After an abort the reason
         names the stage whose failure it was, either way. ``detail`` ends the
@@ -1210,7 +1219,12 @@ class Carrier:
             # A report lists the skips apart from the failures, and the stage
             # is what matches one to the other. None is on record only where
             # the flag was set without `abort`.
-            failed = f": the earlier stage '{cls.scenario.stages[cls.stopped_by[0]].name}' failed" if cls.scenario is not None and cls.stopped_by is not None else ""
+            failed = ""
+            if cls.scenario is not None and cls.stopped_by is not None:
+                # A parametrized stage stops its own later instances: no
+                # earlier stage failed then.
+                stopped_by = cls.scenario.stages[cls.stopped_by[0]]
+                failed = f": {'an earlier instance of stage' if stopped_by is stage else 'the earlier stage'} '{stopped_by.name}' failed"
             pytest.skip(reason=f"Scenario {initialization}" if initialization else f"Flow aborted{failed}{detail}")
         if initialization:
             pytest.fail(reason=f"Not run: the scenario's {initialization}", pytrace=False)
@@ -1228,13 +1242,13 @@ class Carrier:
                 pytest.skip(reason="always_run is false, and stages before this one are not in the run")
             return
         if not cls._resolve_always_run(stage, stage_fixtures):
-            cls._stop_stage()
+            cls._stop_stage(stage)
         # An always_run stage after a failure can still use an open
         # connection (a farewell message), but never connects. One its
         # own failed attempt lost, before a rerun plugin ran it again, is
         # no reason to skip: the failure would be lost with it.
         if stage.connection is not None and not cls.connections.is_open(name := stage.connection.name) and name not in cls._connections_lost:
-            cls._stop_stage(f", and connection '{name}' is not open")
+            cls._stop_stage(stage, f", and connection '{name}' is not open")
 
     @classmethod
     def _ensure_initialized(cls, stage_fixtures: Mapping[str, Any] | None = None) -> None:
@@ -1521,7 +1535,7 @@ class Carrier:
         # Ahead of the always_run machinery: a failed initialization leaves no
         # context and no client, so no stage runs.
         if cls._init_failed is not None:
-            cls._stop_stage()
+            cls._stop_stage(stage)
 
         outcome: BaseException | None = None
         saves: dict[str, Any] | None = None

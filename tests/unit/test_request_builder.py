@@ -292,12 +292,24 @@ def test_method_read_without_its_parentheses_is_refused_by_name(where, what):
         build_request_kwargs(request, client=client)
 
 
+@pytest.mark.parametrize(
+    ("value", "sent_as"),
+    [
+        # What `str()` renders as the value itself: a fixture's UUID or Decimal.
+        pytest.param([uuid.UUID(int=1), decimal.Decimal("1.50")], b"filter=00000000-0000-0000-0000-000000000001&filter=1.50", id="scalar-like-objects"),
+        # The empty value, as documented, alone and among a list's items.
+        pytest.param(None, b"filter=", id="null"),
+        pytest.param([None, "a"], b"filter=&filter=a", id="null-in-a-list"),
+        # A fixture's pair: each under the one name, as a list's items are.
+        pytest.param((1, 2), b"filter=1&filter=2", id="tuple"),
+    ],
+)
 @pytest.mark.parametrize("where", ["params", "client.params", "form"])
-def test_scalar_like_object_is_sent_as_its_text(where):
-    """What `str()` renders as the value itself stays: a fixture's UUID or
-    Decimal, as a list's items too."""
-    sent = _sent(*_with_value(where, [uuid.UUID(int=1), decimal.Decimal("1.50")]))
-    assert (sent.content if where == "form" else sent.url.query) == b"filter=00000000-0000-0000-0000-000000000001&filter=1.50"
+def test_value_with_a_text_form_is_sent(where, value, sent_as):
+    """The refusal of what has none (`_require_scalars`) takes nothing that
+    httpx sent correctly."""
+    sent = _sent(*_with_value(where, value))
+    assert (sent.content if where == "form" else sent.url.query) == sent_as
 
 
 def _redirect_to_end(request: httpx.Request) -> httpx.Response:
