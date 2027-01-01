@@ -92,8 +92,11 @@ def number_direct_params(items: Iterable[pytest.Item], split_by: frozenset[str],
     order of the parameter sets, whatever multiplies them. A value is told by
     the object, which pytest hands every call of one set. Another stage's
     need not be the same one, nor equal to it, as a ``pytest_generate_tests``
-    hook may build its values for each test. A value listed twice is then one
-    set.
+    hook may build its values for each test. One object listed twice is then
+    one set, where two equal objects are two; and which of the equal values
+    written twice are one object is the interpreter's. In CPython: a
+    one-character string or a small number in a mark, and any constant a
+    hook's function writes twice.
     """
     calls = [(item, callspec) for item in items if (callspec := getattr(item, "callspec", None)) is not None]
     if all(split_by.issuperset(callspec.params) for _, callspec in calls):

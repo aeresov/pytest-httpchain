@@ -177,7 +177,7 @@ class TestDirectParamsNumbered:
         create, read = (_stage_items(_Scenario, stage, ("tenant", "class", [same, same], True)) for stage in (0, 1))
         assert self._numbered(create, read) == [{"tenant": number} for number in (0, 1, 0, 1)]
 
-    def test_a_value_listed_twice_is_one_set_where_a_stage_has_another_parameter(self):
+    def test_one_object_listed_twice_is_one_set_where_a_stage_has_another_parameter(self):
         """Nothing tells its second set from the first one's next call."""
 
         class _Scenario(Carrier):
@@ -187,6 +187,20 @@ class TestDirectParamsNumbered:
         create = _stage_items(_Scenario, 0, self.SIZE, ("tenant", "class", [same, same], True))
         read = _stage_items(_Scenario, 1, ("tenant", "class", [same, same], True))
         assert self._numbered(create, read) == [{"tenant": 0}] * 6
+
+    def test_two_equal_objects_are_two_sets(self):
+        """A value is told by the object, not by what it equals or how it is
+        written: two sets whose values are equal are two runs of the
+        scenario, as they are where no stage has another parameter. Told by
+        equality, or by their text, they were one chain."""
+
+        class _Scenario(Carrier):
+            pass
+
+        first, second = {"name": "t"}, {"name": "t"}
+        create = _stage_items(_Scenario, 0, self.SIZE, ("tenant", "class", [first, second], True))
+        read = _stage_items(_Scenario, 1, ("tenant", "class", [first, second], True))
+        assert self._numbered(create, read) == [{"tenant": number} for number in (0, 1, 0, 1, 0, 1)]
 
     def test_a_stage_with_parameters_of_its_own_alone_is_not_looked_into(self):
         """Most parametrized stages: who gives each name its values is read
