@@ -6,7 +6,8 @@ file, and a parallel stage's stats) to test reports, credentials redacted.
 
 `plugin` loads this module in a run that has scenarios (`start`), and
 each ``pytest_*`` function here is called by the hook of that name there: pytest
-itself never registers it.
+itself never registers it. The one hook that is registered from here is
+`_CallPositions`'s.
 """
 
 import functools
@@ -127,11 +128,6 @@ _SCENARIO_CHAIN_ARGS: pytest.StashKey[dict[type[Carrier], frozenset[str]]] = pyt
 # data flow from.
 _SCENARIO_DATA: pytest.StashKey[dict[str, Any]] = pytest.StashKey()
 
-# Where each call of a scenario's stages stands in its ``parametrize`` calls
-# (`chains.call_positions`), on its class node from the stages'
-# ``pytest_generate_tests`` until the class has its items.
-_CALL_POSITIONS: pytest.StashKey[list[tuple[object, dict[str, int]]]] = pytest.StashKey()
-
 
 def _reject_ids_splitting_loadscope(items: list[pytest.Item]) -> None:
     """Fail collection when a ``::`` in a stage's test id would make
@@ -198,6 +194,31 @@ def _place_in_scenario_file(item: pytest.Item) -> None:
     item.warn = warn
 
 
+class _CallPositions:
+    """A plugin that reads where each call of a scenario's stages stands in
+    its ``parametrize`` calls (`chains.call_positions`): once every plugin's
+    ``pytest_generate_tests`` hook has made the calls, and before pytest
+    numbers anew the values given in place of a fixture, which it does as soon
+    as the hooks return.
+
+    `JsonClass` has it registered while pytest makes the scenario's items, and
+    no longer. Registered last, it is the outermost of the wrappers, and reads
+    what a conftest's gives a stage after its own ``yield``. And a Python
+    test's hooks are called without it: a wrapper they are called in is in the
+    traceback of their errors, where ``--tb=native`` shows it, hidden or not.
+    """
+
+    def __init__(self) -> None:
+        self.recorded: list[tuple[object, dict[str, int]]] = []
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_generate_tests(self, metafunc: pytest.Metafunc) -> Generator[None, Any, Any]:
+        __tracebackhide__ = True  # It is no call on the way to another hook's error.
+        result = yield
+        self.recorded += call_positions(metafunc)
+        return result
+
+
 class JsonClass(pytest.Class):
     """Collector for a scenario's generated test class.
 
@@ -212,19 +233,23 @@ class JsonClass(pytest.Class):
     pytest first asks for it, and which parameter set it has, which pytest's
     own index does not say of a value given in place of a fixture
     (`number_direct_params`): where its call stood in each ``parametrize``
-    call when the stage's ``pytest_generate_tests`` hooks had run, which
-    `pytest_generate_tests` recorded on this node, and which is dropped here.
+    call when the stage's ``pytest_generate_tests`` hooks had run
+    (`_CallPositions`).
     """
 
     @override
     def collect(self) -> Iterable[pytest.Item | pytest.Collector]:
-        collected = list(super().collect())
+        positions = _CallPositions()
+        self.config.pluginmanager.register(positions)
+        try:
+            collected = list(super().collect())
+        finally:
+            self.config.pluginmanager.unregister(positions)
         items = [node for node in collected if isinstance(node, pytest.Item)]
         for item in items:
             _place_in_scenario_file(item)
-        number_direct_params(items, self.stash.get(_CALL_POSITIONS, ()))
-        if _CALL_POSITIONS in self.stash:
-            del self.stash[_CALL_POSITIONS]
+        number_direct_params(items, positions.recorded)
+        positions.recorded.clear()  # pytest keeps every plugin that was ever registered.
         if _dist_mode(self.config) == "loadscope":
             _reject_ids_splitting_loadscope(items)
         split_by = chain_args(items)
@@ -350,20 +375,6 @@ def collect_scenario(module: pytest.Module) -> Iterator[JsonClass]:
         json_class.add_marker(marker)
 
     yield json_class
-
-
-def pytest_generate_tests(metafunc: pytest.Metafunc) -> Generator[None, Any, Any]:
-    """Record where each call of a scenario's stage stands in its
-    ``parametrize`` calls, for `JsonClass` to give its items: once every
-    plugin's hook has made the calls, and before pytest numbers anew the
-    values given in place of a fixture, which it does as soon as the hooks
-    return. Of a Python test's, nothing is read."""
-    __tracebackhide__ = True  # As `plugin`'s: neither is a call on the way to another hook's error.
-    result = yield
-    collector = metafunc.definition.parent
-    if isinstance(collector, JsonClass):
-        collector.stash.setdefault(_CALL_POSITIONS, []).extend(call_positions(metafunc))
-    return result
 
 
 def pytest_itemcollected(item: pytest.Item) -> None:

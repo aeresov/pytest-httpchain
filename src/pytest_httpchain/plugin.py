@@ -8,7 +8,9 @@ take twice as long to import as pytest does, and pytest imports this one in
 every run of an environment that has the plugin. So they are loaded in a run
 that has scenarios (`pytest_load_initial_conftests`), and nothing at the top
 here takes long. The hooks themselves are all here, and registered as pytest
-starts: pluggy calls them in an order that hangs on when each was.
+starts: pluggy calls them in an order that hangs on when each was. All but one,
+which for that reason is registered as a scenario's items are made
+(`scenario_hooks.JsonClass`).
 """
 
 import contextlib
@@ -191,19 +193,6 @@ def pytest_collect_file(file_path: Path, parent: pytest.Collector) -> pytest.Col
     if file_match := scenario_file_pattern(suffix).fullmatch(file_path.name):
         return JsonModule.from_parent(parent, path=file_path, name=file_match["name"])
     return None
-
-
-# A wrapper, and tryfirst: what it reads of a scenario's stage is there once the
-# other plugins' hooks have returned, a conftest's too, and a wrapper's unless
-# that one is tryfirst as well and registered later. Until they have it does
-# nothing, so it is none of the functions pytest prints above an error of
-# theirs, in a run that has scenarios or not.
-@pytest.hookimpl(wrapper=True, tryfirst=True)
-def pytest_generate_tests(metafunc: pytest.Metafunc) -> Any:
-    __tracebackhide__ = True
-    if (hooks := _scenario_hooks(metafunc.config)) is None:
-        return (yield)
-    return (yield from hooks.pytest_generate_tests(metafunc))
 
 
 def pytest_itemcollected(item: pytest.Item) -> None:

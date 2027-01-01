@@ -106,12 +106,11 @@ def number_direct_params(items: Iterable[pytest.Item], recorded: Iterable[tuple[
     position for an index.
 
     An item is given those of its callspec, the object the hooks made. Where
-    that is not among the recorded, pytest's index is all there is, and an
-    item parametrized above function scope is refused, by the name the calls
-    are read under, as one is without its scopes (`param_scopes`): a pytest
-    that keeps them elsewhere, or a call made after they were read, by a
-    wrapper around every ``pytest_generate_tests`` once the others have
-    returned. Nothing hangs on where a function-scoped value stands.
+    that is not among the recorded, as with a pytest that keeps the calls
+    elsewhere, pytest's index is all there is, and an item parametrized above
+    function scope is refused, by the name the calls are read under, as one is
+    without its scopes (`param_scopes`). Nothing hangs on where a
+    function-scoped value stands.
     """
     positions = {id(callspec): of_call for callspec, of_call in recorded}
     for item in items:

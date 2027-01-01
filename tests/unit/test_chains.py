@@ -237,12 +237,11 @@ class TestDirectParamsNumbered:
 
     def test_a_call_that_was_not_recorded_is_refused_by_name(self):
         """An item parametrized above function scope whose call was not among
-        those read: with a pytest that keeps a test's calls elsewhere, none
-        is, and a wrapper around ``pytest_generate_tests`` can make one once
-        the others have run. pytest's index is all there is for it then,
-        which is no parameter set's where a stage has a parameter of its
-        own, so the scenario's collection fails with what was read, as it
-        does without the param scopes."""
+        those read, as none is with a pytest that keeps a test's calls
+        elsewhere. pytest's index is all there is for it then, which is no
+        parameter set's where a stage has a parameter of its own, so the
+        scenario's collection fails with what was read, as it does without
+        the param scopes."""
 
         class _Scenario(Carrier):
             pass

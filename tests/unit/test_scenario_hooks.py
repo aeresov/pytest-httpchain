@@ -20,10 +20,10 @@ from pytest_httpchain.models import Scenario
 from pytest_httpchain.parallel_stats import ParallelStats, parallel_stats
 from pytest_httpchain.plugin import _start_scenario_hooks
 from pytest_httpchain.scenario_hooks import (
-    _CALL_POSITIONS,
     _CALLERS,
     _CONNECTION_CLEANUP_INTERRUPT,
     _LAST_ITEM,
+    _CallPositions,
     _dist_mode,
     _earlier_hops,
     _fixture_scopes,
@@ -35,7 +35,6 @@ from pytest_httpchain.scenario_hooks import (
     _shown_exchange_suffix,
     abort_reported,
     pytest_collection_modifyitems,
-    pytest_generate_tests,
     pytest_runtest_makereport,
     pytest_runtest_setup,
     pytest_runtest_teardown,
@@ -152,12 +151,18 @@ class TestCallsNumberedByPosition:
 
     def test_each_item_gets_the_positions_of_its_call(self, pytester):
         """Through a real collection: the two runs of a value listed twice
-        are two chains, each in stage order, and what the hook recorded is
-        dropped once the class has its items."""
+        are two chains, each in stage order. What was read of the calls is
+        dropped once the class has its items, as pytest keeps the plugin
+        that read it."""
         pytester.path.joinpath("test_orders.http.json").write_text(json.dumps(_regions("['e', 'e']")))
         items: list[Any] = []
+        readers: list[_CallPositions] = []
 
         class Collected:
+            def pytest_plugin_registered(self, plugin):
+                if isinstance(plugin, _CallPositions):
+                    readers.append(plugin)
+
             @pytest.hookimpl(trylast=True)
             def pytest_collection_finish(self, session):
                 items.extend(session.items)
@@ -168,29 +173,39 @@ class TestCallsNumberedByPosition:
         assert [high_scoped_params(item) for item in items] == [{"region": number} for number in (0, 1) for _ in one_run]
         assert [item.stash[CHAIN_KEY] for item in items] == [(("region", number),) for number in (0, 1) for _ in one_run]
         assert [item.callspec.indices["region"] for item in items if "create" in item.name] == [0, 2, 1, 3], "pytest's own: its number among the stage's calls"
-        cls = items[0].getparent(pytest.Class)
-        assert cls is not None
-        assert _CALL_POSITIONS not in cls.stash
+        assert [reader.recorded for reader in readers] == [[]]
 
-    @staticmethod
-    def _ran(metafunc: Any) -> Any:
-        """What the hook returns, every other one having run."""
-        hook = pytest_generate_tests(metafunc)
-        next(hook)
-        with pytest.raises(StopIteration) as done:
-            hook.send("the hooks' result")
-        return done.value.value
+    @pytest.mark.parametrize("fails", [False, True], ids=["collected", "a-hook-fails"])
+    def test_a_scenario_s_calls_alone_are_read(self, pytester, monkeypatch, fails):
+        """The plugin's hook is registered for as long as pytest makes a
+        scenario's items, whether it can or another hook fails: a Python
+        test's calls, before the scenario or after it, are made without."""
+        read = []
+        monkeypatch.setattr(scenario_hooks, "call_positions", lambda metafunc: read.append(metafunc.definition.nodeid) or call_positions(metafunc))
+        made: dict[str, int] = {}
 
-    def test_the_calls_of_a_scenario_s_stage_are_recorded_on_its_class(self, pytester):
-        """As they are when every plugin's hook has run, a copy: pytest
-        changes them in place afterwards."""
+        class Hooks:
+            def pytest_generate_tests(self, metafunc):
+                hooks = metafunc.config.hook.pytest_generate_tests.get_hookimpls()
+                made[metafunc.definition.nodeid] = sum(isinstance(hook.plugin, _CallPositions) for hook in hooks)
+                if fails and "login" in metafunc.definition.name:
+                    raise RuntimeError("no values")
+
+        pytester.makepyfile(test_a="def test_before(): pass", test_z="def test_after(): pass")
         pytester.path.joinpath("test_orders.http.json").write_text(json.dumps(_regions("['eu', 'us']")))
-        items, _ = pytester.inline_genitems()
-        cls = items[0].getparent(pytest.Class)
-        call = SimpleNamespace(indices={"region": 1, "size": 0})
-        assert self._ran(SimpleNamespace(definition=SimpleNamespace(parent=cls), _calls=[call])) == "the hooks' result"
-        call.indices["region"] = 2
-        assert cls.stash[_CALL_POSITIONS] == [(call, {"region": 1, "size": 0})]
+        pytester.inline_run("--collect-only", plugins=[Hooks()])
+        stages = [f"test_orders.http.json::orders::test {stage}" for stage in ("0 - login", "1 - create", "2 - read")]
+        assert made == {"test_a.py::test_before": 0, **dict.fromkeys(stages[:1] if fails else stages, 1), "test_z.py::test_after": 0}
+        assert read == ([] if fails else stages)
+
+    def test_the_reader_is_not_in_the_report_of_another_hook_s_error(self, pytester):
+        """For a stage, whose calls it reads, pytest prints every function
+        between the scenario's class and the hook that failed."""
+        pytester.makeconftest("def pytest_generate_tests(metafunc):\n    raise RuntimeError('no values')\n")
+        pytester.path.joinpath("test_orders.http.json").write_text(json.dumps(_regions("['eu', 'us']")))
+        result = pytester.runpytest("--tb=short")
+        result.stdout.fnmatch_lines(["*ERROR collecting test_orders.http.json*", "conftest.py:2: in pytest_generate_tests", "E   RuntimeError: no values"])
+        result.stdout.no_fnmatch_line("*scenario_hooks.py:*: in pytest_generate_tests")
 
     REFUSED = (
         "*ERROR collecting test_orders.http.json*",
@@ -213,61 +228,39 @@ class TestCallsNumberedByPosition:
         result.assert_outcomes(errors=1)
 
     @pytest.mark.parametrize(
-        ("hookimpl", "scope", "collected"),
+        "hookimpl", ["wrapper=True", "wrapper=True, tryfirst=True", "hookwrapper=True, tryfirst=True"], ids=["wrapper", "tryfirst-wrapper", "tryfirst-old-style-wrapper"]
+    )
+    @pytest.mark.parametrize(
+        ("scope", "collected"),
         [
-            # Inside the plugin's hook, which is tryfirst: its calls are read, and each region is a run.
-            pytest.param(
-                "wrapper=True",
-                "class",
-                ["login[eu]", "create[s-eu]", "create[l-eu]", "read[eu]", "login[us]", "create[s-us]", "create[l-us]", "read[us]"],
-                id="inside-the-plugin-s",
-            ),
-            # Around it: they split the scenario into runs, and none was read.
-            pytest.param("wrapper=True, tryfirst=True", "class", None, id="around-it-for-the-class"),
-            # Around it, repeating each stage in place as its own ``parametrize`` does: nothing hangs on them.
-            pytest.param(
-                "wrapper=True, tryfirst=True",
-                "function",
-                ["login[eu]", "login[us]", "create[s-eu]", "create[s-us]", "create[l-eu]", "create[l-us]", "read[eu]", "read[us]"],
-                id="around-it-for-the-function",
-            ),
+            # They split the scenario into runs.
+            ("class", ["login[eu]", "create[s-eu]", "create[l-eu]", "read[eu]", "login[us]", "create[s-us]", "create[l-us]", "read[us]"]),
+            # They repeat each stage in place, as its own ``parametrize`` does.
+            ("function", ["login[eu]", "login[us]", "create[s-eu]", "create[s-us]", "create[l-eu]", "create[l-us]", "read[eu]", "read[us]"]),
         ],
+        ids=["for-the-class", "for-the-function"],
     )
     def test_a_call_made_once_the_other_hooks_have_returned(self, pytester, hookimpl, scope, collected):
-        """A wrapper around ``pytest_generate_tests`` that parametrizes after
-        its ``yield``. A call that is not among those read, of a parameter
-        above function scope, fails the scenario's collection, which says
-        so: pytest's index was all there was for it, and ``create[l-eu]`` a
-        chain of its own."""
-        pytester.makeconftest(
-            f"""
-            import pytest
-
-            @pytest.hookimpl({hookimpl})
-            def pytest_generate_tests(metafunc):
-                result = yield
-                metafunc.parametrize("region", ["eu", "us"], scope="{scope}")
-                return result
-            """
+        """A wrapper of ``pytest_generate_tests`` can parametrize after its
+        ``yield``, and the calls of one that is tryfirst come after all those
+        of the hooks registered before it. This one's are read all the same,
+        though its conftest is loaded once a first scenario is collected: the
+        plugin's hook is registered later still."""
+        subdirectory = pytester.mkdir("zone")
+        subdirectory.joinpath("conftest.py").write_text(
+            "import pytest\n\n"
+            f"@pytest.hookimpl({hookimpl})\n"
+            "def pytest_generate_tests(metafunc):\n"
+            "    result = yield\n"
+            f"    metafunc.parametrize('region', ['eu', 'us'], scope='{scope}')\n" + ("    return result\n" if "hookwrapper" not in hookimpl else "")
         )
-        pytester.path.joinpath("test_orders.http.json").write_text(json.dumps(_regions("['eu', 'us']") | {"marks": []}))
+        subdirectory.joinpath("test_orders.http.json").write_text(json.dumps(_regions("") | {"marks": []}))
+        pytester.path.joinpath("test_first.http.json").write_text(json.dumps(_regions("['eu', 'us']")))
         result = pytester.runpytest("--collect-only", "-q")
-        if collected is None:
-            result.assert_outcomes(errors=1)
-            result.stdout.fnmatch_lines(self.REFUSED)
-        else:
-            result.assert_outcomes()
-            assert re.findall(r"^test_orders\.http\.json::orders::test \d - (.+)$", result.stdout.str(), re.MULTILINE) == collected
-
-    def test_a_python_test_s_calls_are_not_read(self, pytester):
-        """Those of a test class beside the scenarios are pytest's alone:
-        nothing is read of its metafunc but where the test is, and nothing
-        is kept."""
-        (item,) = pytester.getitems("class Test:\n    def test_plain(self): pass")
-        cls = item.getparent(pytest.Class)
-        assert self._ran(SimpleNamespace(definition=SimpleNamespace(parent=cls))) == "the hooks' result"
-        assert cls is not None
-        assert _CALL_POSITIONS not in cls.stash
+        result.assert_outcomes()
+        found = re.findall(r"^(test_first|zone/test_orders)\.http\.json::\w+::test \d - (.+)$", result.stdout.str(), re.MULTILINE)
+        assert [file for file, _ in found] == ["test_first"] * 8 + ["zone/test_orders"] * 8
+        assert [stage for file, stage in found if file != "test_first"] == collected
 
 
 class TestFixtureScopes:
