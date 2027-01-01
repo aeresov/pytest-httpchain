@@ -122,6 +122,26 @@ did not have. Fix where the value comes from, or give `get()` a default; where
 a `verify.jmespath` operand was meant to be `null`, write `null`. See
 [Templates that render to `null`](usage/substitutions.md#templates-that-render-to-null).
 
+### "was declared as ... but rendered to a value that is not valid there"
+
+A value of a save or a verify step — a `save.jmespath` expression, a `save.regex`
+pattern or group, a matcher's pattern or number, `verify.status` — was written
+with a template, and what the template rendered is not a value that place takes.
+The lines under it are the validation report:
+
+```text
+'save.jmespath.id' was declared as 'items[?name=={{ name }}].id' but rendered to a value that is not valid there (str):
+1 validation error for JMESPathSave
+jmespath.id.function-after[validate_jmespath_expression(), str]
+  Value error, Invalid JMESPath expression [type=value_error]
+```
+
+The message names the template as the scenario writes it and the type of what
+it rendered (`str`, `None`, `dict`), not the value: a template of a response
+step often renders what an earlier stage saved, a token as readily as an id.
+Here a name that holds a space is put into the expression bare, where JMESPath
+takes a quoted string: `items[?name=='{{ name }}'].id`.
+
 ### "Null value in expression ... rendered to None inside text"
 
 A template inside text, such as a URL or a `Bearer {{ token }}` header, rendered
