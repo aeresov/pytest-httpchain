@@ -442,11 +442,12 @@ class TestBodySchema:
 
     def test_violation_in_a_body_too_deep_to_show(self):
         message = str(_failure({"status": 201, "body": {"schema": {"type": "object"}}}, self.DEEP))
-        first, status, schema, *rest = message.split("\n")
-        assert (first, status) == ("2 verification checks failed:", "  1. Status code doesn't match: expected 201, got 200")
-        assert schema.startswith("  2. Body schema validation failed: [[[[")
-        assert schema.endswith("]]]] is not of type 'object'")
-        assert rest == ["", "     Failed validating 'type' at $: the value is nested too deeply to show"]
+        assert message.split("\n") == [
+            "2 verification checks failed:",
+            "  1. Status code doesn't match: expected 201, got 200",
+            "  2. Body schema validation failed: the value does not satisfy 'type', at $",
+            f"     Value (array): {'[' * 200}... (2000 characters)",
+        ]
 
     def test_body_too_deep_to_validate(self):
         """A schema recursing as deep as the body cannot be checked on it."""
@@ -479,9 +480,8 @@ class TestBodySchema:
             # which jsonschema does not count as a format failure: they escaped
             # as a raw traceback with no request/response report.
             ("regex", "a{4294967296}"),
-            ("regex", "(" * 5000 + ")" * 5000),
         ],
-        ids=["email", "ipv4", "date", "regex-ecma-only", "regex-overflow", "regex-too-deep"],
+        ids=["email", "ipv4", "date", "regex-ecma-only", "regex-overflow"],
     )
     def test_nonconforming_format_fails(self, fmt, value):
         """`format` was only an annotation (no format checker was passed), so
@@ -490,6 +490,15 @@ class TestBodySchema:
         expected = re.escape(f"Body schema validation failed: {value!r} is not a {fmt!r}")
         with pytest.raises(VerificationError, match=expected):
             process_verify(Verify(body=ResponseBody(schema=schema)), httpx.Response(200, json={"v": value}))
+
+    def test_nonconforming_format_of_a_pattern_too_deep_fails(self):
+        """`re.compile` raises RecursionError on this one, as it overflows on
+        the one above. jsonschema's sentence would quote its 10,000
+        characters: the rule is named instead, and the value cut."""
+        value = "(" * 5000 + ")" * 5000
+        schema = {"type": "object", "properties": {"v": {"type": "string", "format": "regex"}}}
+        message = str(_failure({"body": {"schema": schema}}, httpx.Response(200, json={"v": value})))
+        assert message == f"Body schema validation failed: the value does not satisfy 'format', at $.v\nValue (string): {_cut(value)}"
 
     @pytest.mark.parametrize(
         ("dialect", "checked"),
@@ -626,6 +635,111 @@ class TestSchemaFailureHidesSecrets:
         message = str(_failure({"body": {"schema": {"type": "array"}}}, deep))
         assert message.startswith("Body schema validation failed: the value does not satisfy 'type', at $\nValue (object): ")
         assert "s3cret" not in message
+
+
+def _cut(value) -> str:
+    """A value as a failure line shows it: its first 200 characters."""
+    text = json.dumps(value)
+    return text if len(text) <= 200 else f"{text[:200]}... ({len(text)} characters)"
+
+
+class TestSchemaFailureIsBounded:
+    """jsonschema's words print the value that failed whole, in its sentence
+    and again pretty-printed, and the schema with it: 97 kB of report for one
+    check of a 43 kB body. They are kept up to what the report shows of a
+    body, 1000 characters; past that the plugin's own words take their place,
+    as they do for a secret, with jsonschema's sentence where that is no
+    longer than a failure's line."""
+
+    ITEMS = [{"id": n, "name": f"item-{n}"} for n in range(400)]
+
+    @pytest.mark.parametrize(
+        ("schema", "body", "message"),
+        [
+            # The sentence quotes the whole array: `[{'id': 0, ...}] is too long`.
+            pytest.param(
+                {"properties": {"items": {"maxItems": 3}}},
+                {"items": ITEMS},
+                f"the value does not satisfy 'maxItems', at $.items\nValue (array): {_cut(ITEMS)}",
+                id="sentence-quotes-the-value",
+            ),
+            # One that quotes 600 characters is no failure's line, though short
+            # enough to print alone.
+            pytest.param(
+                {"properties": {"name": {"maxLength": 5}}},
+                {"name": "y" * 600},
+                f"the value does not satisfy 'maxLength', at $.name\nValue (string): {_cut('y' * 600)}",
+                id="sentence-longer-than-a-line",
+            ),
+            # The sentence is short, and the body is printed under it.
+            pytest.param({"required": ["phone"]}, {"items": ITEMS}, f"'phone' is a required property, at $\nValue (object): {_cut({'items': ITEMS})}", id="value"),
+            pytest.param(
+                {"properties": {"id": {"type": "string", "description": "An identifier. " * 80}}},
+                {"id": 5},
+                "5 is not of type 'string', at $.id\nValue (number): 5",
+                id="schema",
+            ),
+            # jsonschema puts a `false` schema's failure at the parent's path.
+            pytest.param(
+                {"properties": {"items": False}}, {"items": ITEMS}, f"the value does not satisfy 'false', at $\nValue (object): {_cut({'items': ITEMS})}", id="false-schema"
+            ),
+            pytest.param(
+                {"propertyNames": {"maxLength": 5, "description": "A short name. " * 80}},
+                {"identifier": 1},
+                "'identifier' is too long, at $\nValue (string): \"identifier\"",
+                id="property-name",
+            ),
+        ],
+    )
+    def test_message(self, schema, body, message):
+        assert str(_failure({"body": {"schema": schema}}, httpx.Response(200, json=body))) == f"Body schema validation failed: {message}"
+
+    def test_shows_what_the_report_shows(self):
+        """Off, the values are shown as everywhere; on, as much as the copy has."""
+        verify = Verify.model_validate({"body": {"schema": {"properties": {"tokens": {"maxItems": 3}}}}})
+        tokens = [f"s3cret-{n}" for n in range(200)]
+        response = httpx.Response(200, json={"tokens": tokens})
+        with pytest.raises(VerificationError) as shown:
+            process_verify(verify, response, redaction=NO_REDACTION)
+        assert str(shown.value) == f"Body schema validation failed: the value does not satisfy 'maxItems', at $.tokens\nValue (array): {_cut(tokens)}"
+        with pytest.raises(VerificationError) as hidden:
+            process_verify(verify, response, redaction=Redaction(message_keys=["tokens"]))
+        assert str(hidden.value) == f"Body schema validation failed: the value does not satisfy 'maxItems', at $.tokens\nValue (array): {_cut(['[REDACTED]'] * 200)}"
+
+    def test_sentence_about_names_is_bounded_too(self):
+        """Beside a secret, jsonschema's sentence is kept where it quotes
+        names alone. That of `additionalProperties` quotes every name the
+        schema does not know: it is as long as the object is wide."""
+        body = {f"field_{n}": n for n in range(60)} | {"password": "s3cret"}
+        message = str(_failure({"body": {"schema": {"additionalProperties": False}}}, httpx.Response(200, json=body)))
+        assert message == f"Body schema validation failed: the value does not satisfy 'additionalProperties', at $\nValue (object): {_cut(body | {'password': '[REDACTED]'})}"
+
+    def test_failure_of_a_message(self):
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"body": {"schema": {"required": ["phone"]}}}), MessageSubject({"items": self.ITEMS}))
+        assert str(failure.value) == f"Body schema validation failed: 'phone' is a required property, at $\nValue (object): {_cut({'items': self.ITEMS})}"
+
+    def test_jsonschema_s_words_are_kept_up_to_what_the_report_shows_of_a_body(self):
+        schema = {"required": ["phone"]}
+        kept = set()
+        for count in range(80):
+            body = {"items": list(range(count))}
+            [error] = jsonschema.Draft202012Validator(schema).iter_errors(body)
+            message = str(_failure({"body": {"schema": schema}}, httpx.Response(200, json=body)))
+            if len(str(error)) <= 1000:
+                assert message == f"Body schema validation failed: {error}"
+            else:
+                assert message == f"Body schema validation failed: 'phone' is a required property, at $\nValue (object): {_cut(body)}"
+            kept.add(len(str(error)) <= 1000)
+        assert kept == {True, False}
+
+    def test_body_too_deep_to_pretty_print(self):
+        """Short enough to print, but pretty-printing recurses, and stops
+        short of a value nested some hundreds of levels deep, which json
+        parses: the plugin's words show it, as they show one too long."""
+        deep = httpx.Response(200, content=b'{"deep": ' + b"[" * 450 + b"]" * 450 + b"}")
+        message = str(_failure({"body": {"schema": {"required": ["phone"]}}}, deep))
+        assert message == f"Body schema validation failed: 'phone' is a required property, at $\nValue (object): {_cut(deep.json())}"
 
 
 class TestBodySchemaFileWithPointer:
@@ -905,6 +1019,28 @@ class TestExpressions:
         with pytest.raises(VerificationError, match="Expression 1 failed"):
             process_verify(Verify(expressions=[True, False, True]), httpx.Response(200))
 
+    @staticmethod
+    def _failure(expressions: list, context: dict) -> str:
+        verify = Verify.model_validate({"expressions": expressions})
+        with pytest.raises(VerificationError) as excinfo:
+            process_verify(verify, httpx.Response(200), render=verify_renderer(verify, context))
+        return str(excinfo.value)
+
+    def test_false_names_its_template_as_written(self):
+        """Which condition failed, without counting the step's entries: the
+        template, never what it read, which can be a credential, as skip_if's
+        failure names its own."""
+        message = self._failure(["{{ limit > 1 }}", " {{ token == 'guess' and limit > 5 }}\n"], {"limit": 3, "token": "s3cret"})
+        assert message == """Expression 1 failed: "{{ token == 'guess' and limit > 5 }}" evaluated to False"""
+
+    def test_long_template_is_cut(self):
+        template = "{{ " + " or ".join(f"limit == {n}" for n in range(100, 130)) + " }}"
+        message = self._failure([template], {"limit": 3})
+        assert message == f"Expression 0 failed: '{template[:199]}... ({len(template) + 2} characters) evaluated to False"
+
+    def test_false_written_as_one_has_no_template_to_name(self):
+        assert self._failure([False], {}) == "Expression 0 failed: evaluated to False"
+
     @pytest.mark.parametrize(
         ("value", "type_name"),
         [
@@ -949,6 +1085,40 @@ class TestExpressions:
 def test_body_text_matcher_failure(matcher, message):
     with pytest.raises(VerificationError, match=message):
         process_verify(Verify(body=ResponseBody(**matcher)), httpx.Response(200, content=b"hello world"))
+
+
+class TestBodyIsDecodedOnlyForATextCheck:
+    """httpx keeps the decoded text on the response, a second copy of the body
+    for as long as the response is held: a step asks for it only where one of
+    its text checks reads it."""
+
+    @pytest.fixture
+    def decoded(self, monkeypatch):
+        """Whether the step decoded the body of the response it was given."""
+        text = httpx.Response.text
+        reads = []
+        monkeypatch.setattr(httpx.Response, "text", property(lambda response: reads.append(1) or text.fget(response)))
+        return lambda: bool(reads)
+
+    @pytest.mark.parametrize(
+        "verify",
+        [
+            pytest.param({"status": 200}, id="status"),
+            pytest.param({"headers": {"Content-Type": {"contains": "json"}}}, id="headers"),
+            pytest.param({"jmespath": {"data.id": 42}}, id="jmespath"),
+            pytest.param({"expressions": [True]}, id="expressions"),
+            pytest.param({"body": {"schema": {"type": "object"}}}, id="schema"),
+        ],
+    )
+    def test_step_without_one_leaves_the_body_undecoded(self, decoded, verify):
+        process_verify(Verify.model_validate(verify), httpx.Response(200, json=BODY))
+        assert not decoded()
+
+    @pytest.mark.parametrize("check", ResponseBody.TEXT_CHECKS)
+    def test_each_text_check_reads_the_text(self, decoded, check):
+        operand = "Alice" if check in ("contains", "matches") else "Bob"
+        process_verify(Verify.model_validate({"body": {check: [operand]}}), httpx.Response(200, json=BODY))
+        assert decoded()
 
 
 @pytest.mark.parametrize(

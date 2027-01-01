@@ -1,5 +1,6 @@
 """What a failure message may show of a response's body, or of a connection
-stage's message (`BodyView`), and how it writes a value (`_shown`).
+stage's message (`BodyView`), how it writes a value (`_shown`), and how long
+jsonschema's own words for a schema violation may run (`jsonschema_words`).
 
 A message is built from the body's redacted copy, not searched for secrets
 once it is written: such a search misses a token an expression joined to
@@ -440,19 +441,23 @@ class BodyView:
                 values.value(secret, shown)
         return values
 
-    def schema_violation(self, error: jsonschema.ValidationError) -> str | None:
+    def schema_violation(self, error: jsonschema.ValidationError, fits: bool) -> str | None:
         """How the body fails its schema, in the plugin's words: the rule, the
         place, and what may be shown of the value there. None where
         jsonschema's own may be printed, which quote the value and the schema:
-        where neither of them, nor the place, says anything of a secret.
+        where they are short enough for it (``fits``, `jsonschema_words`) and
+        neither of them, nor the place, says anything of a secret.
 
-        jsonschema's sentence is kept where it quotes the names of properties
-        alone (`_NAMING_RULES`, and any rule about a name, in
-        ``propertyNames``)."""
-        if not self._redaction.message_keys:
+        jsonschema's sentence is kept where it is no longer than a failure's
+        line (`_SHOWN_MAX`): any sentence where nothing says a secret, else
+        one that quotes the names of properties alone (`_NAMING_RULES`, and
+        any rule about a name, in ``propertyNames``)."""
+        hiding = bool(self._redaction.message_keys)
+        if fits and not hiding:
             return None
         real = self._message if self._response is None else self._parsed(self._response.content)
-        copy = self._copy
+        # Nothing is hidden with the message keys off, and no copy is made.
+        copy = self._copy if hiding else real
         # As far as the path leads: Draft 3's `"required": true` is about the
         # member that is missing, and the value is the object without it.
         for step in error.absolute_path:
@@ -461,14 +466,16 @@ class BodyView:
             real = real[step]
             # A message hides an object whole, which no path leads into.
             copy = REDACTED if copy == REDACTED else copy[step]
-        shown = compared(real, copy)
-        if not shown.hidden and not self._says_secret([list(error.absolute_path), error.instance, error.schema]):
+        shown = compared(real, copy) if hiding else Shown(real, False)
+        secret = shown.hidden or (hiding and self._says_secret([list(error.absolute_path), error.instance, error.schema]))
+        if fits and not secret:
             return None
         # A `false` schema: jsonschema names no rule, quotes the value it is
         # about, and gives the place of the object that holds it.
         forbidden = error.validator is None
         about_a_name = not forbidden and isinstance(error.instance, str) and isinstance(real, Mapping)
-        sentence = error.message if about_a_name or error.validator in _NAMING_RULES else f"the value does not satisfy {'false' if forbidden else error.validator!r}"
+        quotable = not secret or about_a_name or error.validator in _NAMING_RULES
+        sentence = error.message if quotable and len(error.message) <= _SHOWN_MAX else f"the value does not satisfy {'false' if forbidden else error.validator!r}"
         if about_a_name:
             real, shown = error.instance, Shown(error.instance, False)
         value = REDACTED if shown.hidden and shown.value == REDACTED else _shown(shown.value)
@@ -757,6 +764,32 @@ def json_type(value: Any) -> str:
             return "object"
         case _:
             return "expref"
+
+
+# As much as the report shows of a body (`report_formatter`).
+_VIOLATION_MAX = 1000
+
+
+def jsonschema_words(error: jsonschema.ValidationError) -> str | None:
+    """A schema violation as jsonschema words it: its message, then the
+    schema and the value that failed, pretty-printed. None where that is
+    longer than `_VIOLATION_MAX`, as a body of any size makes it: the value
+    is in it whole, and twice where the message quotes it.
+
+    A part that is too long alone is not pretty-printed to find that out:
+    pretty-printed, the schema and the value are no shorter than their
+    ``repr``. Pretty-printing recurses besides, and stops short of a value
+    nested some hundreds of levels deep, which json parses: there is no text
+    for one either, nor for an int past Python's digit limit, which a
+    connection's message may hold.
+    """
+    try:
+        if len(error.message) > _VIOLATION_MAX or any(len(repr(part)) > _VIOLATION_MAX for part in (error.schema, error.instance)):
+            return None
+        text = str(error)
+    except (ValueError, RecursionError):
+        return None
+    return text if len(text) <= _VIOLATION_MAX else None
 
 
 # Long enough for a small object, short enough to keep a failure one line.

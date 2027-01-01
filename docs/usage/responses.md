@@ -860,9 +860,11 @@ next to pytest-httpchain. A format name the schema's dialect does not define
 (`uuid` under Draft 7, for example) is never checked.
 
 A violation is reported in jsonschema's words, with the schema and the value
-that failed. Where those would name or show a value the report
-[hides](../getting-started.md#secrets-in-reports), the message is a short one:
-the rule, the place, and what may be shown of the value there:
+that failed, as long as they take no more than 1000 characters, what the
+report shows of a body. Where they take more, or would name or show a value
+the report [hides](../getting-started.md#secrets-in-reports), the message is a
+short one: the rule, the place, and what may be shown of the value there, cut
+short when it is long:
 
 ```
 Body schema validation failed: 'access_token' is a required property, at $

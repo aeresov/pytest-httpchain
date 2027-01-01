@@ -34,7 +34,7 @@ import referencing.exceptions
 
 from pytest_httpchain.body_schema import UNBOUNDED, InvalidReferencedSchema, ReferenceBounds, SchemaFile, file_body_schema, inline_body_schema, schema_error_text
 from pytest_httpchain.errors import SaveError, SchemaFileError, SchemaPointerError, StageExecutionError, VerificationError
-from pytest_httpchain.failure_text import _JMESPATH_EVALUATION_ERRORS, BodyView, _shown, json_type
+from pytest_httpchain.failure_text import _JMESPATH_EVALUATION_ERRORS, _SHOWN_MAX, BodyView, _shown, json_type, jsonschema_words
 from pytest_httpchain.jsonref import json_equal
 from pytest_httpchain.models import (
     JSON_TYPE_NAMES,
@@ -51,7 +51,7 @@ from pytest_httpchain.models import (
     is_status_class,
     regex_group,
 )
-from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, REDACTED, Redaction, is_jwt
+from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, REDACTED, Redaction, cut, is_jwt
 from pytest_httpchain.templates import TemplatesError, contains_template
 from pytest_httpchain.userfunc import UserFunctionError, call_target, call_user_function
 from pytest_httpchain.utils import optional_as_list, path_segment, process_substitutions
@@ -428,7 +428,11 @@ def process_verify(
             # the report redacts in the headers but this line would print.
             failures.add(f"Verify expression {i} must evaluate to bool, got {type(expression).__name__}, a value written where a condition belongs")
         elif not expression:
-            failures.add(f"Expression {i} failed: evaluated to {expression}")
+            # Which condition it was, by its template as written, as skip_if's
+            # failure names its own: never by what the template read.
+            declared = verify_model.expressions[i]
+            written = f"{cut(repr(declared.strip()), _SHOWN_MAX)} " if isinstance(declared, str) else ""
+            failures.add(f"Expression {i} failed: {written}evaluated to {expression}")
 
     for i in range(len(verify_model.user_functions)):
         func_item = rendered("user_functions", i)
@@ -471,7 +475,9 @@ def process_verify(
         for field in ResponseBody.TEXT_CHECKS:
             if getattr(verify_model.body, field):
                 failures.add(_http_only(f"verify.body.{field}"))
-    else:
+    elif any(getattr(verify_model.body, field) for field in ResponseBody.TEXT_CHECKS):
+        # Only for a check that reads it: httpx keeps the decoded text on the
+        # response, a second copy of the body for as long as that is held.
         failures.extend(
             text_matcher_failures(
                 "Body",
@@ -1003,18 +1009,13 @@ def _response_data(response: Subject, error: type[StageExecutionError], purpose:
 def _schema_violation(error: jsonschema.ValidationError, view: BodyView) -> str:
     """A schema violation as jsonschema words it: its message, then the
     schema and the value that failed, pretty-printed. Where that would say a
-    secret, in the plugin's words (`BodyView.schema_violation`).
-
-    Pretty-printing recurses, and stops short of a value nested some hundreds
-    of levels deep, which json parses: then the message is given with where
-    the value is, but not the value pretty-printed.
+    secret, or is too long to print (`jsonschema_words`), in the plugin's
+    words (`BodyView.schema_violation`).
     """
-    if (safe := view.schema_violation(error)) is not None:
-        return f"Body schema validation failed: {safe}"
-    try:
-        return f"Body schema validation failed: {error}"
-    except RecursionError:
-        return f"Body schema validation failed: {error.message}\n\nFailed validating {error.validator!r} at {error.json_path}: the value is nested too deeply to show"
+    words = jsonschema_words(error)
+    if (short := view.schema_violation(error, fits=words is not None)) is not None:
+        return f"Body schema validation failed: {short}"
+    return f"Body schema validation failed: {words}"
 
 
 def text_matcher_failures(

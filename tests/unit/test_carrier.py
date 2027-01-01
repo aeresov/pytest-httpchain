@@ -836,7 +836,7 @@ class TestVerifyRenderedValueByValue:
             "  1. Status code doesn't match: expected 201, got 200",
             "  2. JMESPath 'id' doesn't match: expected 2, got 1",
             "  3. Key error in expression '{{ response.headers['x-missing'] == 'a' }}': Key 'x-missing' does not exist in expression 'response.headers['x-missing'] == 'a''",
-            "  4. Expression 1 failed: evaluated to False",
+            "  4. Expression 1 failed: '{{ 1 == 2 }}' evaluated to False",
             "  5. Body doesn't contain 'nope'",
         ]
 

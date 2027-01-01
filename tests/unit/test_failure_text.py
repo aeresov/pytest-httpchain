@@ -7,10 +7,11 @@ from typing import Any
 
 import httpx
 import jmespath
+import jsonschema
 import msgpack
 import pytest
 
-from pytest_httpchain.failure_text import BodyView, Shown, compared, replacer
+from pytest_httpchain.failure_text import BodyView, Shown, compared, jsonschema_words, replacer
 from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, Redaction
 from pytest_httpchain.redaction import REDACTED as R
 from tests.unit.helpers import in_less_than
@@ -736,3 +737,44 @@ def test_search_does_not_grow_with_the_secrets(made):
 )
 def test_replacer(text, forms, replaced):
     assert replacer(forms)(text) == replaced
+
+
+def _violation(schema: dict, instance: object) -> jsonschema.ValidationError:
+    [error] = jsonschema.Draft202012Validator(schema).iter_errors(instance)
+    return error
+
+
+def test_jsonschema_words_are_its_own():
+    error = _violation({"type": "string"}, 5)
+    assert jsonschema_words(error) == "5 is not of type 'string'\n\nFailed validating 'type' in schema:\n    {'type': 'string'}\n\nOn instance:\n    5"
+
+
+@pytest.mark.parametrize(
+    ("schema", "instance"),
+    [
+        # jsonschema's sentence quotes the value: `[0, 1, ...] is too long`.
+        pytest.param({"maxItems": 3}, list(range(400)), id="message"),
+        pytest.param({"required": ["phone"]}, {"items": list(range(400))}, id="value"),
+        pytest.param({"type": "string", "description": "An identifier. " * 80}, 5, id="schema"),
+    ],
+)
+def test_jsonschema_words_with_a_part_too_long_are_not_pretty_printed(monkeypatch, schema, instance):
+    """Pretty-printing a body of megabytes takes seconds, for a text that is
+    not used."""
+    error = _violation(schema, instance)
+    monkeypatch.setattr(jsonschema.ValidationError, "__str__", lambda _: pytest.fail("pretty-printed"))
+    assert jsonschema_words(error) is None
+
+
+@pytest.mark.parametrize(
+    "instance",
+    [
+        # Each part is short enough, the text is not: its lines are indented,
+        # and one item stands on each.
+        pytest.param({"items": list(range(150))}, id="pretty-printed-too-long"),
+        pytest.param({"deep": _nested(450, [])}, id="too-deep-to-pretty-print"),
+        pytest.param({"count": 10**5000}, id="int-past-the-digit-limit"),
+    ],
+)
+def test_jsonschema_words_that_cannot_be_printed(instance):
+    assert jsonschema_words(_violation({"required": ["phone"]}, instance)) is None
