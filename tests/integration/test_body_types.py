@@ -56,5 +56,5 @@ def test_graphql_operation_name_a_template_renders_to_no_operation_fails_the_sta
     stages = [stage("unknown", "/echo/json", request={"method": "POST", "body": {"graphql": {"query": TWO_OPERATIONS, "operation_name": "{{ operation }}"}}})]
     result = run_scenario({"substitutions": [{"vars": {"operation": "Them"}}], "stages": stages})
     result.assert_outcomes(failed=1)
-    result.stdout.fnmatch_lines(["1 validation error for Request", "body.graphql.graphql", "  The query's operations and its operation_name do not go together (*"])
+    result.stdout.fnmatch_lines(["1 validation error for Request", "body.graphql.graphql", "  The query's operations or its operation_name are not valid (*"])
     result.stdout.no_fnmatch_line("*Them*")

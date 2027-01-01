@@ -455,9 +455,9 @@ _NAMED = frozenset({"save", "verify", "parallel", "retry", "ssl"})
 
 # What a report says in place of a message that can quote the value.
 _NOT_SHOWN = "Not valid (the check's own message is not shown, as it can quote the value)"
-# ... and of a GraphQL request as a whole, which has one check: whether the
-# query has the operation to execute (`GraphQL._operation_is_in_the_query`).
-_OPERATION_NOT_SHOWN = "The query's operations and its operation_name do not go together (the check's own message is not shown, as it can quote the value)"
+# ... and of a GraphQL request as a whole, which has one check: of the query's
+# operations and the one to execute (`GraphQL._operation_is_in_the_query`).
+_OPERATION_NOT_SHOWN = "The query's operations or its operation_name are not valid (the check's own message is not shown, as it can quote the value)"
 
 # What can be in the context of an error of pydantic's own, which its message
 # is written from, and is of the model or a count of items, not of the value.

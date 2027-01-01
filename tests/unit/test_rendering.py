@@ -365,18 +365,20 @@ class TestRenderedAwayFields:
             pytest.param({"query": "query A { a } query B { b }", "operation_name": "{{ x }}"}, id="name"),
             pytest.param({"query": "{{ q }}", "operation_name": "C"}, id="query"),
             pytest.param({"query": "{{ q }}"}, id="no-name"),
+            # A fault of the query alone, found here where its text holds braces.
+            pytest.param({"query": "{{ twice }}", "operation_name": "A"}, id="two-of-one-name"),
         ],
     )
-    def test_an_operation_the_rendered_query_lacks_is_refused_naming_the_fields(self, graphql):
+    def test_the_operations_of_a_rendered_query_are_refused_naming_the_fields(self, graphql):
         """The error stands at the GraphQL object, whose variables can be a
         template too, so the message names the two fields it is about, and
         quotes neither the name nor the query's operations."""
         declared = Request.model_validate({"url": "http://t/", "method": "POST", "body": {"graphql": graphql}})
         with pytest.raises(ValidationError) as excinfo:
-            render_declared(declared, {"x": "s3cret", "q": "query s3cret { a } query B { b }"}, "request")
+            render_declared(declared, {"x": "s3cret", "q": "query s3cret { a } query B { b }", "twice": 'query A { a(x: "{{ s3cret }}") } query A { b }'}, "request")
         assert str(excinfo.value).splitlines()[1:3] == [
             "body.graphql.graphql",
-            "  The query's operations and its operation_name do not go together (the check's own message is not shown, as it can quote the value) [type=value_error]",
+            "  The query's operations or its operation_name are not valid (the check's own message is not shown, as it can quote the value) [type=value_error]",
         ]
         assert "s3cret" not in str(excinfo.value)
 

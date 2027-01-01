@@ -561,36 +561,55 @@ def test_a_backtick_in_a_command_that_reads_is_text(command, body):
 
 
 @pytest.mark.parametrize(
-    "url",
+    ("command", "url"),
     [
-        pytest.param("https://x.test/a?ts=$(date +%s)", id="query"),
-        pytest.param("https://x.test/$(cat id.txt)/a", id="path"),
-        pytest.param("https://x.test/a?x=$((1 + 2))", id="arithmetic"),
-        pytest.param("https://x.test/a?from=$(( $(date +%s) - 3600 ))&to=$(date +%s)", id="nested-and-another"),
-        pytest.param("https://x.test/a?ts=`date +%s`", id="backticks"),
-        pytest.param("https://x.test/a?ts=$(date\t+%s)", id="tab"),
+        pytest.param('curl "https://x.test/a?ts=$(date +%s)"', "https://x.test/a?ts=$(date +%s)", id="query"),
+        pytest.param('curl "https://x.test/$(cat id.txt)/a"', "https://x.test/$(cat id.txt)/a", id="path"),
+        pytest.param('curl "https://x.test/a?x=$((1 + 2))"', "https://x.test/a?x=$((1 + 2))", id="arithmetic"),
+        pytest.param('curl "https://x.test/$(( $(date +%s) - 3600 ))/$(date +%s)"', "https://x.test/$(( $(date +%s) - 3600 ))/$(date +%s)", id="nested-and-another"),
+        # Where one ends is the shell's to tell: a parenthesis can be quoted.
+        pytest.param("curl \"https://x.test/$(sed 's/.*(//' v.txt)/a\"", "https://x.test/$(sed 's/.*(//' v.txt)/a", id="unpaired-parenthesis"),
+        pytest.param('curl "https://x.test/`date +%s`"', "https://x.test/`date +%s`", id="backticks"),
+        pytest.param('curl "https://x.test/`echo \\`date +%s\\``"', "https://x.test/`echo `date +%s``", id="nested-backticks"),
+        pytest.param('curl -g "https://x.test/a?q=${Q// /%20}"', "https://x.test/a?q=${Q// /%20}", id="parameter-expansion"),
+        # Without -g the braces are read as curl's own, as in any such URL.
+        pytest.param('curl "https://x.test/${ID:?set ID first}"', "https://x.test/$ID:?set ID first", id="parameter-expansion-globbed"),
+        # A line break or a tab, which a URL's reader would drop, is a space.
+        pytest.param('curl "https://x.test/$(\n\tdate +%s\n)"', "https://x.test/$(  date +%s )", id="on-lines-of-its-own"),
     ],
 )
-def test_blanks_of_a_command_substitution_are_not_the_urls(url):
-    """The shell puts the command's output there, so curl sees none of them:
-    the URL is imported as written, as one with any other expansion is."""
-    [request], _ = parse_curl(f'curl "{url}"')
+def test_a_blank_from_a_shell_expansion_on_is_no_reason_to_refuse_a_url(command, url):
+    """It can be the shell's, which puts the expansion's value there: curl
+    sees none of it. The URL is imported unexpanded, as any other is."""
+    [request], _ = parse_curl(command)
     assert request.url == url
 
 
 @pytest.mark.parametrize(
-    "url",
+    ("url", "message"),
     [
-        pytest.param("https://x.test/a b?ts=$(date +%s)", id="before"),
-        pytest.param("https://x.test/a?ts=$(date +%s)&q=a b", id="after"),
-        pytest.param("https://x.test/a?ts=$(date +%s", id="unclosed"),
-        pytest.param("https://x.test/a(b c)", id="no-substitution"),
+        pytest.param("https://x.test/a b?ts=$(date +%s)", _A_SPACE, id="space-before-one"),
+        pytest.param("https:/ /alice:pw@x.test/$(date +%s)", _A_SPACE, id="space-in-the-scheme"),
+        pytest.param("https:/\t/alice:pw@x.test/$(date +%s)", _A_CONTROL_CHARACTER.format("\t"), id="tab-before-one"),
+        pytest.param("https://x.test/$ID/a b", _A_SPACE, id="variable"),
+        pytest.param("https://x.test/a(b c)", _A_SPACE, id="parentheses"),
+        pytest.param("https://x.test/$(date +%s)\x00", _A_CONTROL_CHARACTER.format("\x00"), id="control-character-no-shell-gives"),
     ],
 )
-def test_a_space_beside_a_command_substitution_is_refused(url):
+def test_a_url_is_refused_for_a_blank_that_is_its_own(url, message):
+    """One before any expansion that could hold it, and a control character
+    that is no blank wherever it is."""
     with pytest.raises(ImportSourceError) as excinfo:
         parse_curl_words(["curl", url])
-    assert str(excinfo.value) == _A_SPACE
+    assert str(excinfo.value) == message
+
+
+def test_credentials_of_a_url_that_hold_a_line_break_are_left_out_beside_ntlm():
+    """The warning said so while the scenario had them as Basic: the URL
+    was searched for them as its reader gave them, less the line breaks."""
+    [request], warnings = parse_curl('curl --ntlm "https://alice:$(\n  pass show api\n)@x.test/a"')
+    assert request.url == "https://x.test/a"
+    assert warnings[-1].startswith("Left out the URL's credentials")
 
 
 # --- the options ---

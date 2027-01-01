@@ -197,13 +197,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   were left out; a URL holding a space was imported as written. curl requests none of these (`URL rejected:
   Malformed input to a URL function`), and the import now refuses them: `The curl command's URL holds a
   space, which curl refuses: write it as %20`, or `... holds a control character ('\t'), which curl
-  refuses`. The blanks of a command substitution (`"https://x.test/a?ts=$(date +%s)"`) are the shell's, and
-  a URL holding one is imported as written, as before. More than three slashes after the scheme are refused
-  too, and a word such as `x.test:/a`, in which curl reads a scheme `x.test`, is refused as not http or
-  https where it was imported as `http://x.test:/a`. None of these refusals quotes the URL or, among several
-  commands, the command, which can hold a password or a key. A URL without a scheme that holds a `://` after
-  its host, such as `x.test/login?next=https://y.test/`, is imported with `http://` before it, as curl
-  requests it; it was refused as not http or https.
+  refuses`. From a `$(`, a `${` or a backtick on, a space can be the shell's (`"https://x.test/$(date
+  +%s)"`): such a URL is imported as before, the expansion left for you to replace. More than three slashes
+  after the scheme are refused too, and a word such as `x.test:/a`, in which curl reads a scheme `x.test`,
+  is refused as not http or https where it was imported as `http://x.test:/a`. None of these refusals quotes
+  the URL or, among several commands, the command, which can hold a password or a key. A URL without a
+  scheme that holds a `://` after its host, such as `x.test/login?next=https://y.test/`, is imported with
+  `http://` before it, as curl requests it; it was refused as not http or https.
 - A MessagePack response whose maps have keys that are not text, such as the integer keys of compact
   protocols, is no longer called invalid. `jmespath` and `body.schema` steps still cannot read it, and the
   stage now says why: `Cannot check verify.jmespath, response is MessagePack with map keys that are not text
@@ -380,8 +380,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that is not valid there (str):`. A check of an object as a whole, such as that a `save.regex` pattern has
   the `group` beside it, fails without such a line, and the report says where the object is. In the report
   of every one of these failures the input is left out, a check's message that can quote the value reads
-  `Not valid (the check's own message is not shown, as it can quote the value)`, and the location ends at
-  the template where it rendered an object or a list. A connection's timeout says the type of what it got,
+  `Not valid (the check's own message is not shown, as it can quote the value)` (of a GraphQL request as a
+  whole, `The query's operations or its operation_name are not valid (...)`), and the location ends at the
+  template where it rendered an object or a list. A connection's timeout says the type of what it got,
   `connection.expect.timeout must be a positive number, got str`, and the value only if that is a number or
   a bool; so does a `parallel` or `retry` setting that rendered to template text. Heads-up: what such a
   message said is gone with the value, for example that a `save.regex` pattern has not the group asked of
@@ -402,11 +403,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to its text: a `verify` failed with `expected "pong", got "pong"`, and an `expect.match` written as an
   object waited out its timeout on a message that matched. A JMESPath function does not read such a value,
   and where the function takes the type the class extends, its failure now says so: `abs() needs number, got
-  200 (number); JMESPath does not read the class Code as a number`. How long such a value is, and so whether
-  it is empty, is asked of the type it extends, not of its own `__len__` or `__bool__`. One whose `__len__`
-  raises ended the stage with that exception, with `<Error formatting connection exchange: ...>` for the
-  content of the report's Connection Exchange section, and under a secret name pytest's traceback showed the
-  value; one that said it was empty was shown under a secret name.
+  200 (number); JMESPath does not read the class Code as a number`. A comparison, a failure's message and
+  the report ask how long such a value is, and so whether it is empty, of the type it extends, not of its
+  own `__len__` or `__bool__` (`body.schema` validates the value as it is). One whose `__len__` raises ended
+  the stage with that exception; under a secret name pytest's traceback showed it, and `<Error formatting
+  connection exchange: ...>` stood for the content of the report's Connection Exchange section. One that
+  said it was empty was shown under a secret name.
 - A value holding an int past Python's digit limit reads `(an array too long to show)` or `(an object too
   long to show)` in a failure message, which said `(a array too long to show)`.
 - In a HAR file, a response's `bodySize` is the size received, and `content.compression` says what its

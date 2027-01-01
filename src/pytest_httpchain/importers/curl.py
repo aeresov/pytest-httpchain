@@ -1102,8 +1102,9 @@ class _UnquotedError(ImportSourceError):
 # any of these before the URL: read on, a word holding one has its scheme
 # and its credentials elsewhere than it shows them.
 _URL_JUNK = re.compile(r"[\x00-\x20\x7f]")
-# A command substitution in backticks (`_without_substitutions`).
-_BACKTICKS = re.compile(r"`[^`]*`")
+# What starts a shell expansion that can hold blanks: a command substitution
+# or arithmetic, a parameter's `${NAME:-a b}`, a substitution in backticks.
+_MAY_HOLD_BLANKS = re.compile(r"\$[({]|`")
 # A URL's scheme as curl finds one: a name, a colon and slashes, of which
 # it takes one to three alike.
 _URL_SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*):(/+)")
@@ -1118,26 +1119,24 @@ _TEXT_AROUND_A_URL = re.compile(r"[^/?#]*://")
 _UNQUOTED_URL = re.compile(r"https?:(?!//[^/])|[a-z][a-z0-9+.-]*:/(?!/)", re.IGNORECASE)
 
 
-def _closing_parenthesis(text: str, opening: int) -> int | None:
-    """Where the parenthesis ``opening`` stands at in ``text`` is closed, those
-    between the two in pairs, or None."""
-    depth = 0
-    for at in range(opening, len(text)):
-        depth += {"(": 1, ")": -1}.get(text[at], 0)
-        if depth == 0:
-            return at
-    return None
-
-
-def _without_substitutions(url: str) -> str:
-    """``url`` less each command substitution in it (``$(date +%s)``,
-    ``$((n + 1))``, one in backticks), whose blanks are the shell's: it puts
-    the command's output there, and curl sees none of them. One in single
-    quotes, which the shell leaves alone, is taken for one too."""
-    url = _BACKTICKS.sub("", url)
-    while (start := url.find("$(")) != -1 and (end := _closing_parenthesis(url, start + 1)) is not None:
-        url = url[:start] + url[end + 1 :]
-    return url
+def _url_word(word: str) -> str:
+    """``word``, which curl takes for a URL, unless curl refuses it for what
+    it holds. Blanks are the URL's own up to a shell expansion that can hold
+    some (`_MAY_HOLD_BLANKS`). From there on they can be the shell's, which
+    puts the expansion's value there, so that curl sees none of them: where
+    it ends is not looked for, as its quotes and what is nested in it would
+    have to be read as the shell does. A line break or a tab there is given
+    as a space, which `urlsplit` keeps. Nor is it known here whether the
+    shell expanded it at all: one in single quotes is taken for one too."""
+    expansion = _MAY_HOLD_BLANKS.search(word)
+    start = len(word) if expansion is None else expansion.start()
+    word = word[:start] + re.sub(r"[\t\r\n]", " ", word[start:])
+    junk = _URL_JUNK.search(word[:start]) or _URL_JUNK.search(word[start:].replace(" ", ""))
+    if junk is None:
+        return word
+    if junk[0] == " ":
+        raise _UnquotedError("The curl command's URL holds a space, which curl refuses: write it as %20")
+    raise _UnquotedError(f"The curl command's URL holds a control character ({junk[0]!r}), which curl refuses")
 
 
 def _requests(options: _Options, warnings: list[str], data_dir: Path | None, source: _Input) -> list[RecordedRequest]:
@@ -1197,7 +1196,8 @@ def _requests(options: _Options, warnings: list[str], data_dir: Path | None, sou
 
     # The -G data and the --url-query, which curl adds to every URL's query.
     extra = "&".join(piece for piece in [query, *options.query] if piece)
-    urls = [url for word in options.urls for url in ([word] if options.globoff else _globbed(word, warnings))]
+    words = map(_url_word, options.urls)
+    urls = [url for word in words for url in ([word] if options.globoff else _globbed(word, warnings))]
     requests = []
     for written in urls:
         if written in ("^", "`"):
@@ -1205,10 +1205,6 @@ def _requests(options: _Options, warnings: list[str], data_dir: Path | None, sou
             # any other shell: curl refuses it, and no URL a scenario takes
             # is made of it.
             raise _UnquotedError(f"The curl command's URL {written!r} is no URL", written)
-        if (junk := _URL_JUNK.search(_without_substitutions(written))) is not None:
-            if junk[0] == " ":
-                raise _UnquotedError("The curl command's URL holds a space, which curl refuses: write it as %20")
-            raise _UnquotedError(f"The curl command's URL holds a control character ({junk[0]!r}), which curl refuses")
         scheme = _URL_SCHEME.match(written)
         # No scheme is put before some text around a URL. A :// further on
         # is a host's path's, its query's (?next=https://...) or its
@@ -1240,7 +1236,7 @@ def _requests(options: _Options, warnings: list[str], data_dir: Path | None, sou
         if at and options.schemes:
             # The URL's credentials, which curl sends as it does -u's: they
             # follow the scheme's slashes as `urlsplit` read them, since it
-            # dropped nothing (see `_URL_JUNK`).
+            # dropped nothing (see `_url_word`).
             url = url.replace(f"//{userinfo}@", "//", 1)
             left_out = left_out or "the URL's credentials"
         # curl sends no fragment, and adds -G data and --url-query to the query.

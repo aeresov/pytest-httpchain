@@ -2988,7 +2988,8 @@ class TestMessageSubject:
 
     def test_a_violation_in_a_list_whose_own_length_raises(self):
         """The place of a violation is followed through the message by how
-        long each list is, as the type it is read as counts it."""
+        long each list is, as the type it is read as counts it. (Draft 7's
+        ``items`` does not ask, where 2020-12's asks the list itself.)"""
         subject = MessageSubject({"password": "s3cret", "names": _NoLengthList(["ann"])})
         schema = {"$schema": "http://json-schema.org/draft-07/schema#", "properties": {"names": {"items": {"type": "integer"}}}}
         with pytest.raises(VerificationError) as failure:
