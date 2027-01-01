@@ -27,10 +27,12 @@ from pytest_httpchain.models import (
     BearerAuth,
     ClientConfig,
     ConnectionExpect,
+    ConnectionStep,
     DigestAuth,
     FilesBody,
     FileSpec,
     JMESPathSave,
+    JsonBody,
     ParallelConfig,
     ParallelForeachConfig,
     ParallelRepeatConfig,
@@ -682,37 +684,86 @@ class TestRenderedSaveValue:
             pytest.param({"dict": {"b": "x"}, "a": "{{ t }}"}, ("dict", "a", "dict", "b"), ("a",), id="beside-a-key-of-that-name"),
             pytest.param({"dict": {"a": "{{ t }}"}, "a": "x"}, ("dict", "dict", "dict", "a", "dict", "a"), ("dict", "a"), id="within-a-key-of-that-name"),
             pytest.param({"dict": "{{ t }}"}, ("dict", "dict", "dict", "a"), ("dict",), id="at-a-key-of-that-name"),
+            pytest.param([{"dict": 1, "a": "{{ t }}"}], ("list", 0, "dict", "a", "dict", "b"), (0, "a"), id="in-a-list"),
+            pytest.param({"dict": 1, "a": "{{ t }}"}, ("json-or-python[...]", "dict", "a", "dict", "b"), ("a",), id="after-a-tag-of-the-value-s-own"),
         ],
     )
     def test_a_json_object_s_tag_is_not_read_as_a_key(self, value, loc, keys):
         """Pydantic puts ``dict`` before each key of a JSON value's objects.
         Read as a key, it led past the template, and the location showed what
         was in the value the template rendered."""
-        found, at, _ = rendering_module._declared_at(value, loc)
-        assert (found, at) == (keys, "{{ t }}")
+        found, at, _ = rendering_module._declared_at(JsonBody(json=value), ("json", "json", *loc))
+        assert (found, at) == (("json", *keys), "{{ t }}")
+
+    @pytest.mark.parametrize(
+        ("render", "start"),
+        [
+            pytest.param(
+                lambda context: render_save(RegexSave.model_validate({"regex": {"dict": {"pattern": "(a)", "group": "{{ text }}"}, "capture": "b"}}), context),
+                [
+                    "'save.regex.dict.group' was declared as '{{ text }}' but rendered to a value that is not valid there (str):",
+                    "3 validation errors for RegexSave",
+                    "regex.dict.capture.group.constrained-int",
+                ],
+                id="regex",
+            ),
+            pytest.param(
+                lambda context: rendered_match(ConnectionExpect.model_validate({"match": {"dict": {"gt": "{{ text }}"}, "matcher": 1}, "timeout": 1}).match, context),
+                ["3 validation errors for match", "dict.matcher.gt.int"],
+                id="expect-match",
+            ),
+            pytest.param(
+                lambda context: rendered_match(ConnectionExpect.model_validate({"match": {"a": {"eq": {"dict": 1, "b": "{{ bag }}"}}}, "timeout": 1}).match, context),
+                ["2 validation errors for match", ".dict.b"],
+                id="object-of-a-matcher",
+            ),
+            pytest.param(
+                lambda context: render_declared(ConnectionStep.model_validate({"name": "c", "send": {"a": {"dict": 1, "b": "{{ bag }}"}}}), context, "connection"),
+                ["3 validation errors for ConnectionStep", ".dict.b"],
+                id="send",
+            ),
+            pytest.param(
+                lambda context: render_declared(Request.model_validate({"url": "http://t/", "body": {"files": {"dict": "{{ bag }}", "object": "f.bin"}}}), context, "request"),
+                ["1 validation error for Request", "body.files.files.dict"],
+                id="files",
+            ),
+        ],
+    )
+    def test_a_key_named_as_one_of_pydantic_s_tags(self, render, start):
+        """A scenario may name a variable, an expression or a file ``dict``
+        beside one named as the tag that follows in an error's location: read
+        otherwise than as the key it is there, it led to the text of the
+        other, and the report showed what the template rendered."""
+        with pytest.raises((StageExecutionError, ValidationError)) as excinfo:
+            render({"text": CANARY, "bag": {CANARY: {1}}})
+        assert all(line.endswith(end) for line, end in zip(str(excinfo.value).split("\n"), start, strict=False))
+        assert CANARY not in str(excinfo.value)
 
 
 CANARY = "s3cret-CANARY"
 
 # What a template renders where something else is taken: text, text that is no
-# expression of any kind, a list and objects holding it, as a value and as a
-# key, and an object no JSON text holds, refused where any JSON value is taken.
-WRONG = [CANARY, f"({CANARY}[", [CANARY], {"k": CANARY}, {CANARY: 1}, {CANARY: {1}}, SimpleNamespace(k=CANARY)]
+# expression of any kind, text holding a lone surrogate (which JSON's `\ud800`
+# is read as, and pydantic cannot encode in a message), a list and objects
+# holding it, as a value and as a key, and an object no JSON text holds, refused
+# where any JSON value is taken.
+WRONG = [CANARY, f"({CANARY}[", f"{CANARY}\ud800", [CANARY], {"k": CANARY}, {f"{CANARY}\ud800": 1}, {CANARY: {1}}, SimpleNamespace(k=CANARY)]
 
 _COMBINATIONS = {"combinations": [{"a": 1, "b": "x"}, {"a": 2, "b": "y"}], "ids": ["x", "y"]}
 _THRESHOLDS = {"min_success_ratio": 0.5, "max_mean_ms": 1, "max_p50_ms": 1, "max_p95_ms": 1, "max_p99_ms": 1, "min_rps": 1}
 _PARALLEL = {"max_concurrency": 1, "calls_per_sec": 1, "max_rate_limit_delay": 1, "collect_saves": True, "thresholds": _THRESHOLDS, "stats_as": "stats"}
 _TEXT_CHECKS = {"contains": "a", "not_contains": "b", "matches": "a", "not_matches": "b"}
-_MATCHER = {"eq": {"a": [1]}, "ne": {"a": [1]}, "gt": 1, "ge": 1, "lt": 1, "le": 1, **_TEXT_CHECKS, "type": "string", "length": 1}
+_MATCHER = {"eq": {"a": [1]}, "ne": {"dict": 1, "a": [1]}, "gt": 1, "ge": 1, "lt": 1, "le": 1, **_TEXT_CHECKS, "type": "string", "length": 1}
 _FUNCTIONS = ["m:f", {"name": "m:f", "kwargs": {"a": {"b": [1]}}}]
 _FILE = {"content": "a", "filename": "f", "content_type": "text/plain"}
 
 # The blocks the guard renders, by the name their messages give them, as a
 # scenario writes them: between a block's rows, each field is set of each
-# model the block can hold (`test_the_blocks_set_every_field`).
+# model the block can hold (`test_the_blocks_set_every_field`). Keys the
+# scenario chooses are named as the tags of an error's location, too.
 BLOCKS = [
     ("save", JMESPathSave, {"description": "d", "jmespath": {"a": "b"}}),
-    ("save", RegexSave, {"description": "d", "regex": {"a": "b", "c": {"pattern": "(a)", "group": 1, "all": True}}}),
+    ("save", RegexSave, {"description": "d", "regex": {"a": "b", "dict": {"pattern": "(a)", "group": 1, "all": True}, "capture": "b"}}),
     ("save", UserFunctionsSave, {"description": "d", "user_functions": _FUNCTIONS}),
     (
         "verify",
@@ -720,8 +771,8 @@ BLOCKS = [
         {
             "description": "d",
             "status": [200, "2xx"],
-            "headers": {"A": "b", "C": _TEXT_CHECKS},
-            "jmespath": {"a": [1, {"b": 1}], "c": _MATCHER},
+            "headers": {"A": "b", "dict": _TEXT_CHECKS, "matcher": "b"},
+            "jmespath": {"a": [1, {"b": 1}], "dict": _MATCHER, "matcher": 1, "value": 1},
             "expressions": ["{{ 1 }}"],
             "user_functions": _FUNCTIONS,
             "body": {"schema": {"type": "object", "properties": {"a": {"type": "string"}}}, **{check: [text] for check, text in _TEXT_CHECKS.items()}},
@@ -758,9 +809,9 @@ BLOCKS = [
             (False, {"binary": "f.bin"}),
             (False, {"bytes": "{{ b }}"}),
             (False, {"msgpack": {"a": [1]}}),
-            (False, {"files": {"a": "f.bin", "b": ["f.bin", _FILE]}}),
-            (False, {"multipart": {"fields": {"a": "b", "c": [1, True]}, "files": {"a": {"path": "f.bin"}, "b": [{"base64": "YQ=="}]}}}),
-            (False, {"graphql": {"query": "query A($v: Int) { a(v: $v) } query B { b }", "variables": {"v": {"w": 1}}, "operation_name": "A"}}),
+            (False, {"files": {"a": "f.bin", "dict": ["f.bin", _FILE], "list": "f.bin", "object": "f.bin"}}),
+            (False, {"multipart": {"fields": {"a": "b", "c": [1, True]}, "files": {"dict": {"path": "f.bin"}, "b": [{"base64": "YQ=="}], "object": "f.bin"}}}),
+            (False, {"graphql": {"query": "query A($v: Int) { a(v: $v) } query B { b }", "variables": {"v": {"dict": 1, "w": 1}}, "operation_name": "A"}}),
         ]
     ),
 ]
@@ -835,7 +886,7 @@ class TestNothingRenderedIsShown:
             # The template is named, but where the check is of the object that
             # holds it: a group the pattern has, as many ids as values, the
             # same names in every combination.
-            assert unnamed <= {("regex", "c", "pattern"), ("foreach", 0, "individual", "a"), ("foreach", 1, "combinations")}
+            assert unnamed <= {("regex", "dict", "pattern"), ("foreach", 0, "individual", "a"), ("foreach", 1, "combinations")}
         # What takes any value: a function's arguments, a parameter set's
         # values, a query parameter's, a form field's, a body packed as it is,
         # and an expression, whose value is the check's to judge.

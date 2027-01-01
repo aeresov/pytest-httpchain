@@ -530,9 +530,16 @@ def _declared_at(declared: Any, loc: tuple[int | str, ...]) -> tuple[_Keys, Any,
     ``loc`` is read as far as it names a field, a key or an index of what is
     declared. What else it holds is passed over: the tags pydantic gives the
     members of a union, and from a template on, which is a string, where the
-    error is within what the template rendered."""
+    error is within what the template rendered.
+
+    A key the scenario chose can have a tag's name, and is told from it by
+    where it is: an object within a JSON value has the tag ``dict`` ahead of
+    its key, and one that maps a model's names (a ``regex`` save's variables,
+    an ``expect.match``'s expressions, a message's keys) has its key first."""
     keys: _Keys = ()
     read = 0
+    # Whether an object here is within a JSON value, its ``dict`` not yet read.
+    tagged = False
     for i, key in enumerate(loc, start=1):
         match declared:
             case RootModel():
@@ -541,13 +548,15 @@ def _declared_at(declared: Any, loc: tuple[int | str, ...]) -> tuple[_Keys, Any,
             case BaseModel() if i == read + 1 and isinstance(declared, TOLD_BY_A_KEY):
                 # Its tag, which a field of it is named too.
                 continue
-            case dict() if i == read + 1 and key == "dict" and i < len(loc) and loc[i] in declared:
-                # The tag of an object within a JSON value, ahead of its key:
-                # no key, though the object may hold one of that name.
+            case dict() if tagged:
+                tagged = key != "dict"
                 continue
             case BaseModel() if key in type(declared).model_fields:
+                # The models whose objects are JSON values.
+                tagged = isinstance(declared, JsonBody | JMESPathMatcher)
                 declared = getattr(declared, str(key))
             case dict() if key in declared:
+                tagged = True
                 declared = declared[key]
             case list() | tuple() if isinstance(key, int) and key < len(declared):
                 declared = declared[key]

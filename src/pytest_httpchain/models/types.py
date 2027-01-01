@@ -293,10 +293,10 @@ def regex_group(pattern: re.Pattern[str], group: int | str | None) -> int | str:
     if isinstance(group, int):
         if group > pattern.groups:
             count = "no groups" if not pattern.groups else "1 group" if pattern.groups == 1 else f"{pattern.groups} groups"
-            raise ValueError(f"regex '{pattern.pattern}' has no group {group} (it has {count}; 0 is the whole match)")
+            raise ValueError(f"regex '{_printable(pattern.pattern)}' has no group {group} (it has {count}; 0 is the whole match)")
     elif group not in pattern.groupindex:
         names = f"its named groups: {', '.join(map(repr, pattern.groupindex))}" if pattern.groupindex else "it has no named groups"
-        raise ValueError(f"regex '{pattern.pattern}' has no group named {group!r} ({names})")
+        raise ValueError(f"regex '{_printable(pattern.pattern)}' has no group named {group!r} ({names})")
     return group
 
 
@@ -442,8 +442,8 @@ def _tell_operations_apart(operations: list[Any]) -> None:
 
 def _printable(text: str) -> str:
     """``text`` as an error message may hold it: a lone surrogate, which a
-    parser's message can quote from the query, escaped, as pydantic cannot
-    encode one."""
+    name or a pattern can hold and a parser's message quote from the query,
+    escaped, as pydantic cannot encode one."""
     return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
@@ -733,7 +733,7 @@ def validate_keyword_arg_name(v: str) -> str:
     Soft keywords (``type``, ``match``, ``case``, ``_``) are valid parameter
     names, unlike template variables."""
     if not v.isidentifier() or keyword.iskeyword(v):
-        raise ValueError(f"Invalid keyword argument name: '{v}'")
+        raise ValueError(f"Invalid keyword argument name: '{_printable(v)}'")
     return v
 
 
