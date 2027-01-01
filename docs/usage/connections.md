@@ -144,7 +144,7 @@ def ack_accepted(message: dict) -> bool:
     return message["body"]["status"] == "ACCEPTED"
 ```
 
-HTTP-only settings have nothing to work on here and are refused on a connection stage (`HTTPCHAIN041`): `verify.status`, `verify.headers`, the body text checks (`verify.body.contains`, `not_contains`, `matches`, `not_matches`), `save.regex`, `response_codec`, `parallel` and reading `response`. A stage without a message (no `expect` and no `open: true`, or an `absent` expect) cannot run the checks that need one (`HTTPCHAIN043`).
+HTTP-only settings have nothing to work on here and are refused on a connection stage (`HTTPCHAIN041`): `verify.status`, `verify.headers`, the body text checks (`verify.body.contains`, `not_contains`, `matches`, `not_matches`), `save.regex`, `response_codec`, `parallel` and reading `response`. A stage without a message (no `expect` and no `open: true`, or an `absent` expect) cannot run the checks that need one (`HTTPCHAIN043`). A stage that never runs is held to none of this, nor to naming a declared connection (`HTTPCHAIN042`): one a mark keeps pytest from calling (`skip`, `xfail(run=False)`), or one with `skip_if: true`.
 
 ## Retries
 
