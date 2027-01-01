@@ -36,7 +36,7 @@ from pytest_httpchain.errors import RequestError, StageExecutionError, Verificat
 from pytest_httpchain.redaction import DEFAULT_REDACTION, SHOWN_BYTES, Redaction, cut, shown_bytes
 from pytest_httpchain.userfunc import UserFunctionError, import_adapter
 from pytest_httpchain.utils import INTERRUPTS as _INTERRUPTS
-from pytest_httpchain.utils import describe_exception, exception_text
+from pytest_httpchain.utils import describe_exception, exception_text, seconds_text
 
 logger = logging.getLogger(__name__)
 
@@ -1038,7 +1038,7 @@ def expect_failure(
         case "absent" if outcome.unseen:
             # Not "nothing arrived": what was dropped unseen may have matched.
             return VerificationError(
-                f"Stage '{stage}': cannot tell that no message on connection '{connection}' matched {declared_match(match)} within {timeout:g} s: {unseen}. "
+                f"Stage '{stage}': cannot tell that no message on connection '{connection}' matched {declared_match(match)} within {seconds_text(timeout)} s: {unseen}. "
                 f"Raise connections.{connection}.inbox_limit.",
                 retryable=False,
             )
@@ -1048,7 +1048,7 @@ def expect_failure(
             assert outcome.taken is not None, "an absent expect that saw a message has it"
             shown = shown_message(redaction.message(outcome.taken.message))
             return VerificationError(
-                f"Stage '{stage}': a message on connection '{connection}' matched {declared_match(match)} within {timeout:g} s, where none should: "
+                f"Stage '{stage}': a message on connection '{connection}' matched {declared_match(match)} within {seconds_text(timeout)} s, where none should: "
                 f"message #{outcome.taken.seq}, {outcome.taken.at:.3f} s {'after the send' if sent else 'from the wait'}: {shown}",
                 retryable=False,
             )
@@ -1062,14 +1062,14 @@ def expect_failure(
             error.__cause__ = outcome.end.error
             return error
         case "timeout" if mode == "closed":
-            return VerificationError(f"Stage '{stage}': connection '{connection}' did not close within {timeout:g} s")
+            return VerificationError(f"Stage '{stage}': connection '{connection}' did not close within {seconds_text(timeout)} s")
         case "timeout":
             arrived = len(outcome.considered)
             first_error = next((arrival.miss for arrival in outcome.considered if arrival.miss is not None and arrival.miss.error), None)
             evaluation = f"; the first that could not be evaluated: {first_error.reason}" if first_error is not None else ""
             dropped = f"; {unseen}" if outcome.unseen else ""
             return VerificationError(
-                f"Stage '{stage}': no message on connection '{connection}' matched {declared_match(match)} within {timeout:g} s "
+                f"Stage '{stage}': no message on connection '{connection}' matched {declared_match(match)} within {seconds_text(timeout)} s "
                 f"({count(arrived, 'message')} arrived {'after the send' if sent else 'while it waited'}){evaluation}{dropped}"
             )
     raise RuntimeError(f"Unhandled expect result: {outcome.result}")

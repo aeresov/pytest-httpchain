@@ -6,7 +6,8 @@ body as the reports capture it (`request_content`), what parsing JSON raises
 on bad input (`JSON_PARSE_ERRORS`), and, for an exception user code raised,
 whether it is an interrupt the catch-alls let through to pytest
 (`INTERRUPTS`, re-exported from errors) and how it is described
-(`exception_text`, `describe_exception`).
+(`exception_text`, `describe_exception`), and how a message writes a timeout's
+seconds (`seconds_text`).
 
 ``process_substitutions`` raises ``StageExecutionError`` even when called at
 collection time (the collection caller re-wraps it into a ``CollectError``)
@@ -263,3 +264,11 @@ def describe_exception(e: BaseException) -> str:
     `exception_text`'s. One without a message is its type alone."""
     text = exception_text(e)
     return f"{type(e).__name__}: {text}" if text else type(e).__name__
+
+
+def seconds_text(seconds: float) -> str:
+    """The seconds of a timeout as a failure or a report section quotes them,
+    an HTTP request's and a connection stage's wait alike: as the scenario
+    writes them, 30 and not 30.0, and every digit of 100000.5. ``:g`` keeps
+    six, and writes a million as 1e+06."""
+    return str(int(seconds)) if seconds.is_integer() else repr(seconds)

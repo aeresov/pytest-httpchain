@@ -112,7 +112,7 @@ from pytest_httpchain.stage_settings import (
 from pytest_httpchain.templates import NullNameError, TemplatesError, UndefinedNameError, walk
 from pytest_httpchain.utils import INTERRUPTS as _INTERRUPTS
 from pytest_httpchain.utils import describe_exception as _describe_exception
-from pytest_httpchain.utils import process_substitutions
+from pytest_httpchain.utils import process_substitutions, seconds_text
 from pytest_httpchain.warnings import ScenarioValidationWarning
 from pytest_httpchain.wire_codec import RESPONSE_CODEC_EXTENSION, ResponseCodec
 
@@ -327,14 +327,14 @@ def _timeout_error(e: httpx.TimeoutException, redaction: Redaction) -> RequestEr
     out"): a server that cannot be reached, one that stopped answering and a
     pool with no connection free all read the same. The seconds are those of
     the request the exception names, when it names one, as the scenario
-    writes them: 30, not 30.0, and every digit of 100000.5.
+    writes them (`seconds_text`).
     """
     for kind, (key, wait, unsaid) in _TIMEOUT_WAITS.items():
         if isinstance(e, kind):
             request = _error_request(e)
             timeouts = request.extensions.get("timeout") if request is not None else None
             seconds = timeouts.get(key) if isinstance(timeouts, dict) else None
-            limit = f" (timeout {int(seconds) if seconds.is_integer() else seconds!r} s)" if isinstance(seconds, int | float) else ""
+            limit = f" (timeout {seconds_text(seconds)} s)" if isinstance(seconds, int | float) else ""
             return _request_error(f"HTTP request timed out {wait}{limit}", e, redaction, unsaid)
     return _request_error("HTTP request timed out", e, redaction)
 

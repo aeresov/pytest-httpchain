@@ -20,7 +20,7 @@ import msgpack
 from pytest_httpchain.body_redaction import Multipart, MultipartPart, copy_body, copy_response, split_multipart
 from pytest_httpchain.connections import LATE_WINDOW, Arrival, ConnectionExchange, count, dumped_match
 from pytest_httpchain.redaction import DEFAULT_REDACTION, REDACTED, Redaction
-from pytest_httpchain.utils import JSON_PARSE_ERRORS, request_content, response_text
+from pytest_httpchain.utils import JSON_PARSE_ERRORS, request_content, response_text, seconds_text
 from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, RESPONSE_CODEC_EXTENSION, is_msgpack_content_type, selected_codec, timestamp_text, unpack_msgpack
 
 _MAX_BODY_CHARS = 1000
@@ -355,7 +355,7 @@ def format_connection_exchange(exchange: ConnectionExchange, redaction: Redactio
                 lines.extend(("Expect: no message matching", declared) if "\n" in declared else (f"Expect: no message matching {declared}",))
             case _:
                 lines.extend(("Expect:", declared) if "\n" in declared else (f"Expect: {declared}",))
-        timing = f"Timeout: {exchange.timeout:g} s" if exchange.timeout is not None else "Timeout: not rendered"
+        timing = f"Timeout: {seconds_text(exchange.timeout)} s" if exchange.timeout is not None else "Timeout: not rendered"
         if exchange.waited is not None:
             timing += f", waited {exchange.waited:.3f} s"
         lines.append(timing)

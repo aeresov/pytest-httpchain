@@ -7,7 +7,17 @@ import pytest_httpchain.templates.substitution as substitution_module
 from pytest_httpchain.errors import StageExecutionError
 from pytest_httpchain.models import FunctionsSubstitution, UserFunctionKwargs, UserFunctionName, VarsNamespace, VarsSubstitution
 from pytest_httpchain.templates import TemplatesError
-from pytest_httpchain.utils import describe_exception, exception_text, make_marker, parse_marker, path_segment, process_substitutions, request_content, xdist_group_names
+from pytest_httpchain.utils import (
+    describe_exception,
+    exception_text,
+    make_marker,
+    parse_marker,
+    path_segment,
+    process_substitutions,
+    request_content,
+    seconds_text,
+    xdist_group_names,
+)
 from tests.unit.helpers import RecordingLayer, strict_markers
 
 # The functions these tests import live in a module of their own; see its
@@ -318,3 +328,32 @@ def test_exception_text(error, text):
     """An exception's text, a placeholder where its str() raises: the
     message `describe_exception` shows, and a closed connection's detail."""
     assert exception_text(error) == text
+
+
+@pytest.mark.parametrize(
+    ("seconds", "written"),
+    [
+        pytest.param(30, "30", id="whole"),
+        # What the models make of a whole number.
+        pytest.param(30.0, "30", id="whole-float"),
+        pytest.param(0.25, "0.25", id="fraction"),
+        pytest.param(0.00001, "1e-05", id="python-s-own-form-of-a-small-one"),
+        # Six digits were all ``:g`` wrote: 1e+06, 100000 and 0.123457.
+        pytest.param(1000000, "1000000", id="a-million"),
+        pytest.param(1000000.0, "1000000", id="a-million-as-a-float"),
+        pytest.param(100000.5, "100000.5", id="seven-digits"),
+        pytest.param(0.1234567, "0.1234567", id="seven-decimals"),
+    ],
+)
+def test_seconds_are_written_as_the_scenario_writes_them(seconds, written):
+    """The seconds of a timeout, as a failure or a report section quotes
+    them: an HTTP request's, a connection stage's wait."""
+    assert seconds_text(seconds) == written
+
+
+def test_seconds_of_up_to_six_digits_read_as_g_wrote_them():
+    """The messages wrote them with ``:g`` before, which is exact up to six
+    significant digits below a million: for those nothing reads otherwise."""
+    digits = [*range(1, 1000), *range(100000, 1000000, 4999), 999999]
+    values = [float(f"{n}e{exponent}") for n in digits for exponent in range(-9, 1)]
+    assert [seconds_text(value) for value in values] == [f"{value:g}" for value in values]

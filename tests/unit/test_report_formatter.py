@@ -838,6 +838,15 @@ class TestConnectionExchange:
             ]
         )
 
+    @pytest.mark.parametrize(
+        ("timeout", "written"), [(5.0, "5"), (0.05, "0.05"), (1000000.0, "1000000"), (0.1234567, "0.1234567")], ids=["whole", "fraction", "a-million", "seven-decimals"]
+    )
+    def test_the_timeout_is_written_as_the_scenario_writes_it(self, timeout, written):
+        """As the stage's failure writes it (`utils.seconds_text`): ``:g``
+        wrote a million as 1e+06, and six digits of any other."""
+        section = format_connection_exchange(self._exchange(timeout=timeout, mode="message", waited=0.5, result="timeout"))
+        assert f"Timeout: {written} s, waited 0.500 s" in section.splitlines()
+
     def test_timeout_lists_what_was_considered_late_and_left_out(self):
         match = ConnectionExpect.model_validate({"match": {"id": 2, "n": {"gt": 1}}}).match
         exchange = self._exchange(

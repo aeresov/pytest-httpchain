@@ -24,8 +24,10 @@ from pytest_httpchain.adapter import ADAPTER_METHODS
 from pytest_httpchain.connections import (
     DEBUG_INFO_LIMIT,
     LATE_WINDOW,
+    Arrival,
     Connections,
     ExchangeRecord,
+    ExpectOutcome,
     MessageValueError,
     Miss,
     ReaderEnd,
@@ -1042,6 +1044,39 @@ class TestExpect:
 
         with pytest.raises(VerificationError, match="gt must resolve"):
             session.expect(unusable, 30, after=None, since=0)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "mode", "message"),
+    [
+        pytest.param(
+            ExpectOutcome("timeout", 1.0), "message", "no message on connection 'dev' matched any message within {seconds} s (0 messages arrived while it waited)", id="no-match"
+        ),
+        pytest.param(ExpectOutcome("timeout", 1.0), "closed", "connection 'dev' did not close within {seconds} s", id="not-closed"),
+        pytest.param(
+            ExpectOutcome("seen", 0.5, taken=Arrival(1, 0.25, {"n": 2})),
+            "absent",
+            "a message on connection 'dev' matched any message within {seconds} s, where none should: message #1, 0.250 s from the wait: {{\"n\": 2}}",
+            id="absent-seen",
+        ),
+        pytest.param(
+            ExpectOutcome("absent", 1.0, unseen=1),
+            "absent",
+            "cannot tell that no message on connection 'dev' matched any message within {seconds} s: "
+            "1 message was dropped by the connection's inbox_limit before the stage could look at it. Raise connections.dev.inbox_limit.",
+            id="absent-unseen",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("timeout", "seconds"), [(5.0, "5"), (0.05, "0.05"), (1000000.0, "1000000"), (0.1234567, "0.1234567")], ids=["whole", "fraction", "a-million", "seven-decimals"]
+)
+def test_a_wait_s_seconds_are_written_as_the_scenario_writes_them(outcome, mode, message, timeout, seconds):
+    """The ``timeout`` of an expect, in every failure that quotes it
+    (`utils.seconds_text`): ``:g`` wrote a million as 1e+06, and six digits of
+    any other."""
+    failure = expect_failure(outcome, stage="s", connection="dev", match=None, timeout=timeout, mode=mode, sent=False, reopens=False, ended_before=False)
+    assert str(failure) == "Stage 's': " + message.format(seconds=seconds)
 
 
 def test_declared_match_shows_templates_as_written():
