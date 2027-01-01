@@ -1056,6 +1056,16 @@ def _verify_body_schema(schema: Any, body: _StructuredBody, scenario_dir: Path |
         # target is meta-checked then, and named, as `validate --deep` names it.
         failures.add(f"Cannot validate against {body_schema.where}: {e}", cause=e, retryable=False)
     except Exception as e:
+        if _pattern_met_binary_key(e, response_json):
+            # The body's, not the schema's: another response may have no
+            # such key, so it is retryable, as a key of another kind is
+            # (`_parse_failure`). Nothing of the body is said.
+            failures.add(
+                "Cannot validate schema, response is MessagePack with map keys that are not text (binary), "
+                "which a patternProperties of the schema cannot read: JSON Schema addresses text keys only",
+                cause=e,
+            )
+            return
         # Whatever else validating raises. It gets here three ways: a
         # reference's target whose meta-check ran out of the stack a deep
         # validation left it (`body_schema._raise_if_invalid`), so what its
@@ -1066,6 +1076,37 @@ def _verify_body_schema(schema: Any, body: _StructuredBody, scenario_dir: Path |
         # plugin's own, in the reference handling validation goes through. The
         # message speaks to the first.
         failures.add(f"Cannot validate against {body_schema.where}, a schema it references is not valid: {schema_error_text(e)}", cause=e, retryable=False)
+
+
+def _pattern_met_binary_key(error: Exception, body: Any) -> bool:
+    """Whether validating ``body`` raised ``error`` for a regular expression
+    of the schema held to a binary key: a TypeError that ``re`` raised, over
+    a body that has such a key, which a MessagePack map may (`unpack_msgpack`
+    reads one; no JSON has it, and a connection's message is keyed by text).
+
+    jsonschema matches each ``patternProperties`` pattern against every key
+    of an object, as it is, and looks for those keys again for an
+    ``additionalProperties`` or ``unevaluatedProperties`` beside them. It
+    holds a regular expression to nothing else that may be bytes: ``pattern``
+    and ``format`` are for what it takes for a string, which bytes are not.
+    """
+    if not isinstance(error, TypeError):
+        return False
+    traceback = error.__traceback__
+    while traceback is not None and traceback.tb_next is not None:
+        traceback = traceback.tb_next
+    if traceback is None or traceback.tb_frame.f_globals.get("__name__") != "re":
+        return False
+    pending = [body]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if any(isinstance(key, bytes) for key in value):
+                return True
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    return False
 
 
 def _response_data(response: Subject, error: type[StageExecutionError], purpose: str, codec: ResponseCodec) -> Any:

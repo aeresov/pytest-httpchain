@@ -9,9 +9,11 @@ import collections
 import enum
 import functools
 import json
+import operator
 import re
 from collections import ChainMap
 from http import HTTPStatus
+from typing import Any
 
 import httpx
 import jsonschema
@@ -19,7 +21,7 @@ import msgpack
 import pytest
 
 from pytest_httpchain import failure_text
-from pytest_httpchain.body_schema import ReferenceBounds
+from pytest_httpchain.body_schema import BodySchema, ReferenceBounds
 from pytest_httpchain.errors import SaveError, VerificationError
 from pytest_httpchain.models import (
     JSON_TYPE_NAMES,
@@ -54,6 +56,9 @@ from pytest_httpchain.templates import TemplatesError
 from pytest_httpchain.userfunc import UserFunctionError
 from tests.unit import response_steps_test_helpers
 from tests.unit.helpers import LOADABLE_BUT_DEEP, NOT_FOUND, TOO_DEEP_TO_PARSE, TOO_DEEP_TO_WALK, Proxy, nested, on_bounded_stack
+
+# Bytes as a value of any type, for what refuses them to be called with them.
+_BYTES: Any = b"x"
 
 NOT_JSON = httpx.Response(200, content=b"not json", headers={"content-type": "text/plain"})
 # The decoder raises RecursionError, which is not a ValueError: a narrower except
@@ -1027,6 +1032,60 @@ class TestSchemaFailureIsBounded:
         with pytest.raises(VerificationError) as failure:
             process_verify(Verify.model_validate({"body": {"schema": {"required": ["phone"]}}}), _msgpack(body), redaction=NO_REDACTION)
         assert str(failure.value) == "Body schema validation failed: 'phone' is a required property, at $\nValue (object): (not JSON: holds a map key that is not text)"
+
+    @pytest.mark.parametrize(
+        "schema",
+        [
+            pytest.param({"patternProperties": {"^x": {"type": "integer"}}}, id="pattern-properties"),
+            pytest.param({"properties": {"nested": {"patternProperties": {"^x": {"type": "integer"}}}}}, id="below"),
+            pytest.param({"properties": {"rows": {"items": {"patternProperties": {"^x": {"type": "integer"}}}}}}, id="in-an-array-alone"),
+            # Each looks for the keys the patterns beside it match.
+            pytest.param({"patternProperties": {"^x": {}}, "additionalProperties": {"type": ["integer", "string", "object"]}}, id="additional-properties-beside"),
+            pytest.param({"patternProperties": {"^x": {}}, "unevaluatedProperties": {"type": ["integer", "string", "object"]}}, id="unevaluated-properties-beside"),
+            pytest.param({"$ref": "#/$defs/keyed", "$defs": {"keyed": {"patternProperties": {"^x": {"type": "integer"}}}}}, id="referenced"),
+        ],
+    )
+    @pytest.mark.parametrize("redaction", [DEFAULT_REDACTION, NO_REDACTION], ids=["default", "disabled"])
+    def test_pattern_properties_over_a_binary_key_of_a_msgpack_body(self, schema, redaction):
+        """jsonschema matches a ``patternProperties`` pattern against every
+        key, and ``re`` refuses bytes: the failure blamed the schema (``a
+        schema it references is not valid: cannot use a string pattern on a
+        bytes-like object``), and no attempt retried it. It is the body's
+        key that cannot be read, which another response may not have, said
+        as for a key of another kind; nothing of the body is shown."""
+        body = {"password": "s3cret", b"raw": 1, "id": 7, "nested": {b"k": 1, "x": 1}}
+        if "rows" in schema.get("properties", {}):
+            body = {"password": "s3cret", "rows": [{"x": 1}, {b"k": 1}]}
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"body": {"schema": schema}}), _msgpack(body), redaction=redaction)
+        assert str(failure.value) == (
+            "Cannot validate schema, response is MessagePack with map keys that are not text (binary), "
+            "which a patternProperties of the schema cannot read: JSON Schema addresses text keys only"
+        )
+        assert failure.value.retryable is True
+
+    def test_pattern_properties_beside_a_binary_key_they_are_not_held_to(self):
+        """Where no pattern meets the key, the schema is checked."""
+        body = {b"raw": 1, "nested": {"x1": "one"}}
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"body": {"schema": {"properties": {"nested": {"patternProperties": {"^x": {"type": "integer"}}}}}}}), _msgpack(body))
+        assert str(failure.value).startswith("Body schema validation failed: 'one' is not of type 'integer'")
+
+    @pytest.mark.parametrize(
+        ("body", "raised"),
+        [
+            # Another crash over a body keyed by binary is not the key's.
+            pytest.param({b"raw": 1}, lambda: operator.lt(1, "a"), id="type-error-of-another-kind"),
+            # Nor is the same crash over a body that has no such key.
+            pytest.param({"raw": 1}, lambda: re.search("a", _BYTES), id="no-binary-key"),
+        ],
+    )
+    def test_crash_that_is_not_a_pattern_meeting_a_binary_key_is_left_to_the_schema(self, monkeypatch, body, raised):
+        monkeypatch.setattr(BodySchema, "validate", lambda self, instance: raised())
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"body": {"schema": {"type": "object"}}}), _msgpack(body))
+        assert str(failure.value).startswith("Cannot validate against inline body schema, a schema it references is not valid: ")
+        assert failure.value.retryable is False
 
     @pytest.mark.parametrize("redaction", [DEFAULT_REDACTION, NO_REDACTION], ids=["default", "disabled"])
     @pytest.mark.parametrize(
