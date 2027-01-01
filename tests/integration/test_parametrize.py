@@ -248,12 +248,42 @@ def test_each_parameter_set_is_a_run_of_its_own(pytester, region, marks, plugin,
     result.assert_outcomes(passed=stages_of_a_run * (runs - skipped), skipped=stages_of_a_run * skipped)
 
 
-def test_a_stage_picked_for_a_value_listed_twice_gets_its_own_run_alone(run_scenario):
+THE_SECOND_RUN = ["login[e1] PASSED", "create[a-e1] PASSED", "create[b-e1] PASSED", "read[e1] PASSED"]
+
+
+@pytest.mark.parametrize(
+    ("args", "first", "second"),
+    [
+        pytest.param(("test_inline.http.json::inline::test 2 - read[e1]",), [], THE_SECOND_RUN, id="by-its-node-id"),
+        pytest.param(("-k", "read and e1"), [], THE_SECOND_RUN, id="by-k"),
+        # The first run is left without its ``login``, and does not go on the second's.
+        pytest.param(
+            ("--deselect", "test_inline.http.json::inline::test 0 - login[e0]"),
+            ["create[a-e0] FAILED", "create[b-e0] SKIPPED", "read[e0] SKIPPED"],
+            THE_SECOND_RUN,
+            id="the-other-run-s-login-deselected",
+        ),
+    ],
+)
+def test_a_stage_picked_for_a_value_listed_twice_gets_its_own_run_alone(run_scenario, args, first, second):
     """``read`` of the second of two equal parameter sets is picked: the
-    stages before it in that run are added, and none of the first run's."""
-    result = run_scenario(_chain("region", marks=(_mark("['e', 'e']"),)), args=("-v", "test_inline.http.json::inline::test 2 - read[e1]"))
-    result.assert_outcomes(passed=4)
-    assert re.findall(r"test \d - (\w+\[[\w-]+\])", result.stdout.str()) == ["login[e1]", "create[a-e1]", "create[b-e1]", "read[e1]"]
+    stages before it in that run are added, and none of the first run's.
+    Which of two runs pytest puts first is its own to say."""
+    result = run_scenario(_chain("region", marks=(_mark("['e', 'e']"),)), args=("-v", *args))
+    assert outcomes(result) in (first + second, second + first)
+
+
+def test_the_last_failed_of_a_value_listed_twice_get_each_its_own_run(pytester, run_scenario, monkeypatch):
+    """``create[a]`` failed in both runs, and ``--lf`` picks the two: each is
+    run after the ``login`` of its own run. As one chain, both logins ran
+    first and the second ``create`` on what the first had saved."""
+    breaks = [{"verify": {"expressions": ["{{ trail == region + '.login' }}", "{{ env('BREAK', '') == '' or p != 'a' }}"]}}, {"save": {"jmespath": {"trail": "value"}}}]
+    monkeypatch.setenv("BREAK", "create")
+    result = run_scenario(_chain("region", marks=(_mark("['e', 'e']"),), create={"response": breaks}), args="-v")
+    one_run = ["login[{}] PASSED", "create[a-{}] FAILED", "create[b-{}] SKIPPED", "read[{}] SKIPPED"]
+    assert outcomes(result) == [stage.format(region) for region in ("e0", "e1") for stage in one_run]
+    monkeypatch.delenv("BREAK")
+    assert outcomes(pytester.runpytest("-v", "--lf")) == ["login[e0] PASSED", "create[a-e0] PASSED", "login[e1] PASSED", "create[a-e1] PASSED"]
 
 
 def test_a_failure_in_one_run_of_a_value_listed_twice_leaves_the_other_run_alone(run_scenario):
