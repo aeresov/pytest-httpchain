@@ -228,6 +228,15 @@ def test_contains_names_no_element_that_is_hidden():
     assert str(excinfo.value) == 'JMESPath \'passwords\' doesn\'t match: expected contains "[REDACTED]", got ["[REDACTED]"]'
 
 
+def test_contains_names_no_element_beside_a_hidden_one():
+    """The operand is hidden with what the expression found: an element
+    named as written like it would say what the operand is."""
+    response = _msgpack({"at": msgpack.Timestamp(1700000000, 0), "password": "s3cret"})
+    with pytest.raises(VerificationError) as excinfo:
+        process_verify(Verify.model_validate({"jmespath": {"[at, password]": {"contains": "2023-11-14T22:13:20Z"}}}), response)
+    assert str(excinfo.value) == 'JMESPath \'[at, password]\' doesn\'t match: expected contains "[REDACTED]", got ["2023-11-14T22:13:20Z", "[REDACTED]"]'
+
+
 def test_binary_found_is_told_from_the_text_of_its_hex_by_its_quotes():
     """Alone, binary is written without the quotes a string has, so an
     equality that found it needs no type named to tell the two apart; in an
@@ -2893,8 +2902,14 @@ class TestMessageSubject:
             pytest.param("length(items)", "length() needs string or array or object, got [1, 2] (array); JMESPath does not read the class _Items as an array", id="list-subclass"),
             # jmespath knows an OrderedDict by its name, and reads it as an object.
             pytest.param("abs(ordered)", 'abs() needs number, got {"a": 1} (object)', id="class-jmespath-knows"),
-            # Of a type the function takes none of: both are said.
-            pytest.param("abs(kind)", 'abs() needs number, got "pong" (string); JMESPath does not read the class _Kind as a string', id="of-another-type-too"),
+            # Given to a function of its elements: a plain list would be taken.
+            pytest.param("sum(items)", "sum() needs array-number, got [1, 2] (array); JMESPath does not read the class _Items as an array", id="list-subclass-of-elements"),
+            # Of a type the function does not take: its class is not why, and
+            # the plain value would fare no better.
+            pytest.param("abs(kind)", 'abs() needs number, got "pong" (string)', id="of-another-type"),
+            pytest.param("length(status)", "length() needs string or array or object, got 200 (number)", id="of-another-type-than-several"),
+            pytest.param("sum(kinds)", 'sum() needs array-number, got an array holding "pong" (string)', id="element-of-another-type"),
+            pytest.param("sum(tags)", 'sum() needs array-number, got {"a": [1]} (object)', id="object-for-an-array"),
             # An element of an array argument, which is of no mixed types.
             pytest.param("sum(codes)", "sum() needs array-number, got an array holding 200 (number); JMESPath does not read the class _Code as a number", id="element"),
             pytest.param(
@@ -2912,6 +2927,7 @@ class TestMessageSubject:
                 f"sort_by() needs its expression to give number for every element, {_NO_NAME_FOR_ONE}; JMESPath does not read the class _Code as a number",
                 id="by-key-unlike-first",
             ),
+            pytest.param("sort_by(odd, &k)", f"sort_by() needs its expression to give number for every element, {_NO_NAME_FOR_ONE}", id="by-key-of-another-type"),
             pytest.param("sort_by(rows, &k)", f"sort_by() needs its expression to give string or number for every element, {_NO_NAME_FOR_ONE}", id="by-first-key"),
             pytest.param(
                 "sort_by(tagged, &k)", f"sort_by() needs its expression to give string or number for every element, {_NO_NAME_FOR_ONE}", id="by-first-key-of-a-dict-subclass"
@@ -2923,7 +2939,8 @@ class TestMessageSubject:
         an enum's member, or a library's own text type, for a value of no
         type: the sentence said ``abs() needs number, got 200 (number)``, and
         ``an array of mixed types`` of one that holds numbers alone. It names
-        the class, which is what the adapter can change."""
+        the class, which is what the adapter can change, where the function
+        takes the type the class extends."""
 
         class _Items(list): ...
 
@@ -2934,9 +2951,11 @@ class TestMessageSubject:
             "tags": collections.defaultdict(list, a=[1]),
             "items": _Items([1, 2]),
             "codes": [_Code.OK],
+            "kinds": [1, _Kind.PONG],
             "mixed": [1, _Code.OK],
             "rows": [{"k": _Code.OK}, {"k": _Code.OK}],
             "unlike": [{"k": 1}, {"k": _Code.OK}],
+            "odd": [{"k": 1}, {"k": _Kind.PONG}],
             "tagged": [collections.defaultdict(list, k=_Code.OK)],
             "ordered": collections.OrderedDict(a=1),
         }

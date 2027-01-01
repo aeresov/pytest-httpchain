@@ -19,7 +19,7 @@ import functools
 import operator
 import re
 from collections import ChainMap
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, NoReturn
@@ -802,18 +802,16 @@ _JMESPATH_UNNAMED = "unknown"
 # reference gives for each one.
 _BY_FUNCTIONS = frozenset({"sort_by", "min_by", "max_by"})
 
-# The JSON types a class can be a subclass of.
-_SUBCLASSED = frozenset({"number", "string", "array", "object"})
 
-
-def _unread_class(value: Any) -> str:
-    """What a type error goes on with for a value that is of a JSON type and
-    that jmespath reads as of none, its class being a subclass of the type's,
-    under a name jmespath does not know: ``; JMESPath does not read the
-    class Code as a number``, which says what the adapter that returned it
-    can change. Nothing for any other value."""
+def _unread_class(value: Any, taken: Collection[str]) -> str:
+    """What a type error goes on with for a value of one of the JSON types
+    the function takes there (``taken``) that jmespath reads as of none, its
+    class being a subclass of the type's, under a name jmespath does not
+    know: ``; JMESPath does not read the class Code as a number``, which says
+    what the adapter that returned it can change. Nothing for any other
+    value: of another type, a plain one is refused the same."""
     kind, name = json_type(value), type(value).__name__
-    if kind not in _SUBCLASSED or name in jmespath.functions.TYPES_MAP:
+    if kind not in taken or name in jmespath.functions.TYPES_MAP:
         return ""
     return f"; JMESPath does not read the class {name} as {_A_TYPE[kind]}"
 
@@ -846,9 +844,10 @@ def _evaluation_error(error: Exception, hides: bool = False) -> str:
     A value of a connection's message may be of a JSON type and of a class
     jmespath does not read as that type (`_unread_class`): the sentence goes
     on to name the class, where it would else say ``abs() needs number, got
-    200 (number)`` and no more. Such an element is of no mixed types. Not for
-    the first element ``sort_by()`` holds, which is not what the expression
-    gave.
+    200 (number)`` and no more. Such an element is not said to be of mixed
+    types, nor is it where the array has others too: the error holds the
+    element alone. Not for the first element ``sort_by()`` holds, which is
+    not what the expression gave.
 
     ``hides`` says that something in the body is not to be shown. The value
     refused is then named by its type alone (``got a string``): it comes from
@@ -860,11 +859,12 @@ def _evaluation_error(error: Exception, hides: bool = False) -> str:
     value = error.current_value
     got = _A_TYPE[json_type(value)] if hides else f"{_shown(value)} ({json_type(value)})"
     unnamed = error.actual_type == _JMESPATH_UNNAMED
-    unread = _unread_class(value)
     if error.actual_type not in _JMESPATH_TYPE_NAMES and not unnamed:
-        element_type = json_type(value)
-        mixed = " of mixed types" if f"array-{element_type}" in error.expected_types and not unread else ""
+        taken = {each.removeprefix("array-") for each in error.expected_types}
+        unread = _unread_class(value, taken)
+        mixed = " of mixed types" if json_type(value) in taken and not unread else ""
         return f"{error.function_name}() needs {expected}, got an array{mixed} holding {got}{unread}"
+    unread = _unread_class(value, {each.partition("-")[0] for each in error.expected_types})
     if error.function_name in _BY_FUNCTIONS and not {"array", "expref"} & set(error.expected_types):
         # `sort_by()` refuses what its expression gave for the first element
         # with both the types it takes, and holds the element.

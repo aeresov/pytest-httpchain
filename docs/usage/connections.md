@@ -240,7 +240,7 @@ receive() returned tuple at body.items; return a list
 
 Protobuf's `MessageToDict` turns 64-bit integers into strings and bytes into base64. Convert them back, or compare against strings.
 
-A value may be of a class that extends one of these types, such as a member of an `IntEnum` or a `StrEnum`, or a library's own text type. A comparison reads it as the type it extends, so `"match": {"kind": "pong", "status": 200}` takes a message whose `kind` is `Kind.PONG` and whose `status` is `Code.OK`. A JMESPath function does not, since JMESPath knows a type by the name of its class, and the failure says so:
+A value may be of a class that extends one of these types, such as a member of an `IntEnum` or a `StrEnum`, or a library's own text type. A comparison reads it as the type it extends, so `"match": {"kind": "pong", "status": 200}` takes a message whose `kind` is `Kind.PONG` and whose `status` is `Code.OK`. A JMESPath function does not, since JMESPath knows a type by the name of its class, and where the function takes that type, the failure says so:
 
 ```text
 JMESPath 'abs(status)' cannot be evaluated against the message: abs() needs number, got 200 (number); JMESPath does not read the class Code as a number

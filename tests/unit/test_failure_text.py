@@ -1071,6 +1071,11 @@ _STAMP_TEXT = "2023-11-14T22:13:20Z"
         # Two long values are cut to the same text: no place is named where
         # the two differ by a key.
         pytest.param([{"a": "x" * 300, "b": 1}], {"a": "x" * 300, "c": 1}, "", id="cut-alike"),
+        # Nor where they differ by what JSON has: the first that is written as
+        # the operand is the one told of, or none.
+        pytest.param([{"a": "x" * 300, "b": "y" * len(_STAMP_TEXT)}, {"a": "x" * 300, "b": _STAMP}], {"a": "x" * 300, "b": _STAMP_TEXT}, "", id="first-of-two-cut-alike"),
+        # No path names a binary key.
+        pytest.param([{b"k": _STAMP}], {b"k": _STAMP_TEXT}, "", id="under-a-binary-key"),
         # Written otherwise than the operand: nothing to tell apart.
         pytest.param([_STAMP], "2023", "", id="another-text"),
         pytest.param([{"at": _STAMP}], {"at": _STAMP_TEXT, "n": 1}, "", id="another-object"),
