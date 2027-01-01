@@ -1087,8 +1087,13 @@ def _arguments_requests(arguments: list[str], data_dir: Path | None, stdin: Stdi
 
 
 class _ContinuationError(ImportSourceError):
-    """Another shell's line continuation where curl takes a URL. The error
-    names the word, so its command is not quoted with it (`_pipeline_requests`)."""
+    """Another shell's line continuation, the ``word``, where curl takes a
+    URL. The error names the word, so its command is not quoted with it
+    (`_pipeline_requests`)."""
+
+    def __init__(self, message: str, word: str) -> None:
+        super().__init__(message)
+        self.word = word
 
 
 # What curl refuses a URL for holding, anywhere in it: a control character,
@@ -1165,7 +1170,7 @@ def _requests(options: _Options, warnings: list[str], data_dir: Path | None, sou
             # The line continuation of cmd.exe, and of PowerShell, a word in
             # any other shell: curl refuses it, and no URL a scenario takes
             # is made of it.
-            raise _ContinuationError(f"The curl command's URL {written!r} is no URL")
+            raise _ContinuationError(f"The curl command's URL {written!r} is no URL", written)
         if (junk := _URL_JUNK.search(written)) is not None:
             holding = "a space, %20 in a URL" if junk[0] == " " else f"a control character ({junk[0]!r})"
             raise ImportSourceError(f"The curl command's URL {written!r} is no URL: curl refuses one holding {holding}")
@@ -1231,20 +1236,23 @@ def _requests(options: _Options, warnings: list[str], data_dir: Path | None, sou
 # starting with its command, or with the alias iwr a command written by hand
 # has, and its ` continuing a line before a line of options, as around a
 # curl.exe (a POSIX shell's ` ending a line closes a command's text, or
-# opens one for the command on the next), or ending the text as a word
-# after others on its line, which is such a command's first line alone.
-# fetch(): the call the text starts with, awaited or its answer given a
-# name. cmd.exe: its ^ ending a line (its continuation) or before a word's
-# quote (its escape). None is read (see `_refusal`).
+# opens one for the command on the next). fetch(): the call the text starts
+# with, awaited or its answer given a name. cmd.exe: its ^ ending a line
+# (its continuation) or before a word's quote (its escape). None is read
+# (see `_refusal`).
 _CMD_COPY = """a curl command for Windows' cmd.exe (a browser's "Copy as cURL (cmd)")"""
+_POWERSHELL_COPY = """a PowerShell command (a browser's "Copy as PowerShell")"""
 _OTHER_COPIES: list[tuple[str, re.Pattern[str]]] = [
-    (
-        """a PowerShell command (a browser's "Copy as PowerShell")""",
-        re.compile(r"^[ \t]*(?:Invoke-(?:WebRequest|RestMethod)|iwr)\b|[ \t]`[ \t]*\r?\n[ \t]*-|\S[ \t]+`\s*\Z", re.MULTILINE | re.IGNORECASE),
-    ),
+    (_POWERSHELL_COPY, re.compile(r"^[ \t]*(?:Invoke-(?:WebRequest|RestMethod)|iwr)\b|[ \t]`[ \t]*\r?\n[ \t]*-", re.MULTILINE | re.IGNORECASE)),
     ("""a JavaScript fetch() call (a browser's "Copy as fetch")""", re.compile(r"\A\s*(?:(?:const|let|var)\s+[\w$]+\s*=\s*)?(?:await\s+)?fetch\(")),
     (_CMD_COPY, re.compile(r'(?:^|[ \t])\^(?:"|[ \t]*\r?$)', re.MULTILINE)),
 ]
+# PowerShell's ` ending the text as a word after others on its line, which
+# is the first line alone of a curl.exe command written for it. It shows
+# one only in a command refused for a ` where curl takes a URL: the ` that
+# ends any other text closes a POSIX shell's command substitution, or ends
+# a comment or a value.
+_ENDING_BACKTICK = re.compile(r"\S[ \t]+`\s*\Z")
 
 
 def _refusal(error: ImportSourceError, subject: str, text: str, words: Sequence[str] = ()) -> ImportSourceError:
@@ -1254,9 +1262,10 @@ def _refusal(error: ImportSourceError, subject: str, text: str, words: Sequence[
     shell split it: one that is not cmd.exe takes a cmd copy's quotes and
     leaves the ``^`` before each, so a word has one at both ends, and the
     one that ended its line, the last word, which the text ends with, as
-    it does with the backtick that ended a line of PowerShell. A word that
-    only starts with a ``^`` is a value of a command for a POSIX shell, a
-    regular expression say.
+    it does with the backtick that ended a line of PowerShell, which is
+    that only where ``error`` refused a backtick (`_ENDING_BACKTICK`). A
+    word that only starts with a ``^`` is a value of a command for a POSIX
+    shell, a regular expression say.
 
     The error keeps the reading's own: text for a POSIX shell that is
     refused for its own reason can hold what shows another copy (a ``^"``
@@ -1264,6 +1273,8 @@ def _refusal(error: ImportSourceError, subject: str, text: str, words: Sequence[
     one to read.
     """
     what = next((what for what, shown in _OTHER_COPIES if shown.search(text)), None)
+    if what is None and isinstance(error, _ContinuationError) and error.word == "`" and _ENDING_BACKTICK.search(text):
+        what = _POWERSHELL_COPY
     if what is None and any(len(word) > 1 and word[0] == word[-1] == "^" for word in words):
         what = _CMD_COPY
     if what is None:
@@ -1351,8 +1362,9 @@ def _pipeline_requests(pipeline: list[tuple[ShellCommand, list[str]]], number: i
                 # whose line is the first of another copy, the request's URL.
                 if number is None:
                     raise
-                quoted = "" if isinstance(e, _ContinuationError) else f" ({written[:60]!r})"
-                raise ImportSourceError(f"Command {number}{quoted}: {e}") from None
+                if isinstance(e, _ContinuationError):
+                    raise _ContinuationError(f"Command {number}: {e}", e.word) from None
+                raise ImportSourceError(f"Command {number} ({written[:60]!r}): {e}") from None
     raise ImportSourceError(f"{'The command' if number is None else f'Command {number}'} is not a curl command: {written[:60]!r}")
 
 

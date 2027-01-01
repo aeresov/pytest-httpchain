@@ -267,6 +267,19 @@ def test_split_commands_keeps_each_command_as_written():
             id="substitution-closed-on-a-line-of-its-own",
         ),
         pytest.param('curl -X POST `\n  "https://x.test/a"', "Command 1: The curl command's URL '`' is no URL", id="backtick-ending-a-line-that-is-not-the-last"),
+        # ... and the ` that ends the text is PowerShell's only where the
+        # reading refused a ` for a URL: in text refused for anything else it
+        # closes a command substitution written with blanks inside, in the
+        # command that is refused or in another, or ends a comment, or a
+        # quoted value that is never closed.
+        pytest.param("wget https://x.test/a -O ` mktemp `", "The command is not a curl command: 'wget https://x.test/a -O ` mktemp `'", id="substitution-ending-another-command"),
+        pytest.param("curl https://x.test/a\necho ` date `", "Command 2 is not a curl command: 'echo ` date `'", id="substitution-ending-a-later-command"),
+        pytest.param("curl wss://x.test/a # see the `", "The curl command's URL 'wss://x.test/a' is not http or https", id="backtick-ending-a-comment"),
+        pytest.param("curl 'https://x.test/a `", "The curl command has a single quote (') that is never closed", id="backtick-ending-an-unclosed-quote"),
+        # ... nor where the reading refused a ^ for a URL, or the text ends
+        # with two of them.
+        pytest.param("curl ^ https://x.test/a `", "The curl command's URL '^' is no URL", id="caret-for-a-url-before-a-backtick-ending-the-text"),
+        pytest.param("curl ` https://x.test/a ``", "The curl command's URL '`' is no URL", id="backtick-for-a-url-before-two-ending-the-text"),
         # ... nor of a fetch() call that is assigned: one after no declaration,
         # one that does not start the text.
         pytest.param("constant = fetch(1)", "The command is not a curl command: 'constant = fetch(1)'", id="fetch-after-no-declaration"),
@@ -351,6 +364,11 @@ _POWERSHELL_BACKTICK = "The curl command's URL '`' is no URL"
         # ` passes on of a paste: the ` ends the text, a word after a blank.
         pytest.param('curl.exe "https://x.test/a" `', _POWERSHELL, _POWERSHELL_BACKTICK, id="powershell-curl-first-line"),
         pytest.param('curl.exe "https://x.test/a"\t`\r\n', _POWERSHELL, _POWERSHELL_BACKTICK, id="powershell-curl-first-line-crlf"),
+        # ... after more than one blank, and with one after it.
+        pytest.param('curl.exe "https://x.test/a"  ` ', _POWERSHELL, _POWERSHELL_BACKTICK, id="powershell-curl-first-line-among-blanks"),
+        # ... and after another command: the refusal keeps what it is for
+        # under its command's number.
+        pytest.param('curl https://x.test/a\ncurl.exe "https://x.test/b" `', _POWERSHELL, f"Command 2: {_POWERSHELL_BACKTICK}", id="powershell-curl-first-line-after-a-command"),
         pytest.param(
             'fetch("https://x.test/a", {\n  "headers": {\n    "accept": "application/json"\n  },\n  "body": null,\n  "method": "GET"\n});',
             _FETCH,
@@ -481,6 +499,10 @@ _NO_URL = "The curl command has no URL"
         # A ` that is a value, or ends one, is no line's continuation.
         pytest.param(["curl", "-d", "`", "-s"], _NO_URL, id="backtick-as-a-value"),
         pytest.param(["curl", "-d", "a`"], _NO_URL, id="backtick-ending-a-value"),
+        # ... and so is one that is the last word, a value, or ends it: the
+        # words are refused for something else than a ` where curl takes a URL.
+        pytest.param(["curl", "-d", "`"], _NO_URL, id="backtick-as-the-last-value"),
+        pytest.param(["curl", "ws://x.test/a", "-H", "X-Note: see `"], "The curl command's URL 'ws://x.test/a' is not http or https", id="backtick-ending-the-last-value"),
         # A ^ or a ` where curl takes a URL, with other URLs after it.
         pytest.param(["curl", "^", "https://x.test/a"], "The curl command's URL '^' is no URL", id="caret-for-a-url"),
         pytest.param(["curl", "`", "https://x.test/a"], "The curl command's URL '`' is no URL", id="backtick-for-a-url"),

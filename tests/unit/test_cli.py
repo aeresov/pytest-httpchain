@@ -1498,6 +1498,9 @@ def test_import_reports_the_validators_warnings():
             """which is what the import reads: copy the request as "cURL (bash)" (read as one for a POSIX shell: The curl command's URL '`' is no URL)\n""",
             id="powershell-curl-words",
         ),
+        # A command for bash whose last word is a `, a value, is no such
+        # line: it was named one, whatever it was refused for.
+        pytest.param(["curl", "-d", "`"], "error: The curl command has no URL\n", id="backtick-in-bash-words"),
         # A URL curl refuses for a tab in it. A URL parser reads it without
         # the tab, so its :// was not seen: it was imported with exit 0 as
         # the URL http://https://alice:s3cr3tpw@x.test/a, password and all.
