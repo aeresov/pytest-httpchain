@@ -1086,14 +1086,15 @@ def _arguments_requests(arguments: list[str], data_dir: Path | None, stdin: Stdi
     return requests, warnings
 
 
-class _ContinuationError(ImportSourceError):
-    """Another shell's line continuation, the ``word``, where curl takes a
-    URL. The error names the word, so its command is not quoted with it
-    (`_pipeline_requests`)."""
+class _UnquotedError(ImportSourceError):
+    """A URL refused without quoting it, for the password and the keys it
+    can hold: its command is not quoted either (`_pipeline_requests`).
+    ``continuation`` is the URL where it is another shell's line
+    continuation alone, which the message does name."""
 
-    def __init__(self, message: str, word: str) -> None:
+    def __init__(self, message: str, continuation: str = "") -> None:
         super().__init__(message)
-        self.word = word
+        self.continuation = continuation
 
 
 # What curl refuses a URL for holding, anywhere in it: a control character,
@@ -1108,6 +1109,11 @@ _URL_SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*):(/+)")
 # path, query or fragment: some text around a URL (a cmd copy's
 # ^https://...^), not a host, which curl refuses too.
 _TEXT_AROUND_A_URL = re.compile(r"[^/?#]*://")
+# A URL whose scheme is not written name://: http: or https: with another
+# number of slashes after it, or another name with one, which can be a
+# user's before a password (alice:/pw@host). Its refusal does not quote it,
+# as any other URL's does.
+_UNQUOTED_URL = re.compile(r"https?:(?!//[^/])|[a-z][a-z0-9+.-]*:/(?!/)", re.IGNORECASE)
 
 
 def _requests(options: _Options, warnings: list[str], data_dir: Path | None, source: _Input) -> list[RecordedRequest]:
@@ -1174,10 +1180,11 @@ def _requests(options: _Options, warnings: list[str], data_dir: Path | None, sou
             # The line continuation of cmd.exe, and of PowerShell, a word in
             # any other shell: curl refuses it, and no URL a scenario takes
             # is made of it.
-            raise _ContinuationError(f"The curl command's URL {written!r} is no URL", written)
+            raise _UnquotedError(f"The curl command's URL {written!r} is no URL", written)
         if (junk := _URL_JUNK.search(written)) is not None:
-            holding = "a space, %20 in a URL" if junk[0] == " " else f"a control character ({junk[0]!r})"
-            raise ImportSourceError(f"The curl command's URL {written!r} is no URL: curl refuses one holding {holding}")
+            if junk[0] == " ":
+                raise _UnquotedError("The curl command's URL holds a space, which curl refuses: write it as %20")
+            raise _UnquotedError(f"The curl command's URL holds a control character ({junk[0]!r}), which curl refuses")
         scheme = _URL_SCHEME.match(written)
         # No scheme is put before some text around a URL. A :// further on
         # is a host's path's, its query's (?next=https://...) or its
@@ -1187,14 +1194,19 @@ def _requests(options: _Options, warnings: list[str], data_dir: Path | None, sou
             # curl's default scheme.
             url = f"http://{written}"
         elif scheme is None or scheme[1].lower() not in ("http", "https"):
+            if _UNQUOTED_URL.match(written):
+                raise _UnquotedError("The curl command's URL is not http or https: what comes before its :/ is neither")
             raise ImportSourceError(f"The curl command's URL {written!r} is not http or https")
         elif len(scheme[2]) > 3:
-            raise ImportSourceError(f"The curl command's URL {written!r} is no URL: curl refuses more than three slashes after the scheme")
+            raise _UnquotedError("The curl command's URL has more than three slashes after its scheme, which curl refuses")
         else:
             url = f"{scheme[1]}://{written[scheme.end() :]}"
         try:
             split = urlsplit(url)
         except ValueError as e:
+            if _UNQUOTED_URL.match(written):
+                # Without the parser's words, which can quote what it refuses.
+                raise _UnquotedError("The curl command's URL is no URL: its host, or the credentials before it, are malformed") from None
             raise ImportSourceError(f"The curl command's URL {written!r} is no URL: {e}") from None
         userinfo, at, host = split.netloc.rpartition("@")
         if schemeless and "." not in host and ":" not in host and host.lower() != "localhost":
@@ -1277,7 +1289,7 @@ def _refusal(error: ImportSourceError, subject: str, text: str, words: Sequence[
     one to read.
     """
     what = next((what for what, shown in _OTHER_COPIES if shown.search(text)), None)
-    if what is None and isinstance(error, _ContinuationError) and error.word == "`" and _ENDING_BACKTICK.search(text):
+    if what is None and isinstance(error, _UnquotedError) and error.continuation == "`" and _ENDING_BACKTICK.search(text):
         what = _POWERSHELL_COPY
     if what is None and any(len(word) > 1 and word[0] == word[-1] == "^" for word in words):
         what = _CMD_COPY
@@ -1362,12 +1374,12 @@ def _pipeline_requests(pipeline: list[tuple[ShellCommand, list[str]]], number: i
                 return _curl_in_pipeline(pipeline, index, *found, data_dir)
             except ImportSourceError as e:
                 # Among several commands, name the one that is refused: by
-                # its number alone for another shell's line continuation,
-                # whose line is the first of another copy, the request's URL.
+                # its number alone where the refusal does not quote its URL,
+                # which is in the command.
                 if number is None:
                     raise
-                if isinstance(e, _ContinuationError):
-                    raise _ContinuationError(f"Command {number}: {e}", e.word) from None
+                if isinstance(e, _UnquotedError):
+                    raise _UnquotedError(f"Command {number}: {e}", e.continuation) from None
                 raise ImportSourceError(f"Command {number} ({written[:60]!r}): {e}") from None
     raise ImportSourceError(f"{'The command' if number is None else f'Command {number}'} is not a curl command: {written[:60]!r}")
 

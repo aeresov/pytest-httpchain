@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -1506,7 +1507,7 @@ def test_import_reports_the_validators_warnings():
         # the URL http://https://alice:s3cr3tpw@x.test/a, password and all.
         pytest.param(
             ["curl", "--ntlm", "https:/\t/alice:s3cr3tpw@x.test/a"],
-            "error: The curl command's URL 'https:/\\t/alice:s3cr3tpw@x.test/a' is no URL: curl refuses one holding a control character ('\\t')\n",
+            "error: The curl command's URL holds a control character ('\\t'), which curl refuses\n",
             id="tab-in-the-url",
         ),
     ],
@@ -1529,6 +1530,51 @@ def test_import_curl_of_a_cmd_copy_shows_nothing_of_its_url():
         """error: The text looks like a curl command for Windows' cmd.exe (a browser's "Copy as cURL (cmd)"), not a curl command for a POSIX shell such as bash, """
         """which is what the import reads: copy the request as "cURL (bash)" (read as one for a POSIX shell: Command 1: The curl command's URL '^' is no URL)\n"""
     )
+
+
+_MALFORMED_HOST = "The curl command's URL is no URL: its host, or the credentials before it, are malformed"
+
+
+@pytest.mark.parametrize(
+    ("url", "message"),
+    [
+        pytest.param("https://alice:PW-S3CRET@x.test/a b?api_key=KEY-S3CRET", "The curl command's URL holds a space, which curl refuses: write it as %20", id="space"),
+        pytest.param(
+            "https://alice:PW-S3CRET@x.test/a\tb?api_key=KEY-S3CRET", "The curl command's URL holds a control character ('\\t'), which curl refuses", id="control-character"
+        ),
+        pytest.param(
+            "https:////alice:PW-S3CRET@x.test/a?api_key=KEY-S3CRET", "The curl command's URL has more than three slashes after its scheme, which curl refuses", id="four-slashes"
+        ),
+        # A user and a password that starts with a slash, in which curl reads
+        # a scheme, and a scheme written twice.
+        pytest.param("alice:/PW-S3CRET@x.test/a?api_key=KEY-S3CRET", "The curl command's URL is not http or https: what comes before its :/ is neither", id="another-scheme"),
+        pytest.param(
+            "https:https://alice:PW-S3CRET@x.test/a?api_key=KEY-S3CRET", "The curl command's URL is not http or https: what comes before its :/ is neither", id="scheme-twice"
+        ),
+        # What no URL parser reads, whose own words can quote the host and
+        # what is before it.
+        pytest.param("https:/alice:PW-S3CRET[@x.test/a?api_key=KEY-S3CRET", _MALFORMED_HOST, id="malformed-after-one-slash"),
+        pytest.param("https:///alice:PW-S3CRET\u2100@x.test/a?api_key=KEY-S3CRET", _MALFORMED_HOST, id="malformed-after-three-slashes"),
+        pytest.param("https:alice:PW-S3CRET[@x.test/a?api_key=KEY-S3CRET&next=https://b", _MALFORMED_HOST, id="malformed-after-no-slash"),
+    ],
+)
+def test_import_curl_refuses_a_url_without_showing_it(url, message):
+    """A URL refused for what the import read past before (a space it
+    imported, the password a placeholder) is refused without being quoted
+    and, among several commands, without its command: the refusal showed
+    the URL's password and its query's key, and a ``-u`` before it."""
+    words = ["curl", "-g", "-u", "bob:USER-S3CRET", url]
+    one = shlex.join(words)
+    several = f"curl https://x.test/first\n{one}"
+    for args, stdin, error in (
+        (words, None, message),
+        ([one], None, message),
+        (["-"], one, message),
+        ([several], None, f"Command 2: {message}"),
+        (["-"], several, f"Command 2: {message}"),
+    ):
+        result = runner.invoke(app, ["import", "curl", *args], input=stdin)
+        assert (result.exit_code, result.stdout, result.stderr) == (1, "", f"error: {error}\n")
 
 
 def test_import_curl_reads_one_slash_after_the_scheme_as_curl_does():

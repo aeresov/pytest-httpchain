@@ -157,6 +157,13 @@ def test_split_commands_keeps_each_command_as_written():
     assert (cat.written, curl.written, jq.written, curl.redirections) == ("cat  body.json", "curl -d @- \\\n  https://x.test/a 2> /dev/null", "jq .", ["2> /dev/null"])
 
 
+# The refusals of a URL that quote nothing of it.
+_A_SPACE = "The curl command's URL holds a space, which curl refuses: write it as %20"
+_A_CONTROL_CHARACTER = "The curl command's URL holds a control character ({!r}), which curl refuses"
+_FOUR_SLASHES = "The curl command's URL has more than three slashes after its scheme, which curl refuses"
+_ANOTHER_SCHEME = "The curl command's URL is not http or https: what comes before its :/ is neither"
+
+
 @pytest.mark.parametrize(
     ("text", "message"),
     [
@@ -212,22 +219,21 @@ def test_split_commands_keeps_each_command_as_written():
         # A URL curl refuses as malformed, with no request made: one holding
         # a control character (a tab, a line break a paste put into a quoted
         # URL) or a space.
-        pytest.param(
-            "curl $'https://x.test/a\\tb'", "The curl command's URL 'https://x.test/a\\tb' is no URL: curl refuses one holding a control character ('\\t')", id="tab-in-a-url"
-        ),
-        pytest.param(
-            'curl "https://x.test/a?b=1\n&c=2"',
-            "The curl command's URL 'https://x.test/a?b=1\\n&c=2' is no URL: curl refuses one holding a control character ('\\n')",
-            id="line-break-in-a-url",
-        ),
-        pytest.param("curl 'https://x.test/a b'", "The curl command's URL 'https://x.test/a b' is no URL: curl refuses one holding a space, %20 in a URL", id="space-in-a-url"),
+        pytest.param("curl $'https://x.test/a\\tb'", _A_CONTROL_CHARACTER.format("\t"), id="tab-in-a-url"),
+        pytest.param('curl "https://x.test/a?b=1\n&c=2"', _A_CONTROL_CHARACTER.format("\n"), id="line-break-in-a-url"),
+        pytest.param("curl 'https://x.test/a b'", _A_SPACE, id="space-in-a-url"),
         # ... and one with more than three slashes after its scheme.
-        pytest.param("curl https:////x.test/a", "The curl command's URL 'https:////x.test/a' is no URL: curl refuses more than three slashes after the scheme", id="four-slashes"),
+        pytest.param("curl https:////x.test/a", _FOUR_SLASHES, id="four-slashes"),
         # A scheme is a name, a colon and a slash, as curl finds one: a word
         # that starts with none and a :// all the same is some text around a
         # URL, or none.
         pytest.param("curl '<https://x.test/a>'", "The curl command's URL '<https://x.test/a>' is not http or https", id="text-around-a-url"),
-        pytest.param("curl x.test:/a", "The curl command's URL 'x.test:/a' is not http or https", id="a-host-before-a-colon-and-a-slash"),
+        pytest.param("curl file:///x", "The curl command's URL 'file:///x' is not http or https", id="another-scheme-and-three-slashes"),
+        pytest.param("curl x.test:/a", _ANOTHER_SCHEME, id="a-host-before-a-colon-and-a-slash"),
+        # ... a name of one letter, a drive's, and one with digits, a + and
+        # a - in it.
+        pytest.param("curl C:/x", _ANOTHER_SCHEME, id="a-drive-before-a-slash"),
+        pytest.param("curl h2+x-1:/a", _ANOTHER_SCHEME, id="a-scheme-name-with-digits-and-signs"),
         # Nothing of PowerShell's alias iwr: a command whose name only starts
         # as it does, an iwr that does not start its line.
         pytest.param("curl https://x.test/a\niwrap -x", "Command 2 is not a curl command: 'iwrap -x'", id="a-name-starting-as-iwr"),
@@ -509,7 +515,7 @@ _NO_URL = "The curl command has no URL"
         pytest.param(["curl", "`", "https://x.test/a"], "The curl command's URL '`' is no URL", id="backtick-for-a-url"),
         # ... and one beside a blank, a word some quoting made: a URL curl
         # refuses for its space, as any.
-        pytest.param(["curl", " ^", "https://x.test/a"], "The curl command's URL ' ^' is no URL: curl refuses one holding a space, %20 in a URL", id="caret-after-a-blank"),
+        pytest.param(["curl", " ^", "https://x.test/a"], _A_SPACE, id="caret-after-a-blank"),
     ],
 )
 def test_words_refused_that_are_no_other_copy(words, message):
@@ -573,6 +579,9 @@ _JSON = [("Content-Type", "application/json"), ("Accept", "application/json")]
         pytest.param("curl 'x.test/a?next=https://b'", {"method": "GET", "url": "http://x.test/a?next=https://b"}, id="bare-host-before-a-url-in-the-query"),
         pytest.param("curl 'x.test?next=https://b'", {"method": "GET", "url": "http://x.test?next=https://b"}, id="bare-host-before-a-url-for-the-query"),
         pytest.param("curl 'x.test#https://b'", {"method": "GET", "url": "http://x.test"}, id="bare-host-before-a-url-for-the-fragment"),
+        # A name that starts with a digit is no scheme: an address with an
+        # empty port, read as any host with one.
+        pytest.param("curl 127.0.0.1:/a", {"method": "GET", "url": "http://127.0.0.1:/a"}, id="bare-address-before-a-colon-and-a-slash"),
         # A single command may leave out its name.
         pytest.param("-X DELETE https://x.test/a", {"method": "DELETE", "url": "https://x.test/a"}, id="without-curl"),
         pytest.param("curl -X patch https://x.test/a", {"method": "PATCH", "url": "https://x.test/a"}, id="-X"),
@@ -1033,27 +1042,28 @@ def test_url_credentials_left_out_are_out_of_the_url(url, imported, warnings):
     assert "auth" not in stage["request"]
 
 
-_NO_URL_HOLDING = "The curl command's URL {!r} is no URL: curl refuses one holding {}"
-
-
 @pytest.mark.parametrize(
-    ("url", "holding"),
+    ("url", "message"),
     [
         # Between the scheme's slashes: the URL was read as a host named
         # https: and its path, credentials and all.
-        pytest.param("https:/\t/alice:pw@x.test/a", "a control character ('\\t')", id="tab-in-the-scheme"),
-        pytest.param("ht\ttps:/\n/alice:pw@x.test/a", "a control character ('\\t')", id="tab-and-line-break-in-the-scheme"),
-        pytest.param("https:/ /alice:pw@x.test/a", "a space, %20 in a URL", id="space-in-the-scheme"),
-        pytest.param("https://al\tice:pw@x.test/a", "a control character ('\\t')", id="tab-in-the-user"),
-        pytest.param("https://alice:p\r\nw@x.test/a", "a control character ('\\r')", id="line-break-in-the-password"),
-        pytest.param("alice:pw\t@x.test/a", "a control character ('\\t')", id="tab-without-a-scheme"),
-        pytest.param(" https:/alice:pw@x.test/a", "a space, %20 in a URL", id="space-before-the-scheme"),
-        pytest.param("\x0bhttps:/alice:pw@x.test/a", "a control character ('\\x0b')", id="control-character-before-the-scheme"),
-        pytest.param("https://alice:pw@x.test/a\x7f", "a control character ('\\x7f')", id="delete-ending-the-url"),
-        pytest.param("https://alice:pw@x.test/a\x00", "a control character ('\\x00')", id="nul"),
+        pytest.param("https:/\t/alice:pw@x.test/a", _A_CONTROL_CHARACTER.format("\t"), id="tab-in-the-scheme"),
+        pytest.param("ht\ttps:/\n/alice:pw@x.test/a", _A_CONTROL_CHARACTER.format("\t"), id="tab-and-line-break-in-the-scheme"),
+        pytest.param("https:/ /alice:pw@x.test/a", _A_SPACE, id="space-in-the-scheme"),
+        pytest.param("https://al\tice:pw@x.test/a", _A_CONTROL_CHARACTER.format("\t"), id="tab-in-the-user"),
+        pytest.param("https://alice:p\r\nw@x.test/a", _A_CONTROL_CHARACTER.format("\r"), id="line-break-in-the-password"),
+        pytest.param("alice:pw\t@x.test/a", _A_CONTROL_CHARACTER.format("\t"), id="tab-without-a-scheme"),
+        pytest.param(" https:/alice:pw@x.test/a", _A_SPACE, id="space-before-the-scheme"),
+        pytest.param("\x0bhttps:/alice:pw@x.test/a", _A_CONTROL_CHARACTER.format("\x0b"), id="control-character-before-the-scheme"),
+        pytest.param("https://alice:pw@x.test/a\x7f", _A_CONTROL_CHARACTER.format("\x7f"), id="delete-ending-the-url"),
+        pytest.param("https://alice:pw@x.test/a\x00", _A_CONTROL_CHARACTER.format("\x00"), id="nul"),
+        # Every control character, not those that are white space alone.
+        pytest.param("https://alice:pw@x.test/a\x01b", _A_CONTROL_CHARACTER.format("\x01"), id="the-first-control-character"),
+        pytest.param("https://alice:pw@x.test/a\x0cb", _A_CONTROL_CHARACTER.format("\x0c"), id="form-feed"),
+        pytest.param("https://alice:pw@x.test/a\x1fb", _A_CONTROL_CHARACTER.format("\x1f"), id="the-last-control-character"),
     ],
 )
-def test_a_url_curl_refuses_as_malformed_is_refused(url, holding):
+def test_a_url_curl_refuses_as_malformed_is_refused(url, message):
     """curl requests no URL that holds a control character or a space. The
     import read them: a URL parser drops a tab and a line break wherever
     they are, and what is before the URL, so a ``://`` with one inside it
@@ -1063,7 +1073,16 @@ def test_a_url_curl_refuses_as_malformed_is_refused(url, holding):
     left out."""
     with pytest.raises(ImportSourceError) as excinfo:
         parse_curl_words(["curl", "--ntlm", "-g", url])
-    assert str(excinfo.value) == _NO_URL_HOLDING.format(url, holding)
+    assert str(excinfo.value) == message
+
+
+@pytest.mark.parametrize("url", ["https://x.test/a\xa0b", "https://x.test/a\x85b", "https://x.test/a\u2028b"], ids=["no-break-space", "next-line", "line-separator"])
+def test_a_url_holding_white_space_outside_ascii_is_read(url):
+    """curl refuses a URL for a space and the control characters of ASCII,
+    no other white space: one holding a no-break space is requested, the
+    character percent-encoded. The import reads it as written."""
+    [request], warnings = parse_curl_words(["curl", url])
+    assert (request.url, warnings) == (url, [])
 
 
 @pytest.mark.parametrize("url", ["https:/alice:S3CRET@x.test/a", "https://alice:S3CRET@x.test/a", "https:///alice:S3CRET@x.test/a", "alice:S3CRET@x.test/a"])
