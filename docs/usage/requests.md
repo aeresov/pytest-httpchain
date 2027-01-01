@@ -489,8 +489,10 @@ as its templates let (see below), and again once rendered when a template
 writes it (unless the rendered text still holds template syntax). A query the
 check refuses fails with
 `Invalid GraphQL query:` and why, a syntax error as the installed
-`graphql-core` parses the query. These rules hold whichever
-`graphql-core` is installed:
+`graphql-core` parses the query. Refused once rendered, it fails the stage
+without the reason, which
+[can quote what a template rendered](../troubleshooting.md#was-declared-as-but-rendered-to-a-value-that-is-not-valid-there).
+These rules hold whichever `graphql-core` is installed:
 
 - the query holds operations and fragments, at least one operation: a
   type-system definition such as `type User { ... }` is refused, as a server

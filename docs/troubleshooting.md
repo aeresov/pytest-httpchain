@@ -125,9 +125,10 @@ a `verify.jmespath` operand was meant to be `null`, write `null`. See
 ### "was declared as ... but rendered to a value that is not valid there"
 
 A value of a save or a verify step — a `save.jmespath` expression, a `save.regex`
-pattern or group, a matcher's pattern or number, `verify.status` — was written
-with a template, and what the template rendered is not a value that place takes.
-The lines under it are the validation report:
+pattern, a matcher's pattern or number, `verify.status` — or of a stage's
+`parallel` or `retry`, or of the scenario's `ssl`, was written with a template, and
+what the template rendered is not a value that place takes. The lines under it are
+the validation report:
 
 ```text
 'save.jmespath.id' was declared as 'items[?name=={{ name }}].id' but rendered to a value that is not valid there (str):
@@ -137,13 +138,33 @@ jmespath.id.function-after[validate_jmespath_expression(), str]
     For further information visit https://errors.pydantic.dev/...
 ```
 
-The first line names the template as the scenario writes it and the type of what
-it rendered (`str`, `None`, `dict`), not the value: a template of a response
-step often renders what an earlier stage saved, a token as readily as an id.
-The report under it is without its input too, but a validator that quotes what
-it refuses still does: a user function's name, a regex group's name.
-Here a name that holds a space is put into the expression bare, where JMESPath
-takes a quoted string: `items[?name=='{{ name }}'].id`.
+The message names the template as the scenario writes it and the type of what
+it rendered (`str`, `None`, `dict`), not the value: a template often renders what
+an earlier stage saved, a token as readily as an id. Here a name that holds a
+space is put into the expression bare, where JMESPath takes a quoted string:
+`items[?name=='{{ name }}'].id`.
+
+The report does not show the value either. Where a check's own message can quote
+it, the report says so in the message's place:
+
+```text
+'retry.attempts' was declared as '{{ max_polls }}' but rendered to a value that is not valid there (str):
+2 validation errors for RetryConfig
+attempts.constrained-int
+  Input should be a valid integer, unable to parse string as an integer [type=int_parsing]
+attempts.function-after[validate_template_expression(), str]
+  Not valid (the check's own message is not shown, as it can quote the value) [type=value_error]
+```
+
+To read that message, write a made-up value of the same form in place of the
+template and run `pytest-httpchain validate`, which shows it. Where a template
+rendered an object or a list, the report says what is wrong with it but not where
+in it, since the keys are the value's too.
+
+A check of an object as a whole, such as that a `save.regex` pattern has the `group`
+beside it, fails with the report alone, which says where the object is. So does a
+value of a request, of the scenario's `client` or `auth`, or of a connection's
+`send` or `expect.match`, and its report hides the value in the same way.
 
 ### "Null value in expression ... rendered to None inside text"
 

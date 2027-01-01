@@ -1136,12 +1136,14 @@ step's scope: `"<a href=\"(/item/{{ item_id }})\">"`. What a template puts
 there is part of the pattern, so a `.` or a `+` in a value is regex syntax, not
 the character. `group` and `all` take a template too. A pattern that is not a
 valid regular expression, or a `group` the pattern does not have, fails
-`validate` and collection when the pattern is written out, and fails the stage
-when a template renders it:
+`validate` and collection when it is written out:
 
 ```text
 regex 'Order #(?P<id>\d+)' has no group named 'order' (its named groups: 'id')
 ```
+
+When a template renders either, the stage fails, and the report of what is not
+valid [does not show the value](../troubleshooting.md#was-declared-as-but-rendered-to-a-value-that-is-not-valid-there).
 
 Because a pattern takes templates, a `{{` in one opens a template, closed by
 the first `}}`, as in any value (a header or body `matches` pattern too).
