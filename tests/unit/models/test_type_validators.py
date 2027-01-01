@@ -61,6 +61,8 @@ class TestVariableName:
             ("foo-bar", "Invalid Python variable name"),
             ("foo.bar", "Invalid Python variable name"),
             ("with space", "Invalid Python variable name"),
+            # A lone surrogate, which pydantic cannot encode in a message.
+            ("\ud800", r"Invalid Python variable name: '\\ud800'"),
             ("class", "Python keyword is used"),
             ("def", "Python keyword is used"),
             ("return", "Python keyword is used"),
@@ -112,6 +114,9 @@ class TestJMESPathExpression:
             pytest.param("items[", "Incomplete expression", id="incomplete"),
             pytest.param("'open", "Unclosed ' delimiter", id="lexer"),
             pytest.param("", "cannot be empty.", id="empty"),
+            # A lone surrogate, which pydantic cannot encode in a message.
+            pytest.param("\ud800", r"Unknown token \ud800", id="surrogate"),
+            pytest.param("a '\ud800'", r'Unexpected token: \ud800: Parse error at column 2, token "\ud800" (LITERAL)', id="surrogate-in-a-token"),
         ],
     )
     def test_refusal_says_why(self, value, reason):
@@ -792,6 +797,17 @@ class TestConvertNamespaceToDict:
         cyclic.append(cyclic)
         with pytest.raises(ValueError, match="contains itself"):
             convert_namespace_to_dict(cyclic)
+
+    def test_a_list_is_as_long_as_list_counts_it(self):
+        """A connection's message may hold a subclass whose own length raises,
+        which a save keeps and a template renders into an operand."""
+
+        class _NoLength(list):
+            def __len__(self) -> int:
+                raise RuntimeError("no length")
+
+        converted = convert_namespace_to_dict({"names": _NoLength(["ann", SimpleNamespace(k=1)])})
+        assert converted == {"names": ["ann", {"k": 1}]}
 
 
 class TestVarsNamespace:

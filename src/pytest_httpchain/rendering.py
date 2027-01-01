@@ -24,6 +24,7 @@ from pytest_httpchain.models import (
     TOLD_BY_A_KEY,
     ClientConfig,
     FileSpec,
+    GraphQL,
     JMESPathMatcher,
     JsonBody,
     MsgpackBody,
@@ -454,6 +455,9 @@ _NAMED = frozenset({"save", "verify", "parallel", "retry", "ssl"})
 
 # What a report says in place of a message that can quote the value.
 _NOT_SHOWN = "Not valid (the check's own message is not shown, as it can quote the value)"
+# ... and of a GraphQL request as a whole, which has one check: whether the
+# query has the operation to execute (`GraphQL._operation_is_in_the_query`).
+_OPERATION_NOT_SHOWN = "The query's operations and its operation_name do not go together (the check's own message is not shown, as it can quote the value)"
 
 # What can be in the context of an error of pydantic's own, which its message
 # is written from, and is of the model or a count of items, not of the value.
@@ -501,7 +505,7 @@ def _refused(where: str, declared: Any, substituted: Any, e: ValidationError, re
                 error["loc"] = error["loc"][:read]
         if needs_rendering(at) and _may_quote(error):
             # Without its link: one of no kind pydantic words (`validation_error`).
-            error["msg"] = _NOT_SHOWN
+            error["msg"] = _OPERATION_NOT_SHOWN if isinstance(at, GraphQL) else _NOT_SHOWN
             error.pop("url", None)
         if relocate is not None:
             error["loc"] = relocate(error["loc"])

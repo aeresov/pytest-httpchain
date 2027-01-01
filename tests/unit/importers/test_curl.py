@@ -560,6 +560,39 @@ def test_a_backtick_in_a_command_that_reads_is_text(command, body):
     assert (request.url, request.body) == ("https://x.test/a", TextData(body))
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param("https://x.test/a?ts=$(date +%s)", id="query"),
+        pytest.param("https://x.test/$(cat id.txt)/a", id="path"),
+        pytest.param("https://x.test/a?x=$((1 + 2))", id="arithmetic"),
+        pytest.param("https://x.test/a?from=$(( $(date +%s) - 3600 ))&to=$(date +%s)", id="nested-and-another"),
+        pytest.param("https://x.test/a?ts=`date +%s`", id="backticks"),
+        pytest.param("https://x.test/a?ts=$(date\t+%s)", id="tab"),
+    ],
+)
+def test_blanks_of_a_command_substitution_are_not_the_urls(url):
+    """The shell puts the command's output there, so curl sees none of them:
+    the URL is imported as written, as one with any other expansion is."""
+    [request], _ = parse_curl(f'curl "{url}"')
+    assert request.url == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param("https://x.test/a b?ts=$(date +%s)", id="before"),
+        pytest.param("https://x.test/a?ts=$(date +%s)&q=a b", id="after"),
+        pytest.param("https://x.test/a?ts=$(date +%s", id="unclosed"),
+        pytest.param("https://x.test/a(b c)", id="no-substitution"),
+    ],
+)
+def test_a_space_beside_a_command_substitution_is_refused(url):
+    with pytest.raises(ImportSourceError) as excinfo:
+        parse_curl_words(["curl", url])
+    assert str(excinfo.value) == _A_SPACE
+
+
 # --- the options ---
 
 _FORM = [("Content-Type", "application/x-www-form-urlencoded")]

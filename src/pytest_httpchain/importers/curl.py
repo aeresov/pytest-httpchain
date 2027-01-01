@@ -1102,6 +1102,8 @@ class _UnquotedError(ImportSourceError):
 # any of these before the URL: read on, a word holding one has its scheme
 # and its credentials elsewhere than it shows them.
 _URL_JUNK = re.compile(r"[\x00-\x20\x7f]")
+# A command substitution in backticks (`_without_substitutions`).
+_BACKTICKS = re.compile(r"`[^`]*`")
 # A URL's scheme as curl finds one: a name, a colon and slashes, of which
 # it takes one to three alike.
 _URL_SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*):(/+)")
@@ -1114,6 +1116,28 @@ _TEXT_AROUND_A_URL = re.compile(r"[^/?#]*://")
 # user's before a password (alice:/pw@host). Its refusal does not quote it,
 # as any other URL's does.
 _UNQUOTED_URL = re.compile(r"https?:(?!//[^/])|[a-z][a-z0-9+.-]*:/(?!/)", re.IGNORECASE)
+
+
+def _closing_parenthesis(text: str, opening: int) -> int | None:
+    """Where the parenthesis ``opening`` stands at in ``text`` is closed, those
+    between the two in pairs, or None."""
+    depth = 0
+    for at in range(opening, len(text)):
+        depth += {"(": 1, ")": -1}.get(text[at], 0)
+        if depth == 0:
+            return at
+    return None
+
+
+def _without_substitutions(url: str) -> str:
+    """``url`` less each command substitution in it (``$(date +%s)``,
+    ``$((n + 1))``, one in backticks), whose blanks are the shell's: it puts
+    the command's output there, and curl sees none of them. One in single
+    quotes, which the shell leaves alone, is taken for one too."""
+    url = _BACKTICKS.sub("", url)
+    while (start := url.find("$(")) != -1 and (end := _closing_parenthesis(url, start + 1)) is not None:
+        url = url[:start] + url[end + 1 :]
+    return url
 
 
 def _requests(options: _Options, warnings: list[str], data_dir: Path | None, source: _Input) -> list[RecordedRequest]:
@@ -1181,7 +1205,7 @@ def _requests(options: _Options, warnings: list[str], data_dir: Path | None, sou
             # any other shell: curl refuses it, and no URL a scenario takes
             # is made of it.
             raise _UnquotedError(f"The curl command's URL {written!r} is no URL", written)
-        if (junk := _URL_JUNK.search(written)) is not None:
+        if (junk := _URL_JUNK.search(_without_substitutions(written))) is not None:
             if junk[0] == " ":
                 raise _UnquotedError("The curl command's URL holds a space, which curl refuses: write it as %20")
             raise _UnquotedError(f"The curl command's URL holds a control character ({junk[0]!r}), which curl refuses")

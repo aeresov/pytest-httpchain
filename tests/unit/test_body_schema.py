@@ -1377,6 +1377,26 @@ def test_additional_properties_validates_a_member_when_its_turn_comes(tmp_path, 
         assert _unresolved(schema, {"b": {}, "a": "x"}) == (f"$ref 'missing.json' names {tmp_path / 'missing.json'}, which does not exist", True)
 
 
+def test_additional_properties_reads_a_body_as_deep_as_pattern_properties_does():
+    """Asking for the members in order takes no more of the stack for each
+    level a schema recurses through: a generator around jsonschema's keyword
+    was one more frame a level, and a body that had passed was nested too
+    deeply."""
+
+    def deepest(keyword):
+        schema = _inline({"type": ["object", "integer"], keyword: {"$ref": "#"} if keyword == "additionalProperties" else {"": {"$ref": "#"}}}, None)
+        body, depth = 1, 0
+        while True:
+            body = {"k": body}
+            try:
+                schema.validate(body)
+            except RecursionError:
+                return depth
+            depth += 1
+
+    assert deepest("additionalProperties") >= deepest("patternProperties")
+
+
 def test_additional_properties_of_what_is_no_object_is_not_asked():
     """The keyword is an object's: a list's elements are no members."""
     _inline({"additionalProperties": {"type": "integer"}}, None).validate(["x", "y"])

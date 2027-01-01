@@ -2986,6 +2986,15 @@ class TestMessageSubject:
             '; first difference at name: expected "[REDACTED]", got "ann"',
         ]
 
+    def test_a_violation_in_a_list_whose_own_length_raises(self):
+        """The place of a violation is followed through the message by how
+        long each list is, as the type it is read as counts it."""
+        subject = MessageSubject({"password": "s3cret", "names": _NoLengthList(["ann"])})
+        schema = {"$schema": "http://json-schema.org/draft-07/schema#", "properties": {"names": {"items": {"type": "integer"}}}}
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"body": {"schema": schema}}), subject)
+        assert str(failure.value).splitlines()[0] == "Body schema validation failed: 'ann' is not of type 'integer'"
+
     @pytest.mark.parametrize(
         ("message", "verify", "lines"),
         [

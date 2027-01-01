@@ -482,7 +482,7 @@ class BodyView:
         # message's is under a secret's name.
         reached = 0
         for step in path:
-            if _hidden_container(real, copy) or not (step in real if isinstance(real, Mapping) else isinstance(real, list) and isinstance(step, int) and step < len(real)):
+            if _hidden_container(real, copy) or not (step in real if isinstance(real, Mapping) else isinstance(real, list) and isinstance(step, int) and step < base_len(real)):
                 break
             real, copy = real[step], copy[step]
             reached += 1

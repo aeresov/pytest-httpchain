@@ -97,7 +97,7 @@ def create_string_validator(validation_func: Callable[[str], Any], error_message
 def validate_python_identifier(v: str) -> str:
     """Validate Python identifier and check for reserved keywords."""
     if not v.isidentifier():
-        raise ValueError(f"Invalid Python variable name: '{v}'")
+        raise ValueError(f"Invalid Python variable name: '{_printable(v)}'")
 
     if keyword.iskeyword(v) or v in keyword.softkwlist:
         raise ValueError(f"Python keyword is used as variable name: '{v}'")
@@ -244,7 +244,7 @@ def _invalid_jmespath(e: Exception, rendered: bool = False) -> str:
         reason = f'{_cut(parsed["said"])}: Parse error at column {parsed["column"]}, token "{_cut(parsed["token"])}" ({parsed["kind"]})'
     else:
         reason = _cut(reason)
-    return f"{message}: {reason}" if reason else message
+    return f"{message}: {_printable(reason)}" if reason else message
 
 
 validate_jmespath_expression = create_string_validator(jmespath.compile, _invalid_jmespath, name="validate_jmespath_expression")
@@ -945,7 +945,7 @@ def convert_namespace_to_dict(v: Any) -> Any:
                 copy: Any = {}
                 members: Iterable[tuple[Any, Any]] = (vars(value) if isinstance(value, types.SimpleNamespace) else value).items()
             case _:
-                copy = [None] * len(value)
+                copy = [None] * list.__len__(value)  # A message's list can be of a class whose own length raises.
                 members = enumerate(value)
         parent[slot] = copy
         in_progress.add(id(value))

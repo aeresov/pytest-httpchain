@@ -141,7 +141,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Parse error at column 11, token "1" (NUMBER)`. This holds for `save.jmespath`, the keys of
   `verify.jmespath` and a connection's `expect.match`, for the scenario's own text, at load and in
   `validate`. What the parser says and the token it quotes are each cut at 200 characters, with the length.
-  An expression a template rendered reads at run time as it did.
+  An expression a template rendered gets no reason at run time, as the reason would quote the value.
 - A merge conflict of `$include`, `$merge` or `$ref` says where it is and which reference it came by. `Merge
   conflict at request.timeout` gave a position below the reference, the same for every stage that included
   the fragment. Now: `Merge conflict at stages[2].request.timeout between $include 'frag.json#/login' and
@@ -197,12 +197,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   were left out; a URL holding a space was imported as written. curl requests none of these (`URL rejected:
   Malformed input to a URL function`), and the import now refuses them: `The curl command's URL holds a
   space, which curl refuses: write it as %20`, or `... holds a control character ('\t'), which curl
-  refuses`. More than three slashes after the scheme are refused too, and a word such as `x.test:/a`, in
-  which curl reads a scheme `x.test`, is refused as not http or https where it was imported as
-  `http://x.test:/a`. None of these refusals quotes the URL or, among several commands, the command, which
-  can hold a password or a key. A URL without a scheme that holds a `://` after its host, such as
-  `x.test/login?next=https://y.test/`, is imported with `http://` before it, as curl requests it; it was
-  refused as not http or https.
+  refuses`. The blanks of a command substitution (`"https://x.test/a?ts=$(date +%s)"`) are the shell's, and
+  a URL holding one is imported as written, as before. More than three slashes after the scheme are refused
+  too, and a word such as `x.test:/a`, in which curl reads a scheme `x.test`, is refused as not http or
+  https where it was imported as `http://x.test:/a`. None of these refusals quotes the URL or, among several
+  commands, the command, which can hold a password or a key. A URL without a scheme that holds a `://` after
+  its host, such as `x.test/login?next=https://y.test/`, is imported with `http://` before it, as curl
+  requests it; it was refused as not http or https.
 - A MessagePack response whose maps have keys that are not text, such as the integer keys of compact
   protocols, is no longer called invalid. `jmespath` and `body.schema` steps still cannot read it, and the
   stage now says why: `Cannot check verify.jmespath, response is MessagePack with map keys that are not text
@@ -365,9 +366,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The report shows a MessagePack response that does not decode by its size, `<Binary content: 45 bytes>`,
   also when it quotes a secret of its request. Replacing the quoted value could change a length so that the
   copy decoded, and the report printed it with nothing hidden by name (`"password": "s3cret"`).
-- A value that a template rendered and that does not validate is no longer shown in the failure. A template
-  often renders what an earlier stage saved, a token as readily as an id, and the failure printed it beside
-  a report that writes the same value as `[REDACTED]`: as pydantic's `input_value=...` for a value of a save
+- A value that a template rendered and that does not validate is no longer shown in the stage's failure. (A
+  stage's `parametrize`, rendered as pytest collects, still prints the value it refuses.) A template often
+  renders what an earlier stage saved, a token as readily as an id, and the failure printed it beside a
+  report that writes the same value as `[REDACTED]`: as pydantic's `input_value=...` for a value of a save
   or verify step, of a stage's `parallel` or `retry` and of the scenario's `ssl`; in the message of the
   check that refused it (`Must be a complete template expression like '{{ expr }}', got: '...'`) for those
   and for a request, the scenario's `client` and `auth` and a connection's `expect.match`; for an object, in
@@ -375,20 +377,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `connect_timeout` got. The failure of a save or verify step and of a `parallel`, `retry` or `ssl` block
   now starts with each template whose value is refused, as the scenario writes it, and the type of what it
   rendered, such as `'save.jmespath.id' was declared as 'items[?k=={{ token }}]' but rendered to a value
-  that is not valid there (str):`. In the report under it, and in that of the others, the input is left out,
-  a check's message that can quote the value reads `Not valid (the check's own message is not shown, as it
-  can quote the value)`, and the location ends at the template where it rendered an object or a list. A
-  connection's timeout says the type of what it got, `connection.expect.timeout must be a positive number,
-  got str`, and the value only if that is a number or a bool; so does a `parallel` or `retry` setting that
-  rendered to template text. Heads-up: what such a message said is gone with the value, for example that a
-  `save.regex` pattern has not the group asked of it, or why a GraphQL query a template rendered is refused.
-  `validate` still says it of a value written out in the scenario. See
-  [Troubleshooting](https://aeresov.github.io/pytest-httpchain/troubleshooting/).
+  that is not valid there (str):`. A check of an object as a whole, such as that a `save.regex` pattern has
+  the `group` beside it, fails without such a line, and the report says where the object is. In the report
+  of every one of these failures the input is left out, a check's message that can quote the value reads
+  `Not valid (the check's own message is not shown, as it can quote the value)`, and the location ends at
+  the template where it rendered an object or a list. A connection's timeout says the type of what it got,
+  `connection.expect.timeout must be a positive number, got str`, and the value only if that is a number or
+  a bool; so does a `parallel` or `retry` setting that rendered to template text. Heads-up: what such a
+  message said is gone with the value, for example that a `save.regex` pattern has not the group asked of
+  it, or why a GraphQL query a template rendered is refused. `validate` still says it of a value written out
+  in the scenario. See [Troubleshooting](https://aeresov.github.io/pytest-httpchain/troubleshooting/).
 - A `save.regex` pattern without the `group` asked of it, a user function's name that is none, or a name of
-  one of its arguments that is none, which holds a lone surrogate (JSON's `"\ud800"`) fails as any other
-  does. Rendered by a template, it ended the stage in the plugin's traceback, a `UnicodeEncodeError`, which
-  printed the value; written out, `validate` and collection said `Failed to parse JSON file: 'utf-8' codec
-  can't encode character ...` and now say what is wrong with it.
+  one of its arguments or a variable's that is none, which holds a lone surrogate (JSON's `"\ud800"`) fails
+  as any other does. Rendered by a template, it ended the stage in the plugin's traceback, a
+  `UnicodeEncodeError`, which printed the value; written out, `validate` and collection said `Failed to
+  parse JSON file: 'utf-8' codec can't encode character ...` and now say what is wrong with it.
 - A JMESPath function given a MessagePack binary value, timestamp or extension value says what it got,
   `abs() needs number, got 0x00ff (binary)`, where it said `got an array holding 0x00ff (binary)` of a value
   that is no array. `min_by()` and `max_by()` whose expression gives one read `needs its expression to give
@@ -401,8 +404,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and where the function takes the type the class extends, its failure now says so: `abs() needs number, got
   200 (number); JMESPath does not read the class Code as a number`. How long such a value is, and so whether
   it is empty, is asked of the type it extends, not of its own `__len__` or `__bool__`. One whose `__len__`
-  raises ended the stage with that exception, without the report's Connection Exchange section, and under a
-  secret name pytest's traceback showed the value; one that said it was empty was shown under a secret name.
+  raises ended the stage with that exception, with `<Error formatting connection exchange: ...>` for the
+  content of the report's Connection Exchange section, and under a secret name pytest's traceback showed the
+  value; one that said it was empty was shown under a secret name.
 - A value holding an int past Python's digit limit reads `(an array too long to show)` or `(an object too
   long to show)` in a failure message, which said `(a array too long to show)`.
 - In a HAR file, a response's `bodySize` is the size received, and `content.compression` says what its
