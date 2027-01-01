@@ -1404,7 +1404,12 @@ class Carrier:
                     f'A stage that needs no login, such as the one that logs in, sets "auth": false in its request'
                 ) from failure
             case failure:
-                raise StageExecutionError(f"Stage '{stage.name}': the scenario's auth could not be built: {failure}") from failure
+                # The auth read a copy of the saves (`shared_context`): a null
+                # among them is from the layer found above, here or by the
+                # stage that built this login.
+                null = _null_name(failure)
+                note = cls._null_saved_line(null.name, saves.get(null.name)) if null is not None else ""
+                raise StageExecutionError(f"Stage '{stage.name}': the scenario's auth could not be built: {failure}{note}") from failure
 
     @classmethod
     @contextmanager
@@ -1663,14 +1668,22 @@ class Carrier:
         with a ``save.jmespath`` that found nothing (`_NullSaves`): that stage
         and the expression. The message names neither, and the stage to fix
         is that one, not the one that failed. Empty for any other failure, and
-        for a null read from elsewhere than that stage's saves."""
+        for a null read from elsewhere than that stage's saves.
+
+        The scenario's ``auth`` is told the same by the stage that could not
+        build it (`_apply_scenario_auth`), which knows the layer: the context
+        it read held a copy."""
         error = _null_name(outcome)
-        if error is None:
+        return cls._null_saved_line(error.name, error.layer) if error is not None else ""
+
+    @classmethod
+    def _null_saved_line(cls, name: str, layer: Mapping[str, Any] | None) -> str:
+        """`_null_save_note`'s line for ``name``, null in ``layer`` of
+        ``global_context``: empty unless a stage on record saved it there."""
+        saved = next((saved for saved in cls._null_saves if saved.layer is layer), None)
+        if saved is None or name not in saved.paths:
             return ""
-        saved = next((saved for saved in cls._null_saves if saved.layer is error.layer), None)
-        if saved is None or error.name not in saved.paths:
-            return ""
-        return f"\n{error.name} is null: stage '{saved.stage}' saved it from save.jmespath '{saved.paths[error.name]}', which matched nothing, or a null"
+        return f"\n{name} is null: stage '{saved.stage}' saved it from save.jmespath '{saved.paths[name]}', which matched nothing, or a null"
 
     @classmethod
     def _never_saved(cls, stage: Stage, outcome: BaseException) -> str | None:

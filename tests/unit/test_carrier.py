@@ -4044,6 +4044,40 @@ class TestNullSaveTraced:
         carrier.client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"id": 7})))
         assert TestConnectionStages._run(carrier, scenario) == ["passed", "failed: Stage 'open': connection 'dev' params did not render: " + self.NULL + self.TRACED]
 
+    SAVED_ANOTHER_WAY: dict[str, Any] = {
+        "name": "cleared",
+        "request": {"url": "http://t.test/user", "auth": False},
+        "response": [{"save": {"substitutions": [{"vars": {"user_id": None}}]}}],
+    }
+
+    @pytest.mark.parametrize(
+        ("between", "fixtures", "traced"),
+        [
+            pytest.param([], [], TRACED, id="the-save"),
+            # Neither is the null `find` saved: a later stage's, and a fixture's, which the auth reads before a save.
+            pytest.param([SAVED_ANOTHER_WAY], [], "", id="saved-another-way-since"),
+            pytest.param([], ["user_id"], "", id="a-fixture-of-the-name"),
+        ],
+    )
+    def test_the_scenario_s_auth_is_traced_too(self, monkeypatch, between, fixtures, traced):
+        """It is built by the first stage that sends it, from a copy of the
+        saves it reads (`scoping.shared_context`), and the stages after it
+        fail with the login that one could not build: each says where the
+        null came from."""
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"id": 7}))
+        monkeypatch.setattr("pytest_httpchain.carrier.build_client_kwargs", lambda *args, **kwargs: {"transport": transport})
+        find = self.FIND | {"request": {"url": "http://t.test/user", "auth": False}}
+        sending = [{"name": "read", "request": {"url": "http://t.test/"}}, {"name": "logout", "always_run": True, "request": {"url": "http://t.test/"}}]
+        scenario = Scenario.model_validate({"fixtures": fixtures, "auth": {"bearer": "id-{{ user_id }}"}, "stages": [find, *between, *sending]})
+        carrier = create_test_class(scenario, "Traced")
+        try:
+            outcomes = TestScenarioAuthReadingFixtures._run(carrier, **dict.fromkeys(fixtures))
+        finally:
+            carrier.teardown_class()
+        assert outcomes == {stage.name: None for stage in scenario.stages[:-2]} | {
+            name: f"Stage '{name}': the scenario's auth could not be built: " + self.NULL + traced for name in ("read", "logout")
+        }
+
     def test_the_last_stage_to_save_the_name_is_the_one_named(self):
         again = {"name": "again", "request": {"url": "http://t.test/user"}, "response": [{"save": {"jmespath": {"user_id": "data.ident"}}}]}
         traced = "\nuser_id is null: stage 'again' saved it from save.jmespath 'data.ident', which matched nothing, or a null"
