@@ -35,16 +35,46 @@ class TestResolvedParallelSettings:
     pool must fail loudly — never quietly turn rate limiting off."""
 
     @pytest.mark.parametrize(
-        "value",
-        [0, 0.5, -1, pytest.param("0.5", id="fractional-string"), "abc", "{{ 2 }}", pytest.param(True, id="bool")],
+        ("value", "refusal"),
+        [
+            pytest.param(0, "must be a positive whole number, got 0", id="zero"),
+            pytest.param(0.5, "must be a positive whole number, got 0.5", id="fraction"),
+            pytest.param(-1, "must be a positive whole number, got -1", id="below-zero"),
+            pytest.param(-(10**5000), "must be a positive whole number, got a number too long to show", id="past-python-s-digit-limit"),
+            pytest.param("0.5", "must be a positive whole number, got str", id="fractional-string"),
+            pytest.param("abc", "must be a positive number, got str", id="text"),
+            pytest.param("{{ 2 }}", "must be a positive number, got str", id="template-text"),
+            pytest.param(True, "must be a positive number, got True", id="bool"),
+        ],
     )
-    def test_bad_count_rejected_naming_field_and_value(self, value):
+    def test_bad_count_rejected_naming_field_and_what_it_got(self, value, refusal):
         # A bool is rejected outright: float(True) == 1.0 would silently
         # configure one worker / one call per second.
         with pytest.raises(StageExecutionError) as excinfo:
             _parallel_int("calls_per_sec", value)
-        assert "calls_per_sec" in str(excinfo.value)
-        assert repr(value) in str(excinfo.value)
+        assert str(excinfo.value) == f"parallel.calls_per_sec {refusal}"
+
+    @pytest.mark.parametrize(
+        ("value", "got"),
+        [
+            pytest.param("s3cret", "str", id="text"),
+            pytest.param(["s3cret"], "list", id="list"),
+            pytest.param({"s3cret": 1}, "dict", id="object"),
+            pytest.param(None, "None", id="null"),
+            # Its class writes it as it likes.
+            pytest.param(type("Pin", (int,), {"__repr__": lambda self: "s3cret"})(-4111), "Pin", id="a-number-of-a-class-of-its-own"),
+            pytest.param(float("nan"), "nan", id="nan"),
+            pytest.param(-(10**400), str(-(10**400)), id="past-a-float"),
+            pytest.param(-(10**5000), "a number too long to show", id="past-python-s-digit-limit"),
+        ],
+    )
+    def test_a_refused_value_is_said_by_its_type_unless_a_plain_number(self, value, got):
+        """A template can render a saved token where a number belongs, and the
+        failure line is printed as it is. A connection's timeouts bring any
+        value here, which the carrier renders alone, not through the model."""
+        with pytest.raises(StageExecutionError) as excinfo:
+            setting_number("connection.expect.timeout", value)
+        assert str(excinfo.value) == f"connection.expect.timeout must be a positive number, got {got}"
 
     @pytest.mark.parametrize("value", [2, 2.0, pytest.param("2", id="str")])
     def test_whole_number_count_accepted_as_int(self, value):
@@ -116,7 +146,7 @@ class TestResolvedParallelSettings:
             pytest.param(10**400, repr(10**400), id="past-a-float"),
             pytest.param(10**5000, "a number too long to show", id="past-the-digit-limit"),
             pytest.param(-(10**5000), "a number too long to show", id="below-zero"),
-            pytest.param([10**5000], "a value too long to show", id="what-holds-one"),
+            pytest.param([10**5000], "list", id="what-holds-one"),
         ],
     )
     def test_a_refused_value_python_has_no_text_for_is_said_to_be_too_long(self, value, got):

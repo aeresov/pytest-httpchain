@@ -27,16 +27,20 @@ from pytest_httpchain.models import (
 
 
 def _got(value: Any) -> str:
-    """The value a refusal quotes: its repr, or, of one that has none, that
-    it is too long to show. A template renders ``{{ 10 ** 5000 }}``, an int
-    of more digits than Python converts to text (4300): repr raises
-    ValueError for it, and for what holds it, which is no stage failure, so
-    the refusal itself ended as the plugin's traceback. `failure_text` says
-    the same of such a value where a check compares one."""
+    """What a refusal says a setting got: a number or a bool as it is, and of
+    anything else its type alone. What a template rendered there can be a
+    token an earlier stage saved, which the report hides where the response
+    holds it and a failure's line would print. An int of more digits than
+    Python converts to text (4300) is a number too long to show: its repr
+    raises ValueError, which is no stage failure."""
+    if value is None:
+        return "None"
+    if type(value) not in (bool, int, float):
+        return type(value).__name__
     try:
         return repr(value)
     except ValueError:
-        return f"a {'number' if isinstance(value, int) else 'value'} too long to show"
+        return "a number too long to show"
 
 
 def setting_number(setting: str, value: Any, must_be: str = "a positive number", accepts: Callable[[float], bool] = lambda number: number > 0) -> float:
@@ -79,11 +83,11 @@ def _setting_int(setting: str, value: Any) -> int:
     """
     if isinstance(value, int) and not isinstance(value, bool):
         if value <= 0:
-            raise StageExecutionError(f"{setting} must be a positive whole number, got {value!r}")
+            raise StageExecutionError(f"{setting} must be a positive whole number, got {_got(value)}")
         return value
     number = setting_number(setting, value)
     if not number.is_integer():
-        raise StageExecutionError(f"{setting} must be a positive whole number, got {value!r}")
+        raise StageExecutionError(f"{setting} must be a positive whole number, got {_got(value)}")
     return int(number)
 
 
@@ -106,7 +110,7 @@ def _parallel_values(field: str, value: Any) -> list[Any]:
     TypeError (``combinations``).
     """
     if not isinstance(value, list):
-        raise StageExecutionError(f"parallel.foreach {field} must resolve to a list, got {value!r}")
+        raise StageExecutionError(f"parallel.foreach {field} must resolve to a list, got {_got(value)}")
     return value
 
 
@@ -121,7 +125,7 @@ def parallel_flag(field: str, value: Any) -> bool:
     setting (``client.http2``, a regex save's ``all``).
     """
     if not isinstance(value, bool):
-        raise StageExecutionError(f"parallel.{field} must resolve to true or false, got {value!r}")
+        raise StageExecutionError(f"parallel.{field} must resolve to true or false, got {_got(value)}")
     return value
 
 

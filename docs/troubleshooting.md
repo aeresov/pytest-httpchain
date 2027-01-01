@@ -166,6 +166,10 @@ beside it, fails with the report alone, which says where the object is. So does 
 value of a request, of the scenario's `client` or `auth`, or of a connection's
 `send` or `expect.match`, and its report hides the value in the same way.
 
+A connection's `connect_timeout` or `expect.timeout` fails with one line, such as
+`connection.expect.timeout must be a positive number, got str`. It says the type
+too, and the value only if that is a number or a bool.
+
 ### "Null value in expression ... rendered to None inside text"
 
 A template inside text, such as a URL or a `Bearer {{ token }}` header, rendered

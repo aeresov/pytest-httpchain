@@ -317,7 +317,7 @@ class TestResolvedParallelSettings:
         # '{{ x }}' resolves to text that passes walk()'s re-validation.
         carrier = _make_carrier_subclass(global_context=ChainMap({"vals": "{{ x }}"}))
         stage = make_stage(parallel=ParallelForeachConfig(foreach=[step]))
-        with pytest.raises(pytest.fail.Exception, match=f"parallel.foreach {field} must resolve to a list"):
+        with pytest.raises(pytest.fail.Exception, match=f"^parallel.foreach {field} must resolve to a list, got str$"):
             carrier.execute_stage(stage, {})
 
     @pytest.mark.parametrize("template", ["{{ combos }}", "{{ tuple(combos) }}"])
@@ -1893,7 +1893,7 @@ class TestCollectSaves:
         ("value", "message"),
         [
             # Truthy as text: read as it is, it would collect.
-            pytest.param("{{ x }}", r"^parallel\.collect_saves must resolve to true or false, got '\{\{ x \}\}'$", id="template-text"),
+            pytest.param("{{ x }}", r"^parallel\.collect_saves must resolve to true or false, got str$", id="template-text"),
             # Invalid for the field, as any value but a bool is: refused
             # with the template named, not pydantic's literal error.
             pytest.param(None, r"^'parallel\.collect_saves' was declared as '\{\{ flag \}\}' but rendered to None$", id="none"),
@@ -2323,11 +2323,11 @@ class TestParallelStats:
                 r"^'parallel\.thresholds\.max_p95_ms' was declared as '\{\{ limit \}\}' but rendered to None, which would silently disable it$",
                 id="none",
             ),
-            pytest.param({"max_p95_ms": "{{ limit }}"}, "{{ x }}", r"^parallel\.thresholds\.max_p95_ms must be a positive number, got '\{\{ x \}\}'$", id="template-text"),
+            pytest.param({"max_p95_ms": "{{ limit }}"}, "{{ x }}", r"^parallel\.thresholds\.max_p95_ms must be a positive number, got str$", id="template-text"),
             pytest.param(
                 {"min_success_ratio": "{{ limit }}"},
                 "{{ x }}",
-                r"^parallel\.thresholds\.min_success_ratio must be a number from 0 to 1, got '\{\{ x \}\}'$",
+                r"^parallel\.thresholds\.min_success_ratio must be a number from 0 to 1, got str$",
                 id="ratio-template-text",
             ),
             pytest.param(
@@ -2937,12 +2937,10 @@ class TestRetry:
         ("retry", "message"),
         [
             # Template text, which the template branch takes as it is.
-            pytest.param({"attempts": "{{ value }}"}, r"^retry\.attempts must be a positive number, got '\{\{ x \}\}'$", id="attempts-template-text"),
-            pytest.param({"attempts": 2, "delay": "{{ value }}"}, r"^retry\.delay must be a number of seconds, 0 or more, got '\{\{ x \}\}'$", id="delay-template-text"),
-            pytest.param({"attempts": 2, "backoff": "{{ value }}"}, r"^retry\.backoff must be a number, 1 or more, got '\{\{ x \}\}'$", id="backoff-template-text"),
-            pytest.param(
-                {"attempts": 2, "max_delay": "{{ value }}"}, r"^retry\.max_delay must be a number of seconds, 0 or more, got '\{\{ x \}\}'$", id="max-delay-template-text"
-            ),
+            pytest.param({"attempts": "{{ value }}"}, r"^retry\.attempts must be a positive number, got str$", id="attempts-template-text"),
+            pytest.param({"attempts": 2, "delay": "{{ value }}"}, r"^retry\.delay must be a number of seconds, 0 or more, got str$", id="delay-template-text"),
+            pytest.param({"attempts": 2, "backoff": "{{ value }}"}, r"^retry\.backoff must be a number, 1 or more, got str$", id="backoff-template-text"),
+            pytest.param({"attempts": 2, "max_delay": "{{ value }}"}, r"^retry\.max_delay must be a number of seconds, 0 or more, got str$", id="max-delay-template-text"),
         ],
     )
     def test_unusable_setting_fails_before_any_request(self, retry, message):
@@ -4631,6 +4629,22 @@ class TestConnectionStages:
         *_, ended = self._run(carrier, scenario)
         assert ended.startswith(outcome)
         assert "gone" in ended
+
+    @pytest.mark.parametrize("setting", ["connections.dev.connect_timeout", "connection.expect.timeout"])
+    def test_a_timeout_a_template_rendered_is_not_shown(self, setting):
+        """Either is rendered alone, not through the guard of
+        `rendering.render_declared`: the failure printed a saved token where
+        the seconds belong."""
+        from tests.unit import connections_test_helpers as helpers
+
+        helpers.peer("carrier")
+        timeouts = {"connections.dev.connect_timeout": 2, "connection.expect.timeout": 2, setting: "{{ token }}"}
+        carrier, scenario = self._carrier(
+            [{"name": "open", "connection": {"name": "dev", "open": True, "expect": {"timeout": timeouts["connection.expect.timeout"]}}}],
+            substitutions=[{"vars": {"token": "s3cret"}}],
+        )
+        scenario.connections["dev"].connect_timeout = timeouts["connections.dev.connect_timeout"]
+        assert self._run(carrier, scenario) == [f"failed: {setting} must be a positive number, got str"]
 
     @pytest.mark.parametrize("step", ["verify", "save"])
     def test_exception_quoting_a_sent_secret_hides_it(self, step):
