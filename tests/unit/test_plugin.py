@@ -170,6 +170,25 @@ def test_a_failed_report_in_a_run_without_scenarios(pytester):
     _LoggedAborts(pytester.parseconfig()).pytest_runtest_logreport(SimpleNamespace(nodeid="t", failed=True))
 
 
+@pytest.mark.parametrize(
+    ("fixture", "phase", "passed"),
+    [("raise RuntimeError('no database')", "setup", 0), ("yield\n    raise RuntimeError('no database')", "teardown", 1)],
+    ids=["setup", "teardown"],
+)
+def test_a_fixture_error_in_a_run_without_scenarios_shows_nothing_of_the_plugin(pytester, fixture, phase, passed):
+    """pytest prints the functions between it and a fixture that is not in
+    the test's own file, and the plugin's hooks wrap every test's setup and
+    teardown: in a project that has the plugin installed and no scenario,
+    where they do nothing, the report of a conftest fixture's error began
+    with the plugin's hook."""
+    pytester.makeconftest(f"import pytest\n\n@pytest.fixture\ndef database():\n    {fixture}\n")
+    pytester.makepyfile("def test_plain(database): pass")
+    result = pytester.runpytest("--tb=short")
+    result.assert_outcomes(errors=1, passed=passed)
+    result.stdout.fnmatch_lines([f"*ERROR at {phase} of test_plain*", "conftest.py:*: in database"], consecutive=True)
+    result.stdout.no_fnmatch_line("*pytest_httpchain*")
+
+
 class TestPytestConfigure:
     """Configuration validation through REAL pytest machinery.
 

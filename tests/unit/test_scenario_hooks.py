@@ -103,6 +103,34 @@ def test_a_warning_on_a_stage_is_on_no_line_of_its_scenario_file(pytester):
     assert [entry.name for entry in raised.traceback.filter(raised)] == ["test_a_warning_on_a_stage_is_on_no_line_of_its_scenario_file"]
 
 
+@pytest.mark.parametrize("node_type", [pytest.Class, pytest.Module], ids=["class", "file"])
+def test_a_warning_on_a_scenario_s_class_or_file_is_in_the_scenario_file(pytester, node_type):
+    """A class- or module-scoped fixture's ``request.node.warn`` is raised on
+    the scenario's class or on its file. pytest raises it where the node's
+    Python object is: for the class the plugin's factory.py, which makes
+    every scenario's, and for the file nowhere, its module being a stand-in,
+    so the warnings summary listed it under ``:0``. It is raised in the
+    scenario file, by its whole path as for a Python test's class or module,
+    on no line of it; and with a filter that makes it an error, the report
+    ends on the line that raised it."""
+    path = pytester.path / "test_orders.http.json"
+    path.write_text(json.dumps({"stages": [{"name": "login", "request": {"url": "https://x.test/login"}, "response": [{"verify": {"status": 200}}]}]}))
+    items, _ = pytester.inline_genitems()
+    node = items[0].getparent(node_type)
+    assert node is not None
+    with pytest.warns(UserWarning, match="recorded twice") as caught:
+        node.warn(UserWarning("recorded twice"))
+    assert [(warning.filename, warning.lineno) for warning in caught] == [(str(path), 0)]
+    with pytest.raises(ValueError, match="warning must be an instance of Warning"):
+        node.warn("recorded twice")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(UserWarning, match="recorded twice") as raised:
+            node.warn(UserWarning("recorded twice"))
+    assert [entry.name for entry in raised.traceback.filter(raised)] == ["test_a_warning_on_a_scenario_s_class_or_file_is_in_the_scenario_file"]
+
+
 class TestFixtureScopes:
     def test_closest_definition_without_parametrize(self):
         item = SimpleNamespace(_fixtureinfo=SimpleNamespace(name2fixturedefs={"resource": [SimpleNamespace(scope="session"), SimpleNamespace(scope="class")], "missing": []}))

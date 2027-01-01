@@ -173,7 +173,9 @@ def _place_in_scenario_file(item: pytest.Item) -> None:
     the item, as it does under pytest's own ``warn``.
 
     Both set on the item, as pytest makes a class's items itself, of its own
-    class.
+    class. The scenario's class and its file raise theirs the same
+    (`JsonClass.warn`, `plugin.JsonModule.warn`), by the file's whole path,
+    as pytest names a Python test's class or module.
     """
     python_reportinfo, python_warn = item.reportinfo, item.warn
 
@@ -222,6 +224,18 @@ class JsonClass(pytest.Class):
             if (selection := self.config.stash.get(SELECTION, None)) is not None:
                 selection.record(items, self.stash[_SCENARIO_DATA], names)
         return collected
+
+    @override
+    def warn(self, warning: Warning) -> None:
+        """Raise a warning on the scenario's class (a class-scoped fixture's
+        ``request.node.warn``) in the scenario file, on no line of it, as
+        its file's node does (`plugin.JsonModule.warn`). pytest raises it
+        where the class is made, which for every scenario is the plugin's
+        `factory`."""
+        __tracebackhide__ = True
+        if not isinstance(warning, Warning):
+            return super().warn(warning)  # pytest's to refuse, in its words
+        warnings.warn_explicit(warning, category=None, filename=str(self.path), lineno=0)
 
 
 def _reject_chain_splitting_dist_mode(config: pytest.Config, scenario: Scenario, path: Path) -> None:

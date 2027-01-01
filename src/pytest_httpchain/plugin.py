@@ -165,6 +165,19 @@ class JsonModule(pytest.Module):
         ``_pytest.python.PyobjMixin`` documents)."""
         raise AttributeError(f"{self.nodeid} is not collected yet")
 
+    @override
+    def warn(self, warning: Warning) -> None:
+        """Raise a warning on the scenario's file (a module-scoped fixture's
+        ``request.node.warn``) in the scenario file, on no line of it, as a
+        stage's is (`scenario_hooks`). pytest raises it where the node's
+        Python object is, and this one's is a stand-in module, in no file:
+        the warnings summary listed it under ``:0``. Where a filter makes it
+        an error, the report ends on the line that raised it."""
+        __tracebackhide__ = True
+        if not isinstance(warning, Warning):
+            return super().warn(warning)  # pytest's to refuse, in its words
+        warnings.warn_explicit(warning, category=None, filename=str(self.path), lineno=0)
+
 
 def pytest_collect_file(file_path: Path, parent: pytest.Collector) -> pytest.Collector | None:
     """Collect ``test_<name>.<suffix>.json`` and ``.jsonc`` files.
@@ -209,9 +222,13 @@ def pytest_report_collectionfinish(config: pytest.Config) -> list[str]:
 
 # tryfirst puts this ahead of fixture setup: a setup error in a chain's first
 # stage must abort that chain, not be reset away when its second stage enters it.
+# In a run without scenarios it does nothing, and is not one of the functions
+# pytest prints between it and a fixture that failed, which it is in a run
+# that has some (its line stands for `scenario_hooks`' too).
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_setup(item: pytest.Item) -> Any:
     if (hooks := _scenario_hooks(item.config)) is None:
+        __tracebackhide__ = True
         return (yield)
     return (yield from hooks.pytest_runtest_setup(item))
 
@@ -219,6 +236,7 @@ def pytest_runtest_setup(item: pytest.Item) -> Any:
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_teardown(item: pytest.Item) -> Any:
     if (hooks := _scenario_hooks(item.config)) is None:
+        __tracebackhide__ = True  # as in `pytest_runtest_setup`
         return (yield)
     return (yield from hooks.pytest_runtest_teardown(item))
 
