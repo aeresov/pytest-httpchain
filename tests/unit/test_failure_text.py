@@ -11,7 +11,7 @@ import jsonschema
 import msgpack
 import pytest
 
-from pytest_httpchain.failure_text import _A_TYPE, BodyView, Shown, _place, _shown, compared, first_difference, json_type, jsonschema_words, replacer
+from pytest_httpchain.failure_text import _A_TYPE, BodyView, Shown, _place, _shown, compared, element_written_as, first_difference, json_type, jsonschema_words, replacer
 from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, Redaction
 from pytest_httpchain.redaction import REDACTED as R
 from pytest_httpchain.report_formatter import _msgpack_display
@@ -946,6 +946,55 @@ def test_timestamp_shown():
 )
 def test_first_difference(expected, actual, difference):
     assert first_difference(expected, actual, expected, actual) == f"; first difference at {difference}"
+
+
+_STAMP = msgpack.Timestamp(1700000000, 0)
+_STAMP_TEXT = "2023-11-14T22:13:20Z"
+
+
+@pytest.mark.parametrize(
+    ("array", "operand", "said"),
+    [
+        pytest.param([1, _STAMP, _STAMP], _STAMP_TEXT, " (a timestamp at [1])", id="timestamp"),
+        pytest.param([msgpack.ExtType(5, b"abc")], [5, "0x616263"], " (an extension value at [0])", id="extension"),
+        pytest.param([b"\x00\xff"], "0x00ff", " (binary at [0])", id="binary"),
+        pytest.param([{"at": _STAMP, "n": 1}], {"at": _STAMP_TEXT, "n": 1}, " (a timestamp at [0].at)", id="in-an-object"),
+        pytest.param([[0, [_STAMP]]], [0, [_STAMP_TEXT]], " (a timestamp at [0][1][0])", id="in-an-array"),
+        pytest.param([{"content-type": {"größe": b"\x01"}}], {"content-type": {"größe": "0x01"}}, ' (binary at [0]."content-type"."größe")', id="quoted-keys"),
+        # An element that shows as the operand does, a sentence's secret
+        # hidden in both, is not the one: the next may be.
+        pytest.param(
+            [{"at": _STAMP_TEXT, "error": f"'{R}' is too short"}, {"at": _STAMP, "error": f"'{R}' is too short"}],
+            {"at": _STAMP_TEXT, "error": f"'{R}' is too short"},
+            " (a timestamp at [1].at)",
+            id="after-one-that-shows-the-same",
+        ),
+        # Two long values are cut to the same text: no place is named where
+        # the two differ by a key.
+        pytest.param([{"a": "x" * 300, "b": 1}], {"a": "x" * 300, "c": 1}, "", id="cut-alike"),
+        # Written otherwise than the operand: nothing to tell apart.
+        pytest.param([_STAMP], "2023", "", id="another-text"),
+        pytest.param([{"at": _STAMP}], {"at": _STAMP_TEXT, "n": 1}, "", id="another-object"),
+        pytest.param([b"\x00\xff"], "0X00FF", "", id="another-hex"),
+        pytest.param(["a", 1], "b", "", id="json-alone"),
+        # Hidden: the marker is a string, and says nothing of what it hides.
+        pytest.param([R], R, "", id="hidden"),
+        pytest.param([{"at": _STAMP, "token": R}], R, "", id="operand-hidden"),
+        # No array: the value is the difference.
+        pytest.param(_STAMP, _STAMP_TEXT, "", id="no-array"),
+        pytest.param({"at": _STAMP}, "at", "", id="object"),
+    ],
+)
+def test_element_written_as(array, operand, said):
+    """What a failed ``contains`` says of the first element its line writes
+    as it writes the operand: the type of the value that is none, and its
+    place."""
+    assert element_written_as(array, operand) == said
+
+
+def test_element_written_as_cuts_a_long_place():
+    deep_stamp, deep_text = _nested(200, _STAMP), _nested(200, _STAMP_TEXT)
+    assert element_written_as([deep_stamp], deep_text) == f" (a timestamp at [0]{'[0]' * 65}[0... (603 characters))"
 
 
 @pytest.mark.parametrize(

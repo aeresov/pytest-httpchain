@@ -936,6 +936,43 @@ def _shown_found(value: Any) -> str:
     return f"{_shown(value)} ({kind})" if kind in _WRITTEN_AS_ANOTHER else _shown(value)
 
 
+# The same inside an array, where binary is written as the string of its hex:
+# alone it has no quotes, which tell it from one.
+_WRITTEN_AS_ANOTHER_IN_ARRAY = _WRITTEN_AS_ANOTHER | {"binary"}
+
+
+def element_written_as(array: Any, operand: Any) -> str:
+    """What the line of a ``contains`` that failed goes on with where the
+    array found holds an element that the line writes as it writes the
+    operand, and that is not equal to it: the first such element, with the
+    value that makes it so, a MessagePack timestamp, extension value or
+    binary, which is equal to no JSON (``got ["a", "2023-11-14T22:13:20Z"]
+    (a timestamp at [1])``), at its place in an element that is an object or
+    an array (``(a timestamp at [1].at)``). Without it the line reads
+    ``expected contains X, got [X]``. Nothing for any other array, or value.
+
+    ``array`` and ``operand`` are the two as the line shows them
+    (`BodyView.found`, `BodyView.expected`): what is hidden is the marker
+    there, in both alike, and named for nothing."""
+    if not isinstance(array, list):
+        return ""
+    written = _shown([operand])
+    for index, element in enumerate(array):
+        if _shown([element]) != written or json_equal(element, operand):
+            continue
+        path, value = [f"[{index}]"], element
+        for key, in_operand, in_element in _way_to_difference(operand, element):
+            step = _path_step(value, key, first=False)
+            if step is None or not (in_operand and in_element):
+                return ""
+            path.append(step)
+            value = value[key]
+        if (kind := json_type(value)) in _WRITTEN_AS_ANOTHER_IN_ARRAY:
+            return f" ({_A_TYPE[kind]} at {cut(''.join(path), _SHOWN_MAX)})"
+        return ""
+    return ""
+
+
 class _NoForm(TypeError):
     """A value `_shown` has no form for: an expression reference."""
 
@@ -982,14 +1019,7 @@ def first_difference(expected: Any, actual: Any, shown_expected: Any, shown_actu
         shows_expected = _shows_members(wanted, expected)
         if not _shows_members(got, actual) or not (shows_expected or (in_expected and in_actual)):
             break
-        if isinstance(expected, list):
-            step = f"[{key}]"
-        elif issubclass(type(key), str):
-            name = str.__str__(key)
-            step = ("." if path else "") + (name if _BARE_KEY.fullmatch(name) else json.dumps(name, ensure_ascii=False))
-        else:
-            # Bytes for a key, as a MessagePack body may have, or a number,
-            # as a connection's message may: no path names it.
+        if (step := _path_step(expected, key, first=not path)) is None:
             break
         path.append(step)
         nothing = "no such element" if isinstance(expected, list) else "no such key"
@@ -1000,6 +1030,19 @@ def first_difference(expected: Any, actual: Any, shown_expected: Any, shown_actu
         if not (in_expected and in_actual):
             return _difference_at(path, _shown(wanted) if in_expected else nothing, _shown_found(got) if in_actual else nothing)
     return _difference_at(path, _shown(wanted), _shown_found(got)) if path else ""
+
+
+def _path_step(container: Any, key: Any, *, first: bool) -> str | None:
+    """How a JMESPath expression reads ``key`` of ``container``, an index of
+    an array or a key of an object, where it is the ``first`` step of a path
+    or a later one. None for a key that no path names: bytes, as a
+    MessagePack body may have, or a number, as a connection's message may."""
+    if isinstance(container, list):
+        return f"[{key}]"
+    if not issubclass(type(key), str):
+        return None
+    name = str.__str__(key)
+    return ("" if first else ".") + (name if _BARE_KEY.fullmatch(name) else json.dumps(name, ensure_ascii=False))
 
 
 def _difference_at(path: list[str], wanted: str, got: str) -> str:

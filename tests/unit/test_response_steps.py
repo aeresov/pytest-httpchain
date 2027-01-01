@@ -168,6 +168,73 @@ def test_msgpack_value_is_told_from_the_json_it_is_written_as(value, shown, kind
     assert str(excinfo.value) == f"JMESPath '[v]' doesn't match: expected [{shown}], got [{shown}]; first difference at [0]: expected {shown}, got {shown} ({kind})"
 
 
+@pytest.mark.parametrize(
+    ("value", "operand", "held", "named"),
+    [
+        pytest.param(msgpack.Timestamp(1700000000, 0), "2023-11-14T22:13:20Z", '"2023-11-14T22:13:20Z"', "a timestamp", id="timestamp"),
+        pytest.param(msgpack.ExtType(5, b"abc"), [5, "0x616263"], '[5, "0x616263"]', "an extension value", id="extension"),
+        # Alone, binary is written without quotes (``got 0x00ff``); in an
+        # array, as the string of its hex.
+        pytest.param(b"\x00\xff", "0x00ff", '"0x00ff"', "binary", id="binary"),
+    ],
+)
+def test_contains_names_an_element_that_is_written_as_the_operand_is(value, operand, held, named):
+    """``contains`` compares each element as an equality does, so one that is
+    written as the operand is, and is none, fails it: the line read
+    ``expected contains X, got [X]``. It names the first such element, by
+    its type and its place; no other, and none where the operand is found."""
+    response = _msgpack({"v": ["a", value, value], "plain": ["a", operand]})
+    shown_operand = json.dumps(operand)
+    with pytest.raises(VerificationError) as excinfo:
+        process_verify(Verify.model_validate({"jmespath": {"v": {"contains": operand}}}), response)
+    assert str(excinfo.value) == f"JMESPath 'v' doesn't match: expected contains {shown_operand}, got [\"a\", {held}, {held}] ({named} at [1])"
+    with pytest.raises(VerificationError) as excinfo:
+        process_verify(Verify.model_validate({"jmespath": {"v": {"contains": "b"}, "plain": {"not_contains": operand}}}), response)
+    assert str(excinfo.value).splitlines()[1:] == [
+        f'  1. JMESPath \'v\' doesn\'t match: expected contains "b", got ["a", {held}, {held}]',
+        f"  2. JMESPath 'plain' doesn't match: expected not_contains {shown_operand}, got [\"a\", {shown_operand}]",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("elements", "operand", "named"),
+    [
+        pytest.param([{"id": 0}, {"id": 1, "at": msgpack.Timestamp(1700000000, 0)}], {"id": 1, "at": "2023-11-14T22:13:20Z"}, "a timestamp at [1].at", id="member"),
+        pytest.param([[msgpack.Timestamp(1700000000, 0)]], ["2023-11-14T22:13:20Z"], "a timestamp at [0][0]", id="item"),
+        pytest.param([{"v": {"a b": msgpack.ExtType(5, b"abc")}}], {"v": {"a b": [5, "0x616263"]}}, 'an extension value at [0].v."a b"', id="deeper"),
+        pytest.param([{"raw": b"\x00\xff"}], {"raw": "0x00ff"}, "binary at [0].raw", id="binary"),
+    ],
+)
+def test_contains_names_the_value_in_an_element_that_is_written_as_the_operand_is(elements, operand, named):
+    """An element that is an object or an array reads as the operand does
+    where a value in it is written as JSON writes another: the place of the
+    first such value in it is named."""
+    with pytest.raises(VerificationError) as excinfo:
+        process_verify(Verify.model_validate({"jmespath": {"v": {"contains": operand}}}), _msgpack({"v": elements}))
+    assert str(excinfo.value) == f"JMESPath 'v' doesn't match: expected contains {json.dumps(operand)}, got {_shown(elements)} ({named})"
+
+
+def test_contains_names_no_element_that_is_hidden():
+    """What is hidden says nothing of what it is."""
+    response = _msgpack({"passwords": [msgpack.Timestamp(1700000000, 0)], "id": 1})
+    with pytest.raises(VerificationError) as excinfo:
+        process_verify(Verify.model_validate({"jmespath": {"passwords": {"contains": "2023-11-14T22:13:20Z"}}}), response)
+    assert str(excinfo.value) == 'JMESPath \'passwords\' doesn\'t match: expected contains "[REDACTED]", got ["[REDACTED]"]'
+
+
+def test_binary_found_is_told_from_the_text_of_its_hex_by_its_quotes():
+    """Alone, binary is written without the quotes a string has, so an
+    equality that found it needs no type named to tell the two apart; in an
+    array it is a string, and the first difference has it alone again."""
+    response = _msgpack({"raw": b"\x00\xff"})
+    with pytest.raises(VerificationError) as excinfo:
+        process_verify(Verify.model_validate({"jmespath": {"raw": "0x00ff", "[raw]": ["0x00ff"]}}), response)
+    assert str(excinfo.value).splitlines()[1:] == [
+        "  1. JMESPath 'raw' doesn't match: expected \"0x00ff\", got 0x00ff",
+        '  2. JMESPath \'[raw]\' doesn\'t match: expected ["0x00ff"], got ["0x00ff"]; first difference at [0]: expected "0x00ff", got 0x00ff',
+    ]
+
+
 def test_hidden_msgpack_value_is_not_named():
     """What is hidden says nothing of what it is."""
     response = _msgpack({"token": msgpack.Timestamp(1700000000, 0)})
@@ -2880,6 +2947,17 @@ class TestMessageMatches:
             'JMESPath \'data\' doesn\'t match: expected eq {"id": 1, "tags": ["a"]}, got {"id": 1, "tags": ["b"]}'
         )
         assert message_matches(match, match, {"data": {"id": 1, "tags": ["a"]}, "ids": [1]}) == NoMatch("JMESPath 'ids' doesn't match: expected [1, 2], got [1]")
+
+    def test_object_form_miss_names_no_element(self):
+        """Nor the element of an array that reads as a ``contains`` operand
+        does, which a verify step names from the copy (``(binary at [0])``):
+        said of the message itself, it would tell that a hidden element is
+        the operand's text."""
+        match = {"frames": JMESPathMatcher(contains="0x00ff")}
+        assert message_matches(match, match, {"frames": [b"\x00\xff"]}) == NoMatch('JMESPath \'frames\' doesn\'t match: expected contains "0x00ff", got ["0x00ff"]')
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"jmespath": {"frames": {"contains": "0x00ff"}}}), MessageSubject({"frames": [b"\x00\xff"]}))
+        assert str(failure.value) == 'JMESPath \'frames\' doesn\'t match: expected contains "0x00ff", got ["0x00ff"] (binary at [0])'
 
     def test_object_form_evaluation_error_is_no_match(self):
         match = {"length(body)": 1}

@@ -34,7 +34,18 @@ import referencing.exceptions
 
 from pytest_httpchain.body_schema import UNBOUNDED, InvalidReferencedSchema, ReferenceBounds, SchemaFile, file_body_schema, inline_body_schema, schema_error_text
 from pytest_httpchain.errors import SaveError, SchemaFileError, SchemaPointerError, StageExecutionError, VerificationError
-from pytest_httpchain.failure_text import _A_TYPE, _JMESPATH_EVALUATION_ERRORS, _SHOWN_MAX, BodyView, _shown, _shown_found, first_difference, json_type, jsonschema_words
+from pytest_httpchain.failure_text import (
+    _A_TYPE,
+    _JMESPATH_EVALUATION_ERRORS,
+    _SHOWN_MAX,
+    BodyView,
+    _shown,
+    _shown_found,
+    element_written_as,
+    first_difference,
+    json_type,
+    jsonschema_words,
+)
 from pytest_httpchain.jsonref import json_equal
 from pytest_httpchain.models import (
     JSON_TYPE_NAMES,
@@ -871,7 +882,9 @@ def _matcher_failure(key: str, operand: Any, actual: Any, expression: str, view:
     ``actual`` shows as ``view`` lets it, its type and length being the real
     ones, and so does an operand that is a value or text to look for. A
     number, a type or a length to compare with is shown as written. An ``eq``
-    of two objects or arrays goes on to where they first differ (`_unequal`).
+    of two objects or arrays goes on to where they first differ (`_unequal`),
+    a ``contains`` to the element that reads as its operand and is not equal
+    to it (`element_written_as`).
     """
 
     def got() -> str:
@@ -904,7 +917,15 @@ def _matcher_failure(key: str, operand: Any, actual: Any, expression: str, view:
                 return f": {key} {looked_for} to look for, got {_shown(wanted())} ({json_type(operand)})"
             else:
                 found = operand in actual
-            return None if found == (key == "contains") else f" doesn't match: expected {key} {_shown(wanted())}, got {got()}"
+            if found == (key == "contains"):
+                return None
+            shown, looked_for = view.found(expression, actual).value, wanted()
+            # An element may read as the operand does, and be none. Not said
+            # of a message shown as it is, as no first difference is
+            # (`_unequal`): the line is searched for what the report hides,
+            # and would then tell that a hidden element is the operand's text.
+            alike = element_written_as(shown, looked_for) if key == "contains" and view is not _AS_IS else ""
+            return f" doesn't match: expected {key} {_shown(looked_for)}, got {_shown(shown)}{alike}"
         case "matches" | "not_matches":
             if not isinstance(actual, str):
                 return cannot_judge("a string")
