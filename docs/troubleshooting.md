@@ -138,6 +138,9 @@ stage's request, `parallel.foreach` values, connection step or response steps,
 and in its connection's `params`; not for one inside `substitutions` or the
 scenario's `auth`, nor among several failures of one verify step.
 
+To have the saving stage fail instead, check the value in a verify step before
+the save: see [JMESPath Extraction](usage/responses.md#jmespath-extraction).
+
 ### Comprehension Limits
 
 If you hit `MAX_COMPREHENSION_LENGTH` errors, either:

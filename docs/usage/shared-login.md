@@ -15,7 +15,9 @@ scenario takes them over with one line:
 }
 ```
 
-Every stage goes to the shared address and is logged in, and says neither. The shared file comes in
+Every stage goes to the shared address and is logged in, and says neither. `$merge` is a
+[reference](../advanced/ref-merging.md): what the shared file holds is merged with the keys beside
+it. The shared file comes in
 two forms: the login is a [pytest fixture](#login-in-python), once per run, or a
 [stage](#login-in-json), once per scenario file.
 
@@ -167,7 +169,8 @@ rest itself. With the login in Python, that includes the fixtures `client` and `
 }
 ```
 
-If several files need it, give them a shared file too.
+`$include` is the same reference under its other name, written where it stands alone. If several
+files need this, give them a shared file too.
 
 ## What `client` and `auth` Can Read
 

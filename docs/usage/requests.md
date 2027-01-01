@@ -149,21 +149,22 @@ sent; the report shows the values of credential parameters such as `access_token
 The scenario's [`client.headers`](scenarios.md#client-configuration) are sent too, and a header
 the stage sets replaces the client's of the same name, compared case-insensitively. A client
 `Content-Type` labels the body of every stage that sets none, JSON included, except a body whose
-encoding fixes its type: a [`form`](#form-data-url-encoded) body keeps
-`application/x-www-form-urlencoded`, a [`msgpack`](#messagepack) body
-`application/msgpack`, and a [`multipart` or `files`](#file-uploads-multipart)
-body `multipart/form-data` with the boundary between its parts. What each kind
-of body sends is listed under [Request Body Types](#request-body-types).
+encoding fixes its type: a [`form`](#form-data-url-encoded), a
+[`msgpack`](#messagepack), and a [`multipart` or `files`](#file-uploads-multipart)
+body. The type each kind of body sends is listed under
+[Request Body Types](#request-body-types).
 
-A `Cookie` header, the stage's or one in `client.headers`, is sent in place of
-the cookies the scenario's client
-[keeps from earlier responses](scenarios.md#the-shared-http-client): a stage
-that sets one sends that header alone, and the next stage sends the kept
-cookies again. A response's cookies are its `Set-Cookie` headers, which a
-response step reads from
-[`response.headers`](responses.md#the-response-namespace):
+A `Cookie` header is sent in place of the cookies the scenario's client
+[keeps from earlier responses](scenarios.md#the-shared-http-client), not
+beside them: a stage that sets one sends that header alone, and the next stage
+sends the kept cookies again. One in `client.headers` is sent by every stage
+that sets none of its own, so such a scenario sends no kept cookie at all. A
+response's cookies are its `Set-Cookie` headers, which a response step reads
+from [`response.headers`](responses.md#the-response-namespace):
 `{{ response.headers.get_list('set-cookie') }}` is a list with one entry for
-each, such as `"session=abc123; Path=/"`.
+each, such as `"session=abc123; Path=/"`, while
+`{{ response.headers['set-cookie'] }}` is one string, the entries joined by
+`, `.
 
 A header's name and value are sent as ASCII. One that holds any other character fails the stage
 before anything is sent, naming the header (`Header 'X-User-Name' in request.headers cannot be
@@ -189,7 +190,9 @@ unless the stage or the [client](scenarios.md#client-configuration) sets one:
 | `xml`, `text`, `base64`, `binary`, `bytes` | none | the client's |
 
 A `Content-Type` in the stage's own `headers` is sent in place of any of
-these.
+these; to one that is multipart and names no boundary, a `multipart` or
+`files` body adds its own (see [File Uploads](#file-uploads-multipart)). A
+`form` with no field in it (`{}`) sends no body, and so no type of its own.
 
 ### JSON Body
 

@@ -454,9 +454,11 @@ after them: default query parameters belong in `params`.
     `accept` replaces the client's `Accept`, and the stage's spelling is sent.
 -   A `Content-Type` in `headers` labels every request body, JSON included,
     except those whose encoding fixes their type: a `form` body keeps
-    `application/x-www-form-urlencoded`, and a `multipart` or `files` body
+    `application/x-www-form-urlencoded`, a `msgpack` body
+    `application/msgpack`, and a `multipart` or `files` body
     `multipart/form-data` with the boundary between its parts, which the
-    client's could not name.
+    client's could not name (each kind of body is listed under
+    [Request Body Types](requests.md#request-body-types)).
     A stage's own `Content-Type` wins over any of them, and a multipart one
     that names no boundary gets the body's (see
     [File Uploads](requests.md#file-uploads-multipart)).

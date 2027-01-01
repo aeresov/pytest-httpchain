@@ -24,8 +24,8 @@ that reads the body (a `save.jmespath` step's failure begins
 Cannot check verify.jmespath, response is MessagePack with map keys that are not text (int): JMESPath and JSON Schema address text keys only
 ```
 
-A binary key is accepted, but no JMESPath key matches it: `id` gives `null`
-for an entry keyed by the bytes `id`.
+A binary key is the exception: the step runs, but no JMESPath key matches it,
+so `id` gives `null` for an entry keyed by the bytes `id`.
 
 A failed `jmespath` check writes a binary value as its bytes in hex
 (`0x00ff`), a MessagePack timestamp as ISO 8601 text, as the report does, and
@@ -1025,10 +1025,11 @@ Where `null` is itself a value, it is passed on as one: a JSON body sends
 `null`, a query parameter or form field is sent with an empty value
 (`?user=`), and a `verify.jmespath` value is compared with `null`. A field
 that takes no `null`, such as a header or `verify.status`, fails the stage
-that reads it, naming the field and the template. Inside text, such as
-`"/users/{{ user_id }}"`, it fails that stage too, before the request is
-sent; where the template is the saved name alone, a second line names the
-stage that saved it and the path:
+that reads it, naming the field and the template, and so does the operand of
+a `verify.jmespath` matcher (`{"eq": "{{ user_id }}"}`). Inside text, such as
+`"/users/{{ user_id }}"`, it fails that stage too, and where the text is in
+the request, before anything is sent; where the template is the saved name
+alone, a second line names the stage that saved it and the path:
 
 ```text
 Null value in expression '{{ user_id }}': it rendered to None inside text, which would write the word None there; where it may be null, say what to write instead, as in {{ value or '' }}

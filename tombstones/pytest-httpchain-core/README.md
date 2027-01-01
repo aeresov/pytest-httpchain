@@ -2,8 +2,7 @@
 
 This distribution was consolidated into the single
 [`pytest-httpchain`](https://pypi.org/project/pytest-httpchain/) package in 0.9.0.
-There is no `pytest_httpchain.core` module: the package was folded into
-`pytest_httpchain` itself, and its shared exception base is in
+There is no `pytest_httpchain.core` module: the shared exception base is in
 `pytest_httpchain.errors`.
 
 The original `pytest-httpchain-core` releases were deleted from PyPI; this placeholder

@@ -138,7 +138,10 @@ Each setting but `on` can be a template (see [Templates in retry](#templates-in-
   does not resolve) or broke off, or the server closed it without a complete response.
 
 A response is no request failure, whatever its status: to retry while the server answers `503`,
-check the status in a verify step, and retry on `verify`, as the default does.
+check the status in a verify step, and retry on `verify`, as the default does. Nor is a
+`save.jmespath` path that matches nothing a save failure: it saves `null` and the step passes. To
+wait for a value, check it in a verify step before the save (see
+[JMESPath Extraction](../usage/responses.md#jmespath-extraction)).
 
 A [connection stage](../usage/connections.md#retries) fails in the same three ways. An attempt
 runs its connection step again from the top: it reconnects on `open: true`, and drains, sends and

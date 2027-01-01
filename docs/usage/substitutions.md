@@ -214,14 +214,19 @@ environment variable:
 
 `pytest` requests `http://localhost:8000/users/dev-user`, and
 `TARGET=staging pytest` requests `https://staging.example.com/users/qa-user`.
-The first step takes the file in as the `profiles` object and the second
-reads one profile from it by key. They are two steps because a step cannot
-read a name it defines itself (`HTTPCHAIN017`). A `TARGET` the file has no
-profile for fails the scenario's initialization, naming the key:
+The first step takes the file in as the `profiles` object, by an
+[`$include`](../advanced/ref-merging.md), and the second reads one profile
+from it by key: [`env('TARGET', 'dev')`](#built-in-functions) is the
+variable's value, or `dev` where it is not set. They are two steps because a
+step cannot read a name it defines itself (`HTTPCHAIN017`). A `TARGET` the
+file has no profile for fails the scenario's initialization, naming the key:
 
 ```text
 Failed to initialize scenario: Key error in expression '{{ profiles[env('TARGET', 'dev')] }}': Key 'prod' does not exist in expression 'profiles[env('TARGET', 'dev')]'
 ```
+
+A `TARGET` that is set but empty is one of them (`Key '' does not exist`):
+`dev` stands in only for a variable that is not set.
 
 The file's name cannot hold the template instead: a reference is resolved as
 the scenario loads, before any template renders, so
