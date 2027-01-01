@@ -9,7 +9,8 @@ import os
 import re
 import sys
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, NoReturn, override
@@ -135,6 +136,25 @@ def _fail(message: str) -> NoReturn:
     """End the command with exit code 1, ``message`` its ``error:`` on stderr."""
     typer.echo(f"error: {message}", err=True)
     raise typer.Exit(1)
+
+
+@contextmanager
+def _reading_the_current_directory() -> Generator[None]:
+    """Around what reads the current directory: a relative path, the root
+    and the configuration pytest would look for from it, the `--deep` import
+    path, a file a curl command names. Deleted under the command (a build
+    directory cleaned in another terminal), it is what could not be read,
+    whatever the OSError names: the command ends saying so, where it ended
+    in that error's traceback, or blamed the file it was to read. Any other
+    OSError is raised as it was."""
+    try:
+        yield
+    except OSError:
+        try:
+            os.getcwd()
+        except OSError as e:
+            _fail(f"cannot read the current directory: {e.strerror}")
+        raise
 
 
 def _reconfigure(stream: object, *, encoding: str | None = None, errors: str) -> None:
@@ -354,19 +374,13 @@ def validate(
     directory holds no scenario file.
     """
     try:
-        results = validate_paths(paths, suffix=suffix, ref_parent_traversal_depth=ref_parent_traversal_depth, root_path=root_path, deep=deep, syspaths=list(syspath or []))
-    except DiscoveryError as e:
-        _fail(str(e))
-    except OSError:
         # What is checked is what a pytest run from the current directory
         # would collect: a relative path, the root where no configuration
-        # file sets it and the --deep import path are read from it. Deleted
-        # under the command, it is what could not be read.
-        try:
-            os.getcwd()
-        except OSError as e:
-            _fail(f"cannot read the current directory: {e.strerror}")
-        raise
+        # file sets it and the --deep import path are read from it.
+        with _reading_the_current_directory():
+            results = validate_paths(paths, suffix=suffix, ref_parent_traversal_depth=ref_parent_traversal_depth, root_path=root_path, deep=deep, syspaths=list(syspath or []))
+    except DiscoveryError as e:
+        _fail(str(e))
 
     def passed(result: ValidateResult) -> bool:
         return result.valid and not (strict and result.warnings)
@@ -418,7 +432,8 @@ def _configured_depth(depth: int | None, path: Path) -> int:
     if depth is not None:
         return depth
     try:
-        return configured_depth([path])
+        with _reading_the_current_directory():
+            return configured_depth([path])
     except DiscoveryError as e:
         _fail(str(e))
 
@@ -444,7 +459,8 @@ def resolve(
     try:
         # The loader load_scenario uses, so the printed document is what
         # collection sees.
-        data = load_scenario_json(scenario, root_path=root_path, ref_parent_traversal_depth=depth)
+        with _reading_the_current_directory():
+            data = load_scenario_json(scenario, root_path=root_path, ref_parent_traversal_depth=depth)
     except _LOAD_ERRORS as e:
         _fail(str(e))
 
@@ -456,7 +472,8 @@ def _load_for_inspection(path: Path, depth: int | None, root_path: Path | None =
     ``depth`` None is the configured depth (`_configured_depth`)."""
     depth = _configured_depth(depth, path)
     try:
-        return load_scenario(path, root_path=root_path, ref_parent_traversal_depth=depth)
+        with _reading_the_current_directory():
+            return load_scenario(path, root_path=root_path, ref_parent_traversal_depth=depth)
     except _LOAD_ERRORS as e:
         _fail(f"cannot load {path}: {e}")
     except ValidationError:
@@ -754,13 +771,15 @@ def import_curl(
         # may hold a space: -H"X-A: 1".)
         raise typer.BadParameter(f"the first argument holds a whole command, so nothing may follow it; give {' '.join(command[1:])!r} before it, or the command as its words")
     _refuse_existing(output, force)
+    # curl reads a -d @file from the directory it runs in.
+    with _reading_the_current_directory():
+        data_dir = Path.cwd()
     try:
-        # curl reads a -d @file from the directory it runs in.
         if len(command) == 1:
             text = _read_text("stdin", _read_stdin) if command[0] == "-" else command[0]
-            requests, warnings = parse_curl(text, data_dir=Path.cwd())
+            requests, warnings = parse_curl(text, data_dir=data_dir)
         else:
-            requests, warnings = parse_curl_words(command, data_dir=Path.cwd())
+            requests, warnings = parse_curl_words(command, data_dir=data_dir)
     except ImportSourceError as e:
         _fail(str(e))
     count = len(requests)

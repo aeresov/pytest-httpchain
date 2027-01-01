@@ -1775,6 +1775,9 @@ def test_a_process_whose_stdin_is_closed():
 
 
 NO_CURRENT_DIRECTORY = (1, "", "error: cannot read the current directory: No such file or directory\n")
+# What a command reads nothing from the current directory for: the scenario
+# by its whole path, in a project whose pytest.ini sets the root.
+SHOWN = "test_a.http.json\n1 stage(s)\n\n1 · s    GET https://x.test/a\n"
 
 
 @pytest.mark.slow
@@ -1783,37 +1786,63 @@ NO_CURRENT_DIRECTORY = (1, "", "error: cannot read the current directory: No suc
     ("args", "expected"),
     [
         # Its rootdir is where its pytest.ini is, and nothing is imported.
-        pytest.param(["{scenario}"], (0, "{scenario}: OK\n", ""), id="a-run-that-reads-nothing-from-it"),
-        pytest.param(["--deep", "{scenario}"], NO_CURRENT_DIRECTORY, id="the-deep-import-path"),
-        pytest.param(["test_a.http.json"], NO_CURRENT_DIRECTORY, id="a-relative-path"),
+        pytest.param(["validate", "{scenario}"], (0, "{scenario}: OK\n", ""), id="validate-that-reads-nothing-from-it"),
+        pytest.param(["validate", "--deep", "{scenario}"], NO_CURRENT_DIRECTORY, id="validate-the-deep-import-path"),
+        pytest.param(["validate", "test_a.http.json"], NO_CURRENT_DIRECTORY, id="validate-a-relative-path"),
+        pytest.param(["show", "{scenario}"], (0, SHOWN, ""), id="show-that-reads-nothing-from-it"),
+        # The configuration that sets the depth is looked for from the path.
+        pytest.param(["show", "test_a.http.json"], NO_CURRENT_DIRECTORY, id="show-a-relative-path"),
+        pytest.param(["resolve", "test_a.http.json"], NO_CURRENT_DIRECTORY, id="resolve-a-relative-path"),
+        pytest.param(["graph", "test_a.http.json"], NO_CURRENT_DIRECTORY, id="graph-a-relative-path"),
+        # With the depth given, the load is what reads the path.
+        pytest.param(["show", "--ref-parent-traversal-depth", "3", "test_a.http.json"], NO_CURRENT_DIRECTORY, id="show-loading-a-relative-path"),
+        pytest.param(["resolve", "--ref-parent-traversal-depth", "3", "test_a.http.json"], NO_CURRENT_DIRECTORY, id="resolve-loading-a-relative-path"),
+        # curl reads a -d @file from the directory it runs in.
+        pytest.param(["import", "curl", "curl https://x.test/a"], NO_CURRENT_DIRECTORY, id="import-curl"),
     ],
 )
-def test_validate_from_a_directory_that_was_deleted(project, tmp_path_factory, args, expected):
+def test_a_command_from_a_directory_that_was_deleted(project, tmp_path_factory, args, expected):
     """`validate` checks what a pytest run from the current directory would
     collect, and reads from it a relative path, the root where no
-    configuration file sets it, and the `--deep` import path. Deleted under
-    the command (a build directory cleaned in another terminal), it ended
-    such a run in a FileNotFoundError's traceback: the run says what it
-    could not read, and one that reads nothing from it goes on."""
+    configuration file sets it, and the `--deep` import path; `show`,
+    `resolve` and `graph` read a path and its configuration from it, and
+    `import curl` the files a command names. Deleted under the command (a
+    build directory cleaned in another terminal), it ended such a run in a
+    FileNotFoundError's traceback, or in an error that blamed the scenario:
+    the run says what it could not read, and one that reads nothing from it
+    goes on."""
     scenario = _write(project / "test_a.http.json", OK)
     gone = tmp_path_factory.mktemp("gone")
-    command = [sys.executable, "-m", "pytest_httpchain.cli", "validate", *(arg.format(scenario=scenario) for arg in args)]
+    command = [sys.executable, "-m", "pytest_httpchain.cli", *(arg.format(scenario=scenario) for arg in args)]
     result = subprocess.run(
         ["sh", "-c", 'cd "$0" && rmdir "$0" && exec "$@"', str(gone), *command], capture_output=True, encoding="utf-8", env={**os.environ, "COLUMNS": "200"}, check=False
     )
     assert (result.returncode, result.stdout, result.stderr) == tuple(part.format(scenario=scenario) if isinstance(part, str) else part for part in expected)
 
 
-def test_validate_deep_without_a_current_directory_exits_one(project, monkeypatch):
-    """The `--deep` row above, in this process: the system call that reads
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["validate", "--deep", "{scenario}"], id="validate-the-deep-import-path"),
+        pytest.param(["show", "test_a.http.json"], id="show-a-relative-path"),
+        pytest.param(["resolve", "test_a.http.json"], id="resolve-a-relative-path"),
+        pytest.param(["graph", "test_a.http.json"], id="graph-a-relative-path"),
+        pytest.param(["graph", "--ref-parent-traversal-depth", "3", "test_a.http.json"], id="graph-loading-a-relative-path"),
+        pytest.param(["resolve", "--ref-parent-traversal-depth", "3", "test_a.http.json"], id="resolve-loading-a-relative-path"),
+        pytest.param(["import", "curl", "curl https://x.test/a"], id="import-curl"),
+    ],
+)
+def test_a_command_without_a_current_directory_exits_one(project, monkeypatch, args):
+    """Rows of the test above, in this process: the system call that reads
     the current directory fails as it does for one deleted."""
     scenario = _write(project / "test_a.http.json", OK)
+    monkeypatch.chdir(project)
 
     def deleted():
         raise FileNotFoundError(2, "No such file or directory")
 
     monkeypatch.setattr(os, "getcwd", deleted)
-    result = runner.invoke(app, ["validate", "--deep", str(scenario)])
+    result = runner.invoke(app, [arg.format(scenario=scenario) for arg in args])
     assert (result.exit_code, result.stdout, result.stderr) == NO_CURRENT_DIRECTORY
 
 
