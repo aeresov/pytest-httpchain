@@ -75,6 +75,7 @@ nav:
           - $ref & Deep Merging: advanced/ref-merging.md
     - Command Line: cli.md
     - Validation Diagnostics: diagnostics.md
+    - Debugging a Scenario: debugging.md
     - Troubleshooting: troubleshooting.md
 
 extra:

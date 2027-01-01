@@ -1,5 +1,8 @@
 # Troubleshooting
 
+This page goes by what went wrong. For the ways to see more of a run, what a
+passing stage sent and received among them, see [Debugging a Scenario](debugging.md).
+
 ## Test Files Not Discovered
 
 Ensure your test files follow the naming pattern `test_<name>.<suffix>.json` (or `.jsonc`) where the suffix (`httpchain_suffix` ini option) defaults to `http`.
@@ -248,6 +251,14 @@ curl -X POST 'https://api.example.com/users?access_token=[REDACTED]' \
 -   A [digest-authenticated](usage/requests.md#authentication) request's `Authorization` answered one challenge, with its one-time nonce, so it cannot be sent again: the command leaves it out, and the comment says to add `--digest -u 'user:password'`, which answers a new challenge. A basic or bearer `Authorization` is sent (as `[REDACTED]` to fill in, while redacted).
 -   For a parallel stage, a [retried](advanced/retry.md) stage or a followed redirect, the command is for the request the section's title names (`(failing of 3 parallel iterations)`, `(attempt 3 of 10)`, `(after 1 redirect)`), like the `HTTP Request` section's.
 -   [`pytest-httpchain import curl`](cli.md#import) reads the command back into a scenario sending the same request, to reproduce the failure on its own: paste it, `#` notes included, as one argument or on stdin (`import curl - < command.txt`). Its `[REDACTED]` values become placeholders the scenario reads from environment variables.
+
+### A Failure Shows No Request or Response
+
+A stage that failed before it sent anything, on a template in its request, say,
+has no exchange to show. If the stage did send its request, the run has pytest's
+`--show-capture` set to something other than `all`, often in `addopts`: pass
+`--show-capture=all`. See
+[A Failure Without Its HTTP Sections](debugging.md#a-failure-without-its-http-sections).
 
 ### `[REDACTED]` in a Report
 

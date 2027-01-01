@@ -123,10 +123,60 @@ This creates a cross-product: 3 environments × 2 formats = 6 test runs.
 Stage `parametrize` repeats one stage within the scenario's single chain. Every
 run shares the chain's saved values and HTTP client, and the stages after it see
 what the last run saved. To run the whole chain once per value instead, each
-run starting fresh, list a `class`-scoped fixture with `params` in the
-scenario's `fixtures`. Listed on only some stages, it varies in place like
-stage `parametrize` (and draws a warning when two or more stages request it).
-See [Parametrized fixtures](../usage/scenarios.md#parametrized-fixtures).
+run starting fresh, give the scenario a `parametrize` mark with `scope='class'`
+and list the parameter's name in its `fixtures`:
+
+```json
+{
+    "fixtures": ["tenant"],
+    "marks": ["parametrize('tenant', ['acme', 'globex'], scope='class')"],
+    "stages": [
+        {
+            "name": "create",
+            "request": {"url": "https://api.example.com/{{ tenant }}/items", "method": "POST"},
+            "response": [
+                {"verify": {"status": 201}},
+                {"save": {"jmespath": {"item_id": "id"}}}
+            ]
+        },
+        {
+            "name": "read",
+            "request": {"url": "https://api.example.com/{{ tenant }}/items/{{ item_id }}"},
+            "response": [{"verify": {"status": 200}}]
+        }
+    ]
+}
+```
+
+This runs `create[acme]`, `read[acme]`, `create[globex]`, `read[globex]`: one
+chain per value, each with its own saved values and HTTP client. The mark is
+pytest's own, so it takes `ids`, and several names at once, each of them listed
+in `fixtures`: `parametrize('tenant,plan', [('acme', 'free'), ('globex', 'pro')], scope='class')`.
+The scenario's `client` and `auth` can read the parameter, as they read a
+[fixture](../usage/shared-login.md#login-in-python).
+
+Both parts are needed:
+
+-   **Without `scope='class'`** the stages vary in place, as with stage
+    `parametrize`: `create[acme]`, `create[globex]`, `read[acme]`,
+    `read[globex]`, all in one chain. `read[acme]` then requests
+    `/acme/items/` with the `item_id` that `create[globex]` saved, and neither
+    `validate` nor the run warns of it.
+-   **Without the name in `fixtures`** collection fails, in pytest's words:
+    `In test_tenants.http.json::tenants::test 0 - create: function uses no argument 'tenant'`.
+    `validate` does not say so beforehand. It only warns that `tenant` may be
+    undefined (`HTTPCHAIN003`).
+
+[pytest-repeat](https://github.com/pytest-dev/pytest-repeat) is the first case:
+`pytest --count 2` repeats each stage in place (`login[1-2]`, `login[2-2]`,
+`create[1-2]`, `create[2-2]`, ...), so a scenario that creates and deletes
+creates twice, then deletes twice. `--count 2 --repeat-scope class` runs the
+whole scenario twice, one chain after the other.
+
+The values can come from Python instead: list a `class`-scoped fixture with
+`params` in the scenario's `fixtures`. Listed on only some stages, it varies in
+place like stage `parametrize` (and draws a warning when two or more stages
+request it). See [Parametrized fixtures](../usage/scenarios.md#parametrized-fixtures).
 
 ## Template Expressions in Parameters
 
@@ -177,6 +227,35 @@ a combination from `vars` is a namespace like any other `vars` value.
 A template given for a whole list must render a list, or a tuple such as
 `{{ tuple(test_users) }}`. One that renders another template string fails
 collection, naming the step and the stage.
+
+## Parameter Values from a File
+
+A list of values can live in a file of its own, which
+[`$include`](ref-merging.md) puts in its place:
+
+```json
+{
+    "stages": [
+        {
+            "name": "get_user",
+            "parametrize": [
+                {"individual": {"user_id": {"$include": "data/user_ids.json"}}}
+            ],
+            "request": {"url": "https://api.example.com/users/{{ user_id }}"},
+            "response": [{"verify": {"status": 200}}]
+        }
+    ]
+}
+```
+
+With `[101, 102, 103]` in `data/user_ids.json`, a path relative to the
+scenario file, this runs `get_user[101]`, `get_user[102]` and `get_user[103]`.
+A `combinations` list is included the same way, from a file holding a list of
+objects (`"combinations": {"$include": "data/roles.json"}`), and a
+[JSON pointer](ref-merging.md#json-pointer-references) takes one list out of a
+file that holds several (`{"$include": "data/users.json#/ids"}`). A `parallel`
+stage's [`foreach`](parallel.md#foreach-mode) takes its lists from a file
+likewise.
 
 ## Test IDs
 

@@ -336,6 +336,8 @@ A stage that reads a value only stages left out save stays out too. The scenario
 
 If a stage before your pick stays out, pytest-httpchain warns and says which option did it: your pick runs without what that stage would have saved. If it then fails, the failure names the missing stage too.
 
+**A node id holds the stage's index.** A stage's test is named `test <index> - <name>`, counted from 0: with the scenario above in `test_orders.http.json`, `test_orders.http.json::orders::test 2 - read order`. A stage added or removed before it renames it (`test 3 - read order`), and so does the scenario's eleventh stage, from which every index has two digits (`test 02 - read order`). What holds the old id no longer finds the stage: a `--deselect` with it matches nothing and says nothing, so the stage runs again, and given as the test to run it is pytest's `ERROR: not found: ...`. A JUnit XML report names the test the same way (`name="test 2 - read order"`), so a tool that keeps a test's history by its name starts a new one. To switch a stage off, give it a `skip` mark in its own `marks` instead (see [Stages a mark may skip](#stages-a-mark-may-skip)), which stays with the stage wherever it moves. On the command line, `-k` goes by the stage's name.
+
 **When an added stage fails.** A stage you picked that cannot run because of it is reported as failed, not skipped, so that `--lf` picks it again: `Not run: the earlier stage 'login', run for this one, failed`. The same goes for a stage `--lf` runs because it failed last time. With `--sw`, which keeps its own record of where to go on, it is skipped, and `--sw-skip` ignores the failures of the stages added as well as that of the stage it goes on from. Any other stage the failure stops is skipped, as in a full run. So is an added cleanup stage that reads a value the failed stage did not get to save.
 
 What to keep in mind:
@@ -503,6 +505,10 @@ later stage gives the same reason for not running.
 is 100 connections, which the plugin used to keep, so a stage with a higher
 `max_concurrency` had the rest of its requests wait for a connection. Set
 `max_connections` to cap the connections a server sees from the scenario.
+With more than `max_keepalive_connections` open, a connection that falls idle
+is closed, so a `parallel` stage above 20 iterations at a time opens most of
+its connections anew. Raising the setting is no remedy: see what was measured
+under [The Parallel Summary](../advanced/parallel.md#the-parallel-summary).
 
 Over HTTP/2, which an HTTPS server may negotiate, the pool does not come into
 it: the requests to that server share a single connection, which httpx holds
