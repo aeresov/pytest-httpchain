@@ -7,6 +7,7 @@ import httpx
 import msgpack
 import pytest
 
+from pytest_httpchain.body_redaction import copy_body
 from pytest_httpchain.connections import Arrival, ConnectionExchange, Connections, ExchangeRecord, Miss, ReaderEnd
 from pytest_httpchain.models import ConnectionExpect
 from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, Redaction
@@ -111,6 +112,25 @@ def test_messagepack_body_with_an_extension_value_msgpack_refuses_is_shown_by_it
     the body was shown whole, the password in it."""
     value = extension if held == "as-a-member" else b"\x91" + extension
     content = b"\x82" + msgpack.packb("password") + msgpack.packb("s3cret") + msgpack.packb("kind") + value
+    for body in _messagepack_bodies(content):
+        assert body == f"<Binary content: {len(content)} bytes>"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        # Copied as the JSON it is, the password replaced by a marker of another length.
+        pytest.param(b'{"password": "s3cret-that-is-longer-than-the-marker", "id": 1}', id="json-text-with-a-longer-secret"),
+        pytest.param(b'{"password": "p1", "id": 1}', id="json-text-with-a-shorter-secret"),
+    ],
+)
+def test_messagepack_body_that_does_not_read_is_shown_by_its_own_size(content):
+    """A request's as a response's: the size is the body's, not that of a
+    copy that hides something in it, and the copy is not decoded in its
+    place."""
+    copy = copy_body(content, "application/msgpack", DEFAULT_REDACTION).content
+    assert len(copy) != len(content)
+    assert b"[REDACTED]" in copy
     for body in _messagepack_bodies(content):
         assert body == f"<Binary content: {len(content)} bytes>"
 
