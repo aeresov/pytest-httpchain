@@ -75,17 +75,11 @@ def call_positions(metafunc: pytest.Metafunc) -> list[tuple[object, dict[str, in
 
     The calls are the metafunc's ``_calls``, which is private, and every
     plugin's ``parametrize`` ends up there. Nothing public tells where a
-    call's value stands among its parameter sets, and a scenario's chains hang
-    on it, so a pytest without it is refused by name, as one without the
-    scopes is (`param_scopes`).
+    call's value stands among its parameter sets. A pytest without it has
+    none to give, and the items that need theirs are refused
+    (`number_direct_params`).
     """
-    calls = getattr(metafunc, "_calls", None)
-    if calls is None:
-        raise pytest.Collector.CollectError(
-            f"With pytest {pytest.__version__}, pytest-httpchain cannot tell which parameter set a test's call has: "
-            f"it reads the calls from the metafunc's '_calls', which {type(metafunc).__name__} does not have"
-        )
-    return [(callspec, dict(callspec.indices)) for callspec in calls]
+    return [(callspec, dict(callspec.indices)) for callspec in getattr(metafunc, "_calls", ())]
 
 
 # Where each of an item's parameters stands in its ``parametrize`` call, by
@@ -111,23 +105,34 @@ def number_direct_params(items: Iterable[pytest.Item], recorded: Iterable[tuple[
     fixture's own ``params`` and an indirect ``parametrize`` have that
     position for an index.
 
-    An item is given those of its callspec, the object the hooks made. One
-    whose callspec is not among the recorded (a call made after they were,
-    by a wrapper around every ``pytest_generate_tests``) keeps pytest's
-    index.
+    An item is given those of its callspec, the object the hooks made. Where
+    that is not among the recorded, pytest's index is all there is, and an
+    item parametrized above function scope is refused, by the name the calls
+    are read under, as one is without its scopes (`param_scopes`): a pytest
+    that keeps them elsewhere, or a call made after they were read, by a
+    wrapper around every ``pytest_generate_tests`` once the others have
+    returned. Nothing hangs on where a function-scoped value stands.
     """
     positions = {id(callspec): of_call for callspec, of_call in recorded}
     for item in items:
-        if (of_call := positions.get(id(getattr(item, "callspec", None)))) is not None:
+        if (callspec := getattr(item, "callspec", None)) is None:
+            continue
+        if (of_call := positions.get(id(callspec))) is not None:
             item.stash[_PARAM_SETS] = of_call
+        elif any(scope != "function" for scope in param_scopes(item).values()):
+            raise pytest.Collector.CollectError(
+                f"With pytest {pytest.__version__}, pytest-httpchain cannot tell which parameter set '{item.name}' has: "
+                "its call was not in the metafunc's '_calls' when the pytest_generate_tests hooks had run"
+            )
 
 
 def high_scoped_params(item: pytest.Item) -> dict[str, int]:
     """Which parameter set the item has of each name parametrized above
     function scope in its closure (`param_scopes`): where its value stands in
     its ``parametrize`` call, as `number_direct_params` gave it, or pytest's
-    index for an item that was given none. Stage ``parametrize`` is
-    function-scoped, so it never appears here."""
+    index for an item that was given none, one collected some other way than
+    by its scenario's class. Stage ``parametrize`` is function-scoped, so it
+    never appears here."""
     callspec = getattr(item, "callspec", None)
     if callspec is None:
         return {}

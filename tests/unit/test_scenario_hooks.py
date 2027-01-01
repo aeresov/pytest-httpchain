@@ -13,8 +13,9 @@ import httpx
 import pytest
 
 import pytest_httpchain.carrier as carrier_module
+from pytest_httpchain import scenario_hooks
 from pytest_httpchain.carrier import Carrier, GivenParameter
-from pytest_httpchain.chains import CHAIN_KEY, high_scoped_params
+from pytest_httpchain.chains import CHAIN_KEY, call_positions, high_scoped_params
 from pytest_httpchain.models import Scenario
 from pytest_httpchain.parallel_stats import ParallelStats, parallel_stats
 from pytest_httpchain.plugin import _start_scenario_hooks
@@ -191,14 +192,51 @@ class TestCallsNumberedByPosition:
         call.indices["region"] = 2
         assert cls.stash[_CALL_POSITIONS] == [(call, {"region": 1, "size": 0})]
 
-    def test_a_pytest_without_the_calls_fails_the_scenario_s_collection(self, pytester):
-        """By the name it is read under (`chains.call_positions`)."""
+    REFUSED = (
+        "*ERROR collecting test_orders.http.json*",
+        "With pytest * pytest-httpchain cannot tell which parameter set 'test 0 - login?eu?' has: "
+        "its call was not in the metafunc's '_calls' when the pytest_generate_tests hooks had run",
+    )
+
+    def test_a_pytest_without_the_calls_fails_a_scenario_run_once_per_value(self, pytester, monkeypatch):
+        """None is recorded then (`chains.call_positions`), and the
+        scenario's collection fails by the name they are read under. One
+        whose only parameters are a stage's own needs none, and is
+        collected."""
+        monkeypatch.setattr(scenario_hooks, "call_positions", lambda metafunc: call_positions(SimpleNamespace()))  # type: ignore[arg-type]
         pytester.path.joinpath("test_orders.http.json").write_text(json.dumps(_regions("['eu', 'us']")))
-        items, _ = pytester.inline_genitems()
-        hook = pytest_generate_tests(SimpleNamespace(definition=SimpleNamespace(parent=items[0].getparent(pytest.Class))))  # type: ignore[arg-type]
-        next(hook)
-        with pytest.raises(pytest.Collector.CollectError, match="it reads the calls from the metafunc's '_calls', which SimpleNamespace does not have"):
-            hook.send(None)
+        pytester.path.joinpath("test_sizes.http.json").write_text(
+            json.dumps(_regions("['eu', 'us']") | {"fixtures": [], "marks": [], "substitutions": [{"vars": {"region": "eu"}}]})
+        )
+        result = pytester.runpytest("--collect-only", "-q")
+        result.stdout.fnmatch_lines(["test_sizes.http.json::sizes::test 0 - login", "test_sizes.http.json::sizes::test 1 - create?s?", *self.REFUSED])
+        result.assert_outcomes(errors=1)
+
+    @pytest.mark.parametrize(("scope", "errors"), [("class", 1), ("function", 0)])
+    def test_a_call_made_after_the_hooks_have_run_fails_a_scenario_run_once_per_value(self, pytester, scope, errors):
+        """A wrapper around every ``pytest_generate_tests``, the plugin's
+        too, that parametrizes once they have returned: its calls are not
+        among those read. Where they split the scenario into runs, its
+        collection fails and says so; where they repeat a stage in place, as
+        its own ``parametrize`` does, nothing hangs on them."""
+        pytester.makeconftest(
+            f"""
+            import pytest
+
+            @pytest.hookimpl(wrapper=True, tryfirst=True)
+            def pytest_generate_tests(metafunc):
+                result = yield
+                metafunc.parametrize("region", ["eu", "us"], scope="{scope}")
+                return result
+            """
+        )
+        pytester.path.joinpath("test_orders.http.json").write_text(json.dumps(_regions("['eu', 'us']") | {"marks": []}))
+        result = pytester.runpytest("--collect-only", "-q")
+        result.assert_outcomes(errors=errors)
+        if errors:
+            result.stdout.fnmatch_lines(self.REFUSED)
+        else:
+            result.stdout.fnmatch_lines(["test_orders.http.json::orders::test 0 - login?eu?", "8 tests collected*"])
 
     def test_a_python_test_s_calls_are_not_read(self, pytester):
         """Those of a test class beside the scenarios are pytest's alone:

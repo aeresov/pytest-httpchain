@@ -132,21 +132,12 @@ def test_call_positions_are_the_indices_when_the_hooks_have_run():
     assert call_positions(SimpleNamespace(_calls=[])) == []  # type: ignore[arg-type]
 
 
-def test_a_pytest_without_the_calls_is_refused_by_name():
+def test_a_metafunc_without_the_calls_has_none_to_record():
     """pytest keeps a test's calls on its metafunc under a private name. One
-    that renames it fails a scenario's collection with what is missing, as
-    one without the param scopes does."""
-
-    class Metafunc:
-        pass
-
-    metafunc: Any = Metafunc()
-    with pytest.raises(pytest.Collector.CollectError) as refused:
-        call_positions(metafunc)
-    assert str(refused.value) == (
-        f"With pytest {pytest.__version__}, pytest-httpchain cannot tell which parameter set a test's call has: "
-        "it reads the calls from the metafunc's '_calls', which Metafunc does not have"
-    )
+    that renames it gives none, and the items that need theirs are refused
+    (`TestDirectParamsNumbered.test_a_call_that_was_not_recorded_is_refused_by_name`)."""
+    metafunc: Any = SimpleNamespace()
+    assert call_positions(metafunc) == []
 
 
 class TestDirectParamsNumbered:
@@ -244,17 +235,38 @@ class TestDirectParamsNumbered:
 
         assert self._numbered(_stage_items(_Scenario, 0, self.SIZE)) == [{}, {}]
 
-    def test_an_item_whose_call_was_not_recorded_keeps_pytest_s_index(self):
-        """One made of a call the hooks had not made yet when the positions
-        were copied (a wrapper around ``pytest_generate_tests`` that
-        parametrizes once the others have), or collected some other way."""
+    def test_a_call_that_was_not_recorded_is_refused_by_name(self):
+        """An item parametrized above function scope whose call was not among
+        those read: with a pytest that keeps a test's calls elsewhere, none
+        is, and a wrapper around ``pytest_generate_tests`` can make one once
+        the others have run. pytest's index is all there is for it then,
+        which is no parameter set's where a stage has a parameter of its
+        own, so the scenario's collection fails with what was read, as it
+        does without the param scopes."""
 
         class _Scenario(Carrier):
             pass
 
         create = _stage_items(_Scenario, 0, self.SIZE, ("tenant", "class", ["t1", "t2"], True))
-        number_direct_params(create, [])
-        assert [high_scoped_params(item) for item in create] == [{"tenant": number} for number in (0, 1, 2, 3)]
+        create[1].name = "test 0 - create[s-t2]"
+        with pytest.raises(pytest.Collector.CollectError) as refused:
+            number_direct_params(create, [(item.callspec, item.positions) for item in create[:1]])
+        assert str(refused.value) == (
+            f"With pytest {pytest.__version__}, pytest-httpchain cannot tell which parameter set 'test 0 - create[s-t2]' has: "
+            "its call was not in the metafunc's '_calls' when the pytest_generate_tests hooks had run"
+        )
+        assert high_scoped_params(create[0]) == {"tenant": 0}
+
+    def test_a_call_not_recorded_whose_parameters_are_the_stage_s_own_is_let_be(self):
+        """Nothing hangs on where a function-scoped value stands, and a stage
+        without parameters has no call."""
+
+        class _Scenario(Carrier):
+            pass
+
+        items = [_ParamItem(_Scenario, 0), *_stage_items(_Scenario, 1, self.SIZE)]
+        number_direct_params(items, [])
+        assert [high_scoped_params(item) for item in items] == [{}, {}, {}]
 
     def test_a_value_only_some_stages_have_is_numbered_too(self):
         """It splits nothing, and varies in place across the stages that have

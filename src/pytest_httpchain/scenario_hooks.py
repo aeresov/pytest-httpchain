@@ -222,8 +222,8 @@ class JsonClass(pytest.Class):
         items = [node for node in collected if isinstance(node, pytest.Item)]
         for item in items:
             _place_in_scenario_file(item)
+        number_direct_params(items, self.stash.get(_CALL_POSITIONS, ()))
         if _CALL_POSITIONS in self.stash:
-            number_direct_params(items, self.stash[_CALL_POSITIONS])
             del self.stash[_CALL_POSITIONS]
         if _dist_mode(self.config) == "loadscope":
             _reject_ids_splitting_loadscope(items)
@@ -358,7 +358,7 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> Generator[None, Any, Any
     plugin's hook has made the calls, and before pytest numbers anew the
     values given in place of a fixture, which it does as soon as the hooks
     return. Of a Python test's, nothing is read."""
-    __tracebackhide__ = True  # as in `pytest_runtest_setup`
+    __tracebackhide__ = True  # As `plugin`'s: neither is a call on the way to another hook's error.
     result = yield
     collector = metafunc.definition.parent
     if isinstance(collector, JsonClass):
