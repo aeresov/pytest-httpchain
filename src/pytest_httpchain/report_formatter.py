@@ -96,7 +96,7 @@ def format_request(request: httpx.Request, redaction: Redaction = DEFAULT_REDACT
     elif content:
         shown = copy_body(content, content_type, redaction).content
         if is_msgpack_content_type(content_type):
-            body = _msgpack_body(shown, len(content))
+            body = _msgpack_body(content, shown)
         else:
             try:
                 decoded = shown.decode()
@@ -185,7 +185,7 @@ def format_response(response: httpx.Response, redaction: Redaction = DEFAULT_RED
         else:
             shown = copy_response(response, redaction, codec).content
             if is_msgpack:
-                body = _msgpack_body(shown, len(response.content))
+                body = _msgpack_body(response.content, shown)
             else:
                 body = _format_body_text(response_text(response, shown))
                 if "application/json" in content_type.lower():
@@ -199,15 +199,23 @@ def format_response(response: httpx.Response, redaction: Redaction = DEFAULT_RED
     return _message_lines(f"{http_version} {response.status_code} {response.reason_phrase}", response.headers, body, redaction)
 
 
-def _msgpack_body(shown: bytes, size: int) -> str:
-    """The copy of a MessagePack body, a request's or a response's, as pretty
-    JSON (what JSON has no form for as `_msgpack_display` shows it), or the
-    body's ``size`` where it does not decode, or JSON cannot write it: a map
-    keyed by binary, which names nothing for the copy to hide by."""
+def _msgpack_body(content: bytes, shown: bytes) -> str:
+    """The copy ``shown`` of a MessagePack body, a request's or a response's,
+    as pretty JSON (what JSON has no form for as `_msgpack_display` shows
+    it), or the size of the body, ``content``, where it does not decode, or
+    JSON cannot write it: a map keyed by binary, which names nothing for the
+    copy to hide by.
+
+    A copy that is not the body itself is decoded only where the body reads
+    too, as its copy is made from it (`unpack_msgpack`): one that read
+    refuses is copied as the text it may be, nothing in it hidden by name,
+    and what is replaced in the text can leave bytes that read."""
     try:
+        if shown is not content:
+            unpack_msgpack(content)
         return _format_encoded(_PRETTY_MSGPACK, unpack_msgpack(shown, ext_hook=_Extension))
     except MSGPACK_DECODE_ERRORS:
-        return _binary(size)
+        return _binary(len(content))
 
 
 def _binary(size: int) -> str:

@@ -34,7 +34,7 @@ import referencing.exceptions
 
 from pytest_httpchain.body_schema import UNBOUNDED, InvalidReferencedSchema, ReferenceBounds, SchemaFile, file_body_schema, inline_body_schema, schema_error_text
 from pytest_httpchain.errors import SaveError, SchemaFileError, SchemaPointerError, StageExecutionError, VerificationError
-from pytest_httpchain.failure_text import _JMESPATH_EVALUATION_ERRORS, _SHOWN_MAX, BodyView, _shown, first_difference, json_type, jsonschema_words
+from pytest_httpchain.failure_text import _A_TYPE, _JMESPATH_EVALUATION_ERRORS, _SHOWN_MAX, BodyView, _shown, _shown_found, first_difference, json_type, jsonschema_words
 from pytest_httpchain.jsonref import json_equal
 from pytest_httpchain.models import (
     JSON_TYPE_NAMES,
@@ -758,8 +758,9 @@ def _verify_jmespath(expression: str, expected: Any, body: Any, failures: _Failu
 def _unequal(expression: str, expected: Any, actual: Any, view: BodyView) -> str:
     """What a mismatch says of ``expected`` and of ``actual``, the value
     ``expression`` found, which is not equal to it: the two as ``view`` lets
-    them show, then where two objects or arrays first differ
-    (`first_difference`).
+    them show, a MessagePack timestamp or extension value found named for
+    what it is (`_shown_found`), then where two objects or arrays first
+    differ (`first_difference`).
 
     No place for `_AS_IS`, which shows a message as it is: the place would be
     a path into that, at any depth, naming the keys of an object under a
@@ -768,7 +769,7 @@ def _unequal(expression: str, expected: Any, actual: Any, view: BodyView) -> str
     found = view.found(expression, actual)
     wanted = view.expected(expression, expected, actual, found)
     place = "" if view is _AS_IS else first_difference(expected, actual, wanted, found.value)
-    return f"{_shown(wanted)}, got {_shown(found.value)}{place}"
+    return f"{_shown(wanted)}, got {_shown_found(found.value)}{place}"
 
 
 # JMESPath's names for its types, which its type error gives for an argument
@@ -777,23 +778,15 @@ def _unequal(expression: str, expected: Any, actual: Any, view: BodyView) -> str
 # instead: none of these.
 _JMESPATH_TYPE_NAMES = frozenset(jmespath.functions.TYPES_MAP.values())
 
+# What jmespath calls the type of an argument, or of what a ``*_by()``
+# function's expression gave, that it has no name for: a MessagePack body's
+# binary, timestamp or extension value. It is no Python type's name, which
+# is what an element of an array argument is named by.
+_JMESPATH_UNNAMED = "unknown"
+
 # The functions that sort or pick an array's elements by what an expression
 # reference gives for each one.
 _BY_FUNCTIONS = frozenset({"sort_by", "min_by", "max_by"})
-
-# A value's JSON type (`json_type`), said in place of the value itself.
-_A_TYPE = {
-    "null": "null",
-    "boolean": "a boolean",
-    "number": "a number",
-    "string": "a string",
-    "binary": "binary",
-    "array": "an array",
-    "object": "an object",
-    "timestamp": "a timestamp",
-    "extension": "an extension value",
-    "expref": "an expression reference",
-}
 
 
 def _evaluation_error(error: Exception, hides: bool = False) -> str:
@@ -815,6 +808,11 @@ def _evaluation_error(error: Exception, hides: bool = False) -> str:
     it, when it is the first one): ``max_by() needs its expression to give
     number or string for every element, got null for one``.
 
+    A type jmespath has no name for (`_JMESPATH_UNNAMED`) is an argument's,
+    not an element's: ``abs() needs number, got "2023-11-14T22:13:20Z"
+    (timestamp)``. Given by a ``*_by()`` function's expression it is ``a
+    value of another type``, the error holding nothing that says which.
+
     ``hides`` says that something in the body is not to be shown. The value
     refused is then named by its type alone (``got a string``): it comes from
     anywhere in the expression, so which of the body's it is, is unknown.
@@ -824,12 +822,14 @@ def _evaluation_error(error: Exception, hides: bool = False) -> str:
     expected = " or ".join(error.expected_types)
     value = error.current_value
     got = _A_TYPE[json_type(value)] if hides else f"{_shown(value)} ({json_type(value)})"
-    if error.actual_type not in _JMESPATH_TYPE_NAMES:
+    unnamed = error.actual_type == _JMESPATH_UNNAMED
+    if error.actual_type not in _JMESPATH_TYPE_NAMES and not unnamed:
         element_type = json_type(value)
         mixed = " of mixed types" if f"array-{element_type}" in error.expected_types else ""
         return f"{error.function_name}() needs {expected}, got an array{mixed} holding {got}"
     if error.function_name in _BY_FUNCTIONS and not {"array", "expref"} & set(error.expected_types):
-        return f"{error.function_name}() needs its expression to give {expected} for every element, got {error.actual_type} for one"
+        gave = "a value of another type" if unnamed else error.actual_type
+        return f"{error.function_name}() needs its expression to give {expected} for every element, got {gave} for one"
     return f"{error.function_name}() needs {expected}, got {got}"
 
 

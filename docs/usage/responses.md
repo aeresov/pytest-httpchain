@@ -27,6 +27,17 @@ Cannot check verify.jmespath, response is MessagePack with map keys that are not
 A binary key is accepted, but no JMESPath key matches it: `id` gives `null`
 for an entry keyed by the bytes `id`.
 
+A failed `jmespath` check writes a binary value as its bytes in hex
+(`0x00ff`), a MessagePack timestamp as ISO 8601 text, as the report does, and
+an application's extension value as its code and its data. Neither of the
+last two is equal to the JSON it is written as, so a comparison that found
+one names its type:
+
+```text
+JMESPath 'seen' doesn't match: expected "2023-11-14T22:13:20Z", got "2023-11-14T22:13:20Z" (timestamp)
+JMESPath 'blob' doesn't match: expected [5, "0x616263"], got [5, "0x616263"] (extension)
+```
+
 ## Response Structure
 
 ```json
@@ -914,6 +925,14 @@ Value (object): {"error": "invalid_grant"}
 Body schema validation failed: the value does not satisfy 'type', at $.token
 Value (number): [REDACTED]
 ```
+
+The place is a path from the body, `$`: `$.items[0].name`, with a key that is
+no plain name in brackets (`$['content-type']`). A MessagePack map's binary
+key is written there as its bytes in hex: `$[0x726177]` for the bytes `raw`.
+The `Value` line writes a MessagePack body's binary, timestamp and extension
+values as a failed `jmespath` check does; jsonschema's own words write them
+as Python does
+(`Timestamp(seconds=1700000000, nanoseconds=0) is not of type 'string'`).
 
 ### User Function Verification
 

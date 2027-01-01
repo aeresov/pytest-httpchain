@@ -115,6 +115,23 @@ def test_messagepack_body_with_an_extension_value_msgpack_refuses_is_shown_by_it
         assert body == f"<Binary content: {len(content)} bytes>"
 
 
+def test_messagepack_body_that_reads_only_as_its_copy_is_shown_by_its_size():
+    """A body the MessagePack read refuses is copied as the text it may be,
+    where what it quotes of its request's secrets is replaced. That can
+    change a length so that the copy reads, with nothing in it hidden by
+    name: a string said to be of 12 bytes, which 14 follow, and the 12 of
+    ``"[REDACTED]"`` in the copy. Decoded, it was shown whole, the password
+    in it."""
+    content = b"\x82" + msgpack.packb("password") + msgpack.packb("s3cret") + msgpack.packb("echo") + b'\xd9\x0c"tok-ABCDEFGH"'
+    with pytest.raises(msgpack.ExtraData):
+        msgpack.unpackb(content)
+    request = httpx.Request("GET", "https://example.com/", headers={"authorization": "Bearer tok-ABCDEFGH"})
+    response = httpx.Response(200, content=content, headers={"content-type": "application/msgpack"}, request=request)
+    assert format_response(response).split("\n\n", 1)[1] == f"<Binary content: {len(content)} bytes>"
+    # With nothing hidden, the body is its own copy, and as unreadable.
+    assert format_response(response, NO_REDACTION).split("\n\n", 1)[1] == f"<Binary content: {len(content)} bytes>"
+
+
 @pytest.mark.parametrize(
     ("request_", "expected"),
     [

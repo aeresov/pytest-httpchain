@@ -141,18 +141,81 @@ def test_msgpack_value_that_json_has_no_form_for_is_shown_and_named(value, shown
     assert str(excinfo.value) == f"JMESPath 'v' doesn't match: expected type string, got {shown} ({kind})"
     with pytest.raises(VerificationError) as excinfo:
         process_verify(Verify.model_validate({"jmespath": {"@": {"eq": {"v": "x"}}}}), response)
-    assert str(excinfo.value) == f'JMESPath \'@\' doesn\'t match: expected eq {{"v": "x"}}, got {{"v": {shown}}}; first difference at v: expected "x", got {shown}'
+    assert str(excinfo.value) == f'JMESPath \'@\' doesn\'t match: expected eq {{"v": "x"}}, got {{"v": {shown}}}; first difference at v: expected "x", got {shown} ({kind})'
+
+
+@pytest.mark.parametrize(
+    ("value", "shown", "kind"),
+    [
+        pytest.param(msgpack.Timestamp(1700000000, 5), '"2023-11-14T22:13:20.000000005Z"', "timestamp", id="timestamp"),
+        pytest.param(msgpack.ExtType(5, b"abc"), '[5, "0x616263"]', "extension", id="extension"),
+    ],
+)
+def test_msgpack_value_is_told_from_the_json_it_is_written_as(value, shown, kind):
+    """A line writes a timestamp as the string of its text and an extension
+    value as an array. A scenario that expects what the line showed still
+    fails, for neither is equal to that: the line names the type of what was
+    found, where it read ``expected X, got X``, at a first difference too."""
+    response = _msgpack({"v": value})
+    as_shown = json.loads(shown)
+    for expectation, said in ((as_shown, ""), ({"eq": as_shown}, "eq ")):
+        with pytest.raises(VerificationError) as excinfo:
+            process_verify(Verify.model_validate({"jmespath": {"v": expectation}}), response)
+        assert str(excinfo.value) == f"JMESPath 'v' doesn't match: expected {said}{shown}, got {shown} ({kind})"
+    with pytest.raises(VerificationError) as excinfo:
+        process_verify(Verify.model_validate({"jmespath": {"[v]": [as_shown]}}), response)
+    assert str(excinfo.value) == f"JMESPath '[v]' doesn't match: expected [{shown}], got [{shown}]; first difference at [0]: expected {shown}, got {shown} ({kind})"
+
+
+def test_hidden_msgpack_value_is_not_named():
+    """What is hidden says nothing of what it is."""
+    response = _msgpack({"token": msgpack.Timestamp(1700000000, 0)})
+    with pytest.raises(VerificationError) as excinfo:
+        process_verify(Verify.model_validate({"jmespath": {"token": "2023-11-14T22:13:20Z"}}), response)
+    assert str(excinfo.value) == 'JMESPath \'token\' doesn\'t match: expected "[REDACTED]", got "[REDACTED]"'
 
 
 @pytest.mark.parametrize("redaction", [DEFAULT_REDACTION, NO_REDACTION], ids=["default", "disabled"])
 def test_msgpack_value_that_json_has_no_form_for_is_named_where_the_body_hides_one(redaction):
     """Where a body hides anything, a value a JMESPath function refuses is
-    named by its type alone."""
-    response = _msgpack({"at": msgpack.Timestamp(1700000000, 0), "blob": msgpack.ExtType(5, b"abc"), "token": "s3cret"})
-    for expression, named, shown in (("abs(at)", "a timestamp", '"2023-11-14T22:13:20Z" (timestamp)'), ("abs(blob)", "an extension value", '[5, "0x616263"] (extension)')):
+    named by its type alone. It is the function's argument, of a type
+    jmespath has no name for: the line read ``got an array holding a
+    timestamp``, as for an element of an array argument, with no array
+    there."""
+    response = _msgpack({"at": msgpack.Timestamp(1700000000, 0), "blob": msgpack.ExtType(5, b"abc"), "raw": b"\x00\xff", "token": "s3cret"})
+    refused = (
+        ("abs(at)", "a timestamp", '"2023-11-14T22:13:20Z" (timestamp)'),
+        ("abs(blob)", "an extension value", '[5, "0x616263"] (extension)'),
+        ("abs(raw)", "binary", "0x00ff (binary)"),
+    )
+    for expression, named, shown in refused:
         with pytest.raises(VerificationError) as excinfo:
             process_verify(Verify.model_validate({"jmespath": {expression: 1}}), response, redaction=redaction)
-        assert str(excinfo.value).endswith(named if redaction.message_keys else shown)
+        got = named if redaction.message_keys else shown
+        assert str(excinfo.value) == f"JMESPath {expression!r} cannot be evaluated against the response body: abs() needs number, got {got}"
+
+
+@pytest.mark.parametrize(
+    ("expression", "reason"),
+    [
+        # An element of an array argument is still one.
+        pytest.param("join(', ', ats)", 'join() needs array-string, got an array holding "1970-01-01T00:00:01Z" (timestamp)', id="element"),
+        pytest.param("max(mixed)", 'max() needs array-number or array-string, got an array holding "1970-01-01T00:00:01Z" (timestamp)', id="later-element"),
+        # What a *_by() expression gave: the error holds that, or the first
+        # element itself, so its type is not said.
+        pytest.param("max_by(events, &at)", "max_by() needs its expression to give number or string for every element, got a value of another type for one", id="by-key"),
+        pytest.param("sort_by(events, &at)", "sort_by() needs its expression to give string or number for every element, got a value of another type for one", id="by-first-key"),
+        pytest.param("sort_by(unlike, &k)", "sort_by() needs its expression to give number for every element, got a value of another type for one", id="by-key-unlike-first"),
+    ],
+)
+def test_evaluation_error_over_msgpack_values_that_json_has_no_form_for(expression, reason):
+    """jmespath calls the type of each ``unknown``, whether it is a
+    function's argument or what a ``*_by()`` expression gave."""
+    stamp = msgpack.Timestamp(1, 0)
+    response = _msgpack({"ats": [stamp], "mixed": [1, stamp], "events": [{"at": stamp}, {"at": stamp}], "unlike": [{"k": 1}, {"k": stamp}]})
+    with pytest.raises(VerificationError) as excinfo:
+        process_verify(Verify.model_validate({"jmespath": {expression: 1}}), response)
+    assert str(excinfo.value) == f"JMESPath {expression!r} cannot be evaluated against the response body: {reason}"
 
 
 def test_msgpack_map_keyed_by_binary_is_not_shown():
@@ -822,6 +885,41 @@ class TestSchemaFailureIsBounded:
         with pytest.raises(VerificationError) as failure:
             process_verify(Verify.model_validate({"body": {"schema": {"required": ["phone"]}}}), _msgpack(body), redaction=NO_REDACTION)
         assert str(failure.value) == "Body schema validation failed: 'phone' is a required property, at $\nValue (object): (not JSON: holds a map key that is not text)"
+
+    @pytest.mark.parametrize("redaction", [DEFAULT_REDACTION, NO_REDACTION], ids=["default", "disabled"])
+    @pytest.mark.parametrize(
+        ("body", "schema", "message"),
+        [
+            # jsonschema's words are too long by the value alone.
+            pytest.param(
+                {"password": "s3cret", b"raw": "x" * 1200, "id": 1},
+                {"properties": {"password": {"type": "string"}}, "additionalProperties": {"type": "integer"}},
+                f"the value does not satisfy 'type', at $[0x726177]\nValue (string): {_cut('x' * 1200)}",
+                id="value-too-long",
+            ),
+            pytest.param(
+                {b"raw": {"rows": [{"note": "y" * 1200}]}},
+                {"additionalProperties": {"properties": {"rows": {"items": {"properties": {"note": {"maxLength": 5}}}}}}},
+                f"the value does not satisfy 'maxLength', at $[0x726177].rows[0].note\nValue (string): {_cut('y' * 1200)}",
+                id="below-the-key",
+            ),
+        ],
+    )
+    def test_violation_under_a_binary_key_of_a_msgpack_body(self, redaction, body, schema, message):
+        """jsonschema cannot write a place that a binary key leads to: its
+        ``json_path`` raised a TypeError out of the step, and pytest's
+        traceback printed the step's arguments, the body among them. The
+        place is written by the plugin, such a key as its bytes in hex."""
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"body": {"schema": schema}}), _msgpack(body), redaction=redaction)
+        assert str(failure.value) == f"Body schema validation failed: {message}"
+
+    def test_hidden_value_under_a_binary_key_of_a_msgpack_body(self):
+        """The same place, where the short form is for what the value hides."""
+        body = {b"raw": {"password": "s3cret"}, "id": 1}
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"body": {"schema": {"additionalProperties": {"type": "integer"}}}}), _msgpack(body))
+        assert str(failure.value) == 'Body schema validation failed: the value does not satisfy \'type\', at $[0x726177]\nValue (object): {"password": "[REDACTED]"}'
 
     def test_failure_of_a_message(self):
         with pytest.raises(VerificationError) as failure:

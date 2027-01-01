@@ -11,7 +11,7 @@ import jsonschema
 import msgpack
 import pytest
 
-from pytest_httpchain.failure_text import BodyView, Shown, _shown, compared, first_difference, jsonschema_words, replacer
+from pytest_httpchain.failure_text import _A_TYPE, BodyView, Shown, _place, _shown, compared, first_difference, json_type, jsonschema_words, replacer
 from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, Redaction
 from pytest_httpchain.redaction import REDACTED as R
 from pytest_httpchain.report_formatter import _msgpack_display
@@ -782,6 +782,32 @@ def test_jsonschema_words_that_cannot_be_printed(instance):
 
 
 @pytest.mark.parametrize(
+    ("path", "place"),
+    [
+        pytest.param([], "$", id="the-body"),
+        pytest.param(["items", 0, "name"], "$.items[0].name", id="keys-and-indexes"),
+        # A key that JSONPath reads in brackets only.
+        pytest.param(["a b", "", "_x", "it's", "a\\b"], "$['a b']['']['_x']['it\\'s']['a\\\\b']", id="quoted-keys"),
+        # A MessagePack map's binary key, as a failure's line shows bytes.
+        pytest.param([b"raw", "id"], "$[0x726177].id", id="binary-key"),
+        pytest.param([b"\x01" * 70, 0], f"$[0x{'01' * 64}... (70 bytes)][0]", id="long-binary-key"),
+        # What else a connection's message may be keyed by.
+        pytest.param([5, None, 1.5, "id"], "$[5][null][1.5].id", id="keys-of-a-message-that-are-no-text"),
+    ],
+)
+def test_place(path, place):
+    assert _place(path) == place
+
+
+def test_place_of_text_keys_and_indexes_is_as_jsonschema_writes_it():
+    """`ValidationError.json_path`, which the place is not asked of: it
+    raises a TypeError for a key that is no text."""
+    schema = {"properties": {"items": {"items": {"properties": {"name": {"type": "string"}}}}}}
+    error = _violation(schema, {"items": [{"name": 5}]})
+    assert _place(error.absolute_path) == error.json_path == "$.items[0].name"
+
+
+@pytest.mark.parametrize(
     "timestamp",
     [
         pytest.param(msgpack.Timestamp(0, 0), id="epoch"),
@@ -799,6 +825,40 @@ def test_timestamp_is_shown_as_the_report_shows_it(timestamp):
     encoder, from the one text (`wire_codec.timestamp_text`)."""
     assert _shown(timestamp) == json.dumps(_msgpack_display(timestamp))
     assert _shown({"at": [timestamp]}) == json.dumps({"at": [_msgpack_display(timestamp)]})
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [
+        pytest.param(10**5000, "(a number too long to show)", id="number"),
+        pytest.param([1, 10**5000], "(an array too long to show)", id="array"),
+        pytest.param({"count": 10**5000}, "(an object too long to show)", id="object"),
+    ],
+)
+def test_value_no_conversion_to_text_takes_is_named_by_its_type(value, shown):
+    """An int past Python's digit limit, alone or in what holds it, by the
+    type with the article it takes: it read ``(a array too long to show)``."""
+    assert _shown(value) == shown
+
+
+def test_every_json_type_is_said_with_its_article():
+    """Each name `json_type` gives, as a sentence says it in a value's place."""
+    values = [None, True, 1.5, "s", b"b", [1], {"a": 1}, msgpack.Timestamp(0), msgpack.ExtType(5, b"x"), jmespath.search("to_array(&a)", {})[0]]
+    assert {json_type(value): _A_TYPE[json_type(value)] for value in values} == {
+        "null": "null",
+        "boolean": "a boolean",
+        "number": "a number",
+        "string": "a string",
+        "binary": "binary",
+        "array": "an array",
+        "object": "an object",
+        "timestamp": "a timestamp",
+        "extension": "an extension value",
+        "expref": "an expression reference",
+    }
+    for said in set(_A_TYPE.values()) - {"null", "binary"}:
+        article, noun = said.split(" ", 1)
+        assert article == ("an" if noun[0] in "aeiou" else "a"), said
 
 
 def test_timestamp_shown():
@@ -832,6 +892,16 @@ def test_timestamp_shown():
         pytest.param({"a": "x" * 300}, {"a": None}, f'a: expected "{"x" * 199}... (302 characters), got null', id="long-value"),
         # A key that is no text has no place in a path: the object it is in does.
         pytest.param({"a": {"x": 1}}, {"a": {"x": 1, 2: 0}}, 'a: expected {"x": 1}, got {"x": 1, "2": 0}', id="key-that-is-no-text"),
+        # What a MessagePack body holds and a line writes as JSON writes
+        # another value is named, where it is found.
+        pytest.param(
+            {"at": "2023-11-14T22:13:20Z"},
+            {"at": msgpack.Timestamp(1700000000, 0)},
+            'at: expected "2023-11-14T22:13:20Z", got "2023-11-14T22:13:20Z" (timestamp)',
+            id="timestamp-found",
+        ),
+        pytest.param({"v": [5, "0x616263"]}, {"v": msgpack.ExtType(5, b"abc")}, 'v: expected [5, "0x616263"], got [5, "0x616263"] (extension)', id="extension-found"),
+        pytest.param({"a": 1}, {"a": 1, "at": msgpack.Timestamp(0, 0)}, 'at: expected no such key, got "1970-01-01T00:00:00Z" (timestamp)', id="timestamp-unexpected"),
     ],
 )
 def test_first_difference(expected, actual, difference):

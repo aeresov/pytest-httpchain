@@ -267,7 +267,7 @@ The report hides the values of credentials: headers, URL parameters, and fields 
 
 -   `JMESPath 'access_token' doesn't match: expected "[REDACTED]", got "[REDACTED]"`, or `expected session=[REDACTED]; Path=/, got session=[REDACTED]; Path=/` for a header: the values differ, both are hidden;
 -   `Body contains '[REDACTED]' (not_contains[1]) while it shouldn't`: an operand found in a hidden part of the body, named by its place in the scenario, counted from 0. For a header, which has few operands, the place is left out;
--   `Body schema validation failed: the value does not satisfy 'type', at $.token`: jsonschema's own message would quote the value;
+-   `Body schema validation failed: the value does not satisfy 'type', at $.token`, with `Value (number): [REDACTED]` under it: jsonschema's own message would quote the value. The same short form is no sign of a hidden value where the line under it shows one: it is also how a violation reads when jsonschema's message would take more than 1000 characters, as it does for a long value (`the value does not satisfy 'maxItems', at $.items`, then `Value (array):` and the first 200 characters of the array). See [JSON Schema validation](usage/responses.md#json-schema-validation);
 -   `Illegal header value b'[REDACTED]'`: a header value the HTTP library refused, usually for a trailing newline in a token read from a file.
 
 If a hidden value is no secret, show that one name with a `!` entry in the list for its place (`httpchain_redact_headers`, `httpchain_redact_query_params`, `httpchain_redact_message_keys` for bodies and messages). The rest stays hidden:

@@ -1,7 +1,8 @@
 """What a failure message may show of a response's body, or of a connection
 stage's message (`BodyView`), how it writes a value (`_shown`), where it finds
-two objects or arrays to differ (`first_difference`), and how long
-jsonschema's own words for a schema violation may run (`jsonschema_words`).
+two objects or arrays to differ (`first_difference`), how long jsonschema's
+own words for a schema violation may run (`jsonschema_words`), and how the
+place of one is written (`_place`).
 
 A message is built from the body's redacted copy, not searched for secrets
 once it is written: such a search misses a token an expression joined to
@@ -446,11 +447,12 @@ class BodyView:
 
     def schema_violation(self, error: jsonschema.ValidationError, fits: bool) -> str | None:
         """How the body fails its schema, in the plugin's words: the rule, the
-        place, and what may be shown of the value there, the two cut as a
-        failure's line cuts a value (`_SHOWN_MAX`). None where jsonschema's
-        own may be printed, which quote the value and the schema: where they
-        are short enough for it (``fits``, `jsonschema_words`) and neither of
-        them, nor the place, says anything of a secret.
+        place (`_place`), and what may be shown of the value there, the two
+        cut as a failure's line cuts a value (`_SHOWN_MAX`). None where
+        jsonschema's own may be printed, which quote the value and the
+        schema: where they are short enough for it (``fits``,
+        `jsonschema_words`) and neither of them, nor the place, says anything
+        of a secret.
 
         jsonschema's sentence is kept where it is no longer than a failure's
         line (`_SHOWN_MAX`): any sentence where nothing says a secret, else
@@ -484,7 +486,7 @@ class BodyView:
             real, shown = error.instance, Shown(error.instance, False)
         value = REDACTED if shown.hidden and shown.value == REDACTED else _shown(shown.value)
         # The place is as long as the keys that lead to it: cut as a value is.
-        return f"{sentence}, at {cut(error.json_path, _SHOWN_MAX)}\nValue ({json_type(real)}): {value}"
+        return f"{sentence}, at {cut(_place(error.absolute_path), _SHOWN_MAX)}\nValue ({json_type(real)}): {value}"
 
     def exception_text(self, text: str) -> str:
         """The text of an exception a user function raised over the body, or
@@ -580,6 +582,28 @@ class BodyView:
             elif self._redaction.redacts_message_key(value):
                 return True
         return False
+
+
+# A key that JSONPath reads after a dot, as jsonschema's ``json_path`` has it.
+_DOTTED_KEY = re.compile(r"[a-zA-Z][a-zA-Z0-9_]*")
+
+
+def _place(path: Iterable[Any]) -> str:
+    """Where in a body a schema violation is, by the keys and indexes of
+    ``path`` that lead there, as jsonschema's ``json_path`` writes them:
+    ``$.items[0]['a key']``. Written here, for jsonschema's raises a
+    TypeError on a key that is no text, which a MessagePack map's binary key
+    is, and a connection's message may have others: each of those stands in
+    brackets as a failure's line writes a value (``$[0x726177].id``)."""
+    steps = ["$"]
+    for step in path:
+        if not issubclass(type(step), str):
+            steps.append(f"[{_shown(step)}]")
+        elif _DOTTED_KEY.fullmatch(name := str.__str__(step)):
+            steps.append(f".{name}")
+        else:
+            steps.append("['" + name.replace("\\", "\\\\").replace("'", "\\'") + "']")
+    return "".join(steps)
 
 
 # More sentences, or secrets in them, than a message has room for: what was
@@ -777,6 +801,21 @@ def json_type(value: Any) -> str:
             return "expref"
 
 
+# A value's JSON type (`json_type`), said in place of the value itself.
+_A_TYPE = {
+    "null": "null",
+    "boolean": "a boolean",
+    "number": "a number",
+    "string": "a string",
+    "binary": "binary",
+    "array": "an array",
+    "object": "an object",
+    "timestamp": "a timestamp",
+    "extension": "an extension value",
+    "expref": "an expression reference",
+}
+
+
 # As much as the report shows of a body (`report_formatter`).
 _VIOLATION_MAX = 1000
 
@@ -815,14 +854,15 @@ def _shown(value: Any) -> str:
 
     JSON gets here, the body as parsed and operands validated as JSON, with
     three exceptions. A template can render an int past Python's digit limit
-    (``10 ** 5000``), which no conversion to text takes. jmespath hands back
-    an expression reference (``&name``) as it is, from ``not_null(&a)`` or
-    ``to_array(&a)``, or names one in a type error (``length(&a)``). And a
-    MessagePack body holds what JSON has no form for: a timestamp, written
-    as the report writes it (`timestamp_text`); an application's extension
-    value, a tuple of its code and its bytes, which JSON writes as an array;
-    and a map keyed by binary, which no JSON writes, and the report shows no
-    such body either.
+    (``10 ** 5000``), which no conversion to text takes: it, or what holds
+    it, is named by its type (``(an array too long to show)``). jmespath
+    hands back an expression reference (``&name``) as it is, from
+    ``not_null(&a)`` or ``to_array(&a)``, or names one in a type error
+    (``length(&a)``). And a MessagePack body holds what JSON has no form
+    for: a timestamp, written as the report writes it (`timestamp_text`); an
+    application's extension value, a tuple of its code and its bytes, which
+    JSON writes as an array; and a map keyed by binary, which no JSON
+    writes, and the report shows no such body either.
     """
     if issubclass(type(value), bytes):
         size = bytes.__len__(value)
@@ -831,13 +871,29 @@ def _shown(value: Any) -> str:
     try:
         text = json.dumps(value, ensure_ascii=False, default=_shown_non_json)
     except ValueError:
-        return f"(a {json_type(value)} too long to show)"
+        return f"({_A_TYPE[json_type(value)]} too long to show)"
     except _NoForm:
         return "(not JSON: holds a JMESPath expression reference)"
     except TypeError:
         # json's own, for a key that is no text: a MessagePack map's bytes.
         return "(not JSON: holds a map key that is not text)"
     return cut(text, _SHOWN_MAX)
+
+
+# The types of a MessagePack body that `_shown` writes as JSON writes a value
+# of another type: a timestamp as a string, an extension value as an array.
+_WRITTEN_AS_ANOTHER = frozenset({"timestamp", "extension"})
+
+
+def _shown_found(value: Any) -> str:
+    """A value found, as the line of an equality that failed writes it beside
+    the one expected: as `_shown` does, then the name of its type where that
+    is one a MessagePack body has and a scenario cannot expect, written as
+    JSON writes another (``"2023-11-14T22:13:20Z" (timestamp)``, ``[5,
+    "0x616263"] (extension)``). Without the name, a scenario that expects
+    what the line showed reads ``expected X, got X``."""
+    kind = json_type(value)
+    return f"{_shown(value)} ({kind})" if kind in _WRITTEN_AS_ANOTHER else _shown(value)
 
 
 class _NoForm(TypeError):
@@ -860,10 +916,11 @@ def first_difference(expected: Any, actual: Any, shown_expected: Any, shown_actu
     """What a mismatch's line goes on with where the two values are objects,
     or arrays: the first place they differ at, as a JMESPath expression reads
     it from either, and what each has there (``; first difference at
-    items[2].name: expected "a", got "b"``), ``no such key`` or ``no such
-    element`` for the one that has none. The line cuts each of the two at
-    `_SHOWN_MAX`, which two long ones are the same up to. Nothing for any
-    other two values: they are the difference.
+    items[2].name: expected "a", got "b"``, the value found as `_shown_found`
+    writes it), ``no such key`` or ``no such element`` for the one that has
+    none. The line cuts each of the two at `_SHOWN_MAX`, which two long ones
+    are the same up to. Nothing for any other two values: they are the
+    difference.
 
     ``expected`` and ``actual`` are not equal (`json_equal`), and a place is
     where that finds them unequal: the first in the order the expected value
@@ -901,8 +958,8 @@ def first_difference(expected: Any, actual: Any, shown_expected: Any, shown_actu
         if in_actual:
             actual, got = actual[key], got[key]
         if not (in_expected and in_actual):
-            return _difference_at(path, _shown(wanted) if in_expected else nothing, _shown(got) if in_actual else nothing)
-    return _difference_at(path, _shown(wanted), _shown(got)) if path else ""
+            return _difference_at(path, _shown(wanted) if in_expected else nothing, _shown_found(got) if in_actual else nothing)
+    return _difference_at(path, _shown(wanted), _shown_found(got)) if path else ""
 
 
 def _difference_at(path: list[str], wanted: str, got: str) -> str:
