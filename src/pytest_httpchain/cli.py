@@ -34,6 +34,7 @@ from pytest_httpchain.validation import (
     load_scenario_json,
     validate_paths,
 )
+from pytest_httpchain.validation.discovery import absolute, pytest_rootdir
 
 
 def _hide_flag_value_types(command: typer.core.TyperCommand | typer.core.TyperGroup, ctx: typer.Context) -> None:
@@ -283,25 +284,37 @@ def _diagnostic_line(diagnostic: Diagnostic) -> str:
     return f"{diagnostic.severity} [{diagnostic.code}]: {diagnostic.message}{at}"
 
 
-def _not_collected(paths: list[Path], suffix: str | None) -> Callable[[Path, ValidateResult], str | None]:
-    """What to say of a file checked that a pytest run on ``paths`` would not
-    collect, its name not a scenario's (`scenario_file_pattern`), else None:
-    a file named is validated whatever its name, so one that passes may
-    still be one pytest never runs. By ``--suffix`` when given, else by the
-    suffix pytest's configuration sets for the paths, as a directory is
-    searched, whose files are collected by construction. Nothing is said
-    where that suffix cannot be read: a run over files needs none, and does
-    not stop on it."""
-    try:
-        suffix = suffix if suffix is not None else configured_suffix(paths)
-    except DiscoveryError:
-        return lambda path, result: None
-    pattern = scenario_file_pattern(suffix)
-    names = " or ".join(f"test_<name>.{suffix}{extension}" for extension in SCENARIO_FILE_EXTENSIONS)
+def _not_collected(paths: list[Path], suffix: str | None, root_path: Path | None) -> Callable[[Path, ValidateResult], str | None]:
+    """What to say of a file checked that pytest would not collect, its name
+    not a scenario's (`scenario_file_pattern`), else None: a file named is
+    validated whatever its name, so one that passes may still be one pytest
+    never runs. By ``--suffix`` when given, else by the suffix pytest's
+    configuration sets for the paths, as a directory is searched, whose
+    files are collected by construction. A file the run's root does not
+    hold (files of two projects in one run) is judged by the suffix its own
+    project's configuration sets, as it is held to that project's root and
+    depth (`validate_paths`): the run's is the first project's, by which a
+    file its own project's run collects would be said not to be. Nothing is
+    said where the suffix cannot be read: a run over files needs none, and
+    does not stop on it."""
+
+    def configured(of: list[Path]) -> str | None:
+        try:
+            return configured_suffix(of)
+        except DiscoveryError:
+            return None
+
+    run_suffix = suffix if suffix is not None else configured(paths)
+    run_root = root_path if root_path is not None else pytest_rootdir(paths)
 
     def note(path: Path, result: ValidateResult) -> str | None:
-        if pattern.fullmatch(path.name) or any(d.code in _NOTHING_CHECKED for d in result.diagnostics):
+        if any(d.code in _NOTHING_CHECKED for d in result.diagnostics):
             return None
+        own = suffix is None and root_path is None and not absolute(path).is_relative_to(run_root)
+        by = configured([path]) if own else run_suffix
+        if by is None or scenario_file_pattern(by).fullmatch(path.name):
+            return None
+        names = " or ".join(f"test_<name>.{by}{extension}" for extension in SCENARIO_FILE_EXTENSIONS)
         return f"pytest would not collect this file: it is not named {names}"
 
     return note
@@ -354,7 +367,7 @@ def validate(
         }
         _echo_file(json.dumps(payload, indent=2, default=str))
     else:
-        not_collected = _not_collected(paths, suffix)
+        not_collected = _not_collected(paths, suffix, root_path)
         for path, result in results:
             if not result.valid:
                 status = "INVALID"

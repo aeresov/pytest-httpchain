@@ -7,6 +7,7 @@ one code: a check that starts firing on a neighbour's fixture fails here too.
 """
 
 import errno
+import importlib
 import json
 import re
 import sys
@@ -1275,9 +1276,12 @@ class TestDeepCheckThatRaises:
     MODULE = "deep_lazy_probe"
 
     @pytest.fixture(autouse=True)
-    def _fresh_module(self, monkeypatch):
-        """The module imports, so each test leaves none behind."""
-        monkeypatch.delitem(sys.modules, self.MODULE, raising=False)
+    def _fresh_module(self):
+        """The module imports, so each test leaves none behind: one whose
+        every attribute raises, to whatever reads ``sys.modules`` later."""
+        sys.modules.pop(self.MODULE, None)
+        yield
+        sys.modules.pop(self.MODULE, None)
 
     def test_the_other_checks_still_run(self, tmp_path):
         """A module that makes its attributes on demand, with code that
@@ -1337,14 +1341,21 @@ class TestDeepSysPath:
     order listed ahead of the current directory (`check_scenario_deep`)."""
 
     MODULE = "deep_syspath_probe"
+    # A module the probe imports from a directory of its own.
+    VENDORED = "deep_syspath_vendored"
+
+    @classmethod
+    def _forget(cls):
+        for name in [name for name in sys.modules if name.partition(".")[0] in (cls.MODULE, cls.VENDORED)]:
+            del sys.modules[name]
 
     @pytest.fixture(autouse=True)
     def _fresh_module(self):
         """Each test imports the module anew, from whichever directory comes
         first, and leaves none behind."""
-        sys.modules.pop(self.MODULE, None)
+        self._forget()
         yield
-        sys.modules.pop(self.MODULE, None)
+        self._forget()
 
     @classmethod
     def _module_in(cls, directory, function):
@@ -1452,6 +1463,67 @@ class TestDeepSysPath:
             [],
         ]
 
+    @classmethod
+    def _two_projects(cls, tmp_path):
+        """Projects ``a`` and ``b`` side by side, each with a copy of the
+        module in the directory its ``pythonpath`` names, which defines
+        ``in_a`` or ``in_b``."""
+        _skip_if_ancestors_set_a_rootdir(tmp_path)
+        for name in ("a", "b"):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
+            cls._module_in(tmp_path / name / "helpers", f"in_{name}")
+        return [tmp_path / "a", tmp_path / "b"]
+
+    def test_a_file_of_another_project_is_checked_against_its_own_module(self, tmp_path):
+        """Two projects, each with a module of the same name in its own
+        ``pythonpath``: the second one's file was checked against the first
+        one's module, which ``sys.modules`` still held, so it was told its
+        own function is not found, or lost a finding a run on it alone
+        makes."""
+        assert self._deep_paths(self._two_projects(tmp_path), "in_a", "in_b") == [[self._not_found("in_b")], [self._not_found("in_a")]]
+
+    @pytest.mark.parametrize("init", [True, False], ids=["package", "namespace-package"])
+    def test_a_package_of_another_project_goes_with_its_modules(self, tmp_path, init):
+        """The same of a package both projects name alike, with an
+        ``__init__.py`` or without: the second one's file is checked against
+        its own package's module."""
+        _skip_if_ancestors_set_a_rootdir(tmp_path)
+        files = []
+        for name in ("a", "b"):
+            (package := tmp_path / name / "helpers" / self.MODULE).mkdir(parents=True)
+            (tmp_path / name / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
+            if init:
+                (package / "__init__.py").write_text("")
+            (package / "checks.py").write_text(f"def in_{name}(response):\n    return None\n")
+            files.append(_write(tmp_path / name, [_stage(response=[{"verify": {"user_functions": [f"{self.MODULE}.checks:in_a"]}}])]))
+        assert [[d.message for d in result.diagnostics] for _, result in validate_paths(files, deep=True)] == [
+            [],
+            [f"Cannot import function '{self.MODULE}.checks:in_a': Function 'in_a' not found in module '{self.MODULE}.checks'"],
+        ]
+
+    def test_what_a_project_imported_from_elsewhere_is_kept(self, tmp_path):
+        """Only what a project's ``pythonpath`` directories hold themselves
+        is imported anew for the next project. A module found elsewhere stays
+        though it lies below one, as a ``.venv`` lies below ``pythonpath =
+        .``: a third-party package may not import twice."""
+        projects = self._two_projects(tmp_path)
+        (vendor := tmp_path / "a" / "helpers" / "vendor").mkdir()
+        (vendor / f"{self.VENDORED}.py").write_text("")
+        with (tmp_path / "a" / "helpers" / f"{self.MODULE}.py").open("a") as module:
+            module.write(f"\n\nimport {self.VENDORED}\n")
+        assert self._deep_paths(projects, "in_b", syspaths=[vendor]) == [[self._not_found("in_b")], []]
+        assert self.VENDORED in sys.modules
+
+    def test_a_module_the_process_held_before_the_run_stays(self, tmp_path, monkeypatch):
+        """A host that imported a project's module before it validates is
+        not made to import it a second time: it keeps the one it has."""
+        projects = self._two_projects(tmp_path)
+        monkeypatch.syspath_prepend(str(tmp_path / "a" / "helpers"))
+        held = importlib.import_module(self.MODULE)
+        self._deep_paths(projects, "in_a")
+        assert sys.modules[self.MODULE] is held
+
     def test_a_pythonpath_pytest_refuses_stops_a_deep_run_only(self, tmp_path, monkeypatch):
         """Before any file is validated, as a depth pytest refuses does. A
         run that imports nothing does not read the setting."""
@@ -1536,6 +1608,14 @@ def test_directory_is_not_a_file(tmp_path):
     assert _codes(validate_scenario(tmp_path)) == [C.NOT_A_FILE]
 
 
+def test_a_path_the_os_refuses_to_look_for_is_not_found(tmp_path):
+    """A name longer than the system takes: up to Python 3.13 Path.exists()
+    raises what the OS answers, and `validate` ended with a traceback. The
+    file is not found, as Python 3.14's exists() reads that answer."""
+    path = tmp_path / ("x" * 300 + ".http.json")
+    assert [(d.code, d.message) for d in validate_scenario(path).diagnostics] == [(C.FILE_NOT_FOUND, f"File not found: {path}")]
+
+
 class TestValidatePaths:
     """`validate_paths`, what `validate` runs on its paths: the files each one
     stands for, in what order, and the finding for a directory without any.
@@ -1569,6 +1649,15 @@ class TestValidatePaths:
         self._scenarios(tmp_path, "scenario.txt")
         results = validate_paths([tmp_path / "scenario.txt", tmp_path / "missing"], suffix="http")
         assert [(path.name, _codes(result)) for path, result in results] == [("missing", [C.FILE_NOT_FOUND]), ("scenario.txt", [C.WRONG_EXTENSION])]
+
+    def test_a_path_the_os_refuses_to_look_for_is_a_file_not_found(self, tmp_path):
+        """Up to Python 3.13 Path.is_dir() raises for a name longer than the
+        system takes, so the run ended there and the other paths were never
+        validated. It is no directory: a file named, and not found."""
+        self._scenarios(tmp_path, "suite/test_a.http.json")
+        refused = tmp_path / ("x" * 300 + ".http.json")
+        results = validate_paths([refused, tmp_path / "suite"], suffix="http")
+        assert [(path.name, _codes(result)) for path, result in results] == [("test_a.http.json", []), (refused.name, [C.FILE_NOT_FOUND])]
 
     def test_a_directory_without_scenario_files_is_one_finding(self, tmp_path):
         """Named by the suffix searched for; once, however often it is given."""
@@ -1764,6 +1853,26 @@ class TestStatusListMerge:
         scenario, raw = load_scenario(write([_stage(response=[step])]))
         assert raw["stages"][0]["response"][0]["verify"] == expected
         assert scenario.stages[0].response[0].verify.status == ["2xx"]
+
+    def test_a_conflict_is_named_where_a_typo_in_the_same_step_is(self, tmp_path):
+        """A stage written after the stages a `$merge` brings, its step after
+        the steps an `$include` brings: the conflict is at the indices the two
+        have in the scenario, which HTTPCHAIN000 names for a typo in that
+        step. It was at the ones they are written at, another stage's."""
+        (tmp_path / "base.json").write_text(json.dumps({"stages": [_stage(name="one"), _stage(name="two")]}))
+        (tmp_path / "common.json").write_text(json.dumps({"ok": self.OK, "login": {"request": {"url": "http://server/login"}, "response": [{"verify": {"status": 200}}]}}))
+
+        def found(step):
+            path = tmp_path / "test_x.http.json"
+            path.write_text(json.dumps({"$merge": "base.json", "stages": [{"name": "mine", "$include": "common.json#/login", "response": [step]}]}))
+            return [(d.code, d.message) for d in validate_scenario(path).diagnostics]
+
+        assert found({"$merge": "common.json#/ok", "verify": {"status": [404]}}) == [
+            (C.REF_ERROR, _merge_conflict("stages[2].response[1].verify.status", "$merge 'common.json#/ok'")),
+        ]
+        assert found({"verify": {"staus": 404}}) == [
+            (C.SCHEMA, "Schema validation failed: stages -> 2 -> response -> 1 -> verify -> verify -> staus: Extra inputs are not permitted; did you mean 'status'?"),
+        ]
 
 
 class TestRetryOnMerge:

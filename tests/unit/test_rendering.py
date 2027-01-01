@@ -19,7 +19,7 @@ from pydantic import ValidationError
 from pydantic_core import PydanticCustomError
 
 import pytest_httpchain.rendering as rendering_module
-from pytest_httpchain.errors import StageExecutionError, VerificationError
+from pytest_httpchain.errors import SaveError, StageExecutionError, VerificationError
 from pytest_httpchain.models import (
     AuthCredentials,
     BearerAuth,
@@ -28,6 +28,7 @@ from pytest_httpchain.models import (
     DigestAuth,
     FilesBody,
     FileSpec,
+    JMESPathSave,
     ParallelRepeatConfig,
     RegexSave,
     Request,
@@ -39,7 +40,7 @@ from pytest_httpchain.models import (
     Verify,
 )
 from pytest_httpchain.redaction import DEFAULT_REDACTION
-from pytest_httpchain.rendering import listed_expectations, render_declared, rendered_match
+from pytest_httpchain.rendering import listed_expectations, render_declared, render_save, rendered_match
 from tests.unit.helpers import IntAsStr, Proxy
 from tests.unit.models.helpers import GRAPHQL_QUERY_TAG, OBJECT_TAG
 
@@ -472,6 +473,29 @@ class TestVerifyRenderedValueByValue:
             ("custom_kind", ("body", "matches", 7, "x"), "Custom words"),
             ("missing", ("status",), "Field required"),
         ]
+
+
+class TestRenderedSaveExpression:
+    """A ``save.jmespath`` expression a template rendered that does not
+    parse is the step's `SaveError`, with pydantic's report as its text."""
+
+    def test_the_failure_quotes_no_token_of_the_rendered_expression(self):
+        """The parser's reason names the token it stopped at, which in a
+        rendered expression is a value's text: a saved token's, here. The
+        report's ``input_value`` shows the two ends of an expression over 50
+        characters, so the reason was all that showed the value in the
+        middle, and the same report writes that member of the response body
+        as ``[REDACTED]``. The reason is for the scenario's own text, as it
+        loads (test_type_validators.py)."""
+        declared = JMESPathSave.model_validate({"jmespath": {"id": "items[?size > `1`] | [0].some.path {{ token }} | some.more.of.the.path.after.it"}})
+        with pytest.raises(SaveError) as excinfo:
+            render_save(declared, {"token": "CANARY-9f8e7d"})
+        assert str(excinfo.value).splitlines()[:3] == [
+            "1 validation error for JMESPathSave",
+            "jmespath.id.function-after[validate_jmespath_expression(), str]",
+            "  Value error, Invalid JMESPath expression [type=value_error, input_value='items[?size > `1`] | [0]...re.of.the.path.after.it', input_type=str]",
+        ]
+        assert "CANARY" not in str(excinfo.value)
 
 
 class TestEscapedBraces:

@@ -62,11 +62,12 @@ def as_rendered(value: str, info: ValidationInfo) -> str:
     return value if info.context is RENDERED else unescape(value)
 
 
-def create_string_validator(validation_func: Callable[[str], Any], error_message: str | Callable[[Exception], str], *, name: str) -> Callable[[str, ValidationInfo], str]:
+def create_string_validator(validation_func: Callable[[str], Any], error_message: str | Callable[[Exception, bool], str], *, name: str) -> Callable[[str, ValidationInfo], str]:
     """Factory for a literal's validator: ``validation_func`` judges the text
     the literal is used as (`as_rendered`), and the value is kept as written.
     A refusal reads ``error_message``, or what it makes of the exception
-    ``validation_func`` raised.
+    ``validation_func`` raised and of whether the value is one a template
+    rendered (`RENDERED`).
 
     The validator is called ``name``, the name it is bound to: pydantic tags
     a union's member by its validator's name in an error's location
@@ -76,7 +77,7 @@ def create_string_validator(validation_func: Callable[[str], Any], error_message
         try:
             validation_func(as_rendered(v, info))
         except Exception as e:
-            raise ValueError(error_message(e) if callable(error_message) else error_message) from e
+            raise ValueError(error_message(e, info.context is RENDERED) if callable(error_message) else error_message) from e
         return v
 
     validator.__name__ = validator.__qualname__ = name
@@ -197,16 +198,21 @@ def validate_schema_file_ref(value: Any, handler: ValidatorFunctionWrapHandler) 
 _JMESPATH_LEAD_IN = re.compile(r"^(?:Invalid|Bad) jmespath expression: ", re.IGNORECASE)
 
 
-def _invalid_jmespath(e: Exception) -> str:
+def _invalid_jmespath(e: Exception, rendered: bool = False) -> str:
     """What an expression `jmespath.compile` refused with ``e`` is told: with
     the parser's reason where ``e`` is the parser's own, a syntax error or
     an empty expression. The reason is the first line of its message, which
     names the column; the lines after it draw the expression with a caret
     under it. Any other exception says nothing of the expression (jmespath
     1.0.0's cache raised a ``TypeError`` once it held 128), so its text is
-    no reason."""
+    no reason.
+
+    An expression a template ``rendered`` gets no reason either: the reason
+    quotes the token the parser stopped at, which is then a value's text, a
+    saved credential's as well, and the stage's failure shows pydantic's
+    report as it is. The scenario's own text is the author's to see."""
     message = "Invalid JMESPath expression"
-    if not isinstance(e, jmespath.exceptions.ParseError | jmespath.exceptions.EmptyExpressionError):
+    if rendered or not isinstance(e, jmespath.exceptions.ParseError | jmespath.exceptions.EmptyExpressionError):
         return message
     reason = _JMESPATH_LEAD_IN.sub("", str(e).partition("\n")[0]).removesuffix(":").removesuffix(", for expression")
     return f"{message}: {reason}" if reason else message

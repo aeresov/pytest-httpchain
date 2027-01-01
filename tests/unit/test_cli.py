@@ -54,6 +54,21 @@ def project(tmp_path) -> Path:
     return tmp_path
 
 
+@pytest.fixture
+def imported_anew():
+    """Names a module `validate --deep` imports in the test: not in
+    ``sys.modules`` as the test starts, and none left there after it."""
+    names: list[str] = []
+
+    def anew(name: str) -> None:
+        names.append(name)
+        sys.modules.pop(name, None)
+
+    yield anew
+    for name in names:
+        sys.modules.pop(name, None)
+
+
 # The scenarios below are named as pytest collects one: `validate` notes a
 # named file it would not collect.
 @pytest.fixture
@@ -554,12 +569,12 @@ def _calls(function: str) -> dict:
     return {"stages": [_stage("s", "https://x.test/a", response=[{"verify": {"status": 200, "user_functions": [function]}}])]}
 
 
-def test_validate_deep_imports_from_the_pythonpath_pytest_reads(project, monkeypatch):
+def test_validate_deep_imports_from_the_pythonpath_pytest_reads(project, imported_anew):
     """A module in a directory the project's `pythonpath` names is found as a
     run finds it, with no `--syspath` naming the directory again: it was
     HTTPCHAIN022, "No module named", failing `--strict` on a suite that
     passes."""
-    monkeypatch.delitem(sys.modules, "deep_pythonpath_cli_probe", raising=False)
+    imported_anew("deep_pythonpath_cli_probe")
     (project / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
     (project / "helpers").mkdir()
     (project / "helpers" / "deep_pythonpath_cli_probe.py").write_text("def check(response):\n    return True\n")
@@ -729,12 +744,12 @@ def test_validate_json_lists_the_files_found_and_the_empty_directory(project):
     ]
 
 
-def test_validate_deep_check_that_raises_is_a_finding_of_its_file(project, monkeypatch):
+def test_validate_deep_check_that_raises_is_a_finding_of_its_file(project, imported_anew):
     """What a deep check raises for one file (here reading a function from a
     module that makes its attributes on demand, with code that raises) is
     that file's finding: the JSON report is still one, and the files after it
     are still checked. It ended the run with a traceback."""
-    monkeypatch.delitem(sys.modules, "deep_lazy_cli_probe", raising=False)
+    imported_anew("deep_lazy_cli_probe")
     (project / "deep_lazy_cli_probe.py").write_text("def __getattr__(name):\n    raise RuntimeError('lazy loader is not configured')\n")
     calls = _stage("s", "https://x.test/a", response=[{"verify": {"status": 200, "user_functions": ["deep_lazy_cli_probe:check"]}}])
     _tree(project, {"test_a.http.json": {"stages": [calls]}, "test_b.http.json": WARNS})
@@ -841,6 +856,51 @@ def test_validate_notes_it_after_the_findings_and_for_a_named_file_only(project)
         f"{project / 'suite' / 'test_a.http.json'}: OK\n"
         "3 files checked, 1 with errors, 1 with warnings, 1 path not found, 1 directory without scenario files\n"
     )
+
+
+def _two_projects(tmp_path: Path) -> dict[str, Path]:
+    """Projects ``a`` and ``b`` side by side, ``b`` collecting by the suffix
+    ``api``: the scenario each one's pytest collects, by its project."""
+    for directory in tmp_path.parents:
+        if any((directory / name).is_file() for name in ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg", "setup.py")):
+            pytest.skip(f"{directory} holds a configuration file or a setup.py")
+    files = {}
+    for project, suffix in (("a", "http"), ("b", "api")):
+        (tmp_path / project).mkdir()
+        (tmp_path / project / "pytest.ini").write_text(f"[pytest]\nhttpchain_suffix = {suffix}\n")
+        files[project] = _write(tmp_path / project / f"test_x.{suffix}.json", OK)
+    return files
+
+
+@pytest.mark.parametrize("order", ["ab", "ba"])
+def test_validate_notes_a_file_of_another_project_by_its_own_suffix(tmp_path, order):
+    """Files of two projects in one run: each is judged by the suffix its
+    own project's configuration sets, as its references are held to that
+    project's root. By the run's, the first project's, the other one's file
+    was noted as one pytest would not collect, which a run in its project
+    does, and which of the two was noted turned on the order given."""
+    files = _two_projects(tmp_path)
+    stray = _write(tmp_path / "b" / "test_y.http.json", OK)
+    result = runner.invoke(app, ["validate", *(str(files[project]) for project in order), str(stray)])
+    assert (result.exit_code, result.output) == (0, f"{files['a']}: OK\n{files['b']}: OK\n{stray}: OK\n{_not_collected('api')}3 files checked, 0 with errors, 0 with warnings\n")
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        # One suffix for the run, as `-o httpchain_suffix=` is for pytest's.
+        pytest.param(lambda root: ["--suffix", "http"], id="suffix-given"),
+        # One root for every file, whether or not it holds the file, so one
+        # configuration: the first path's.
+        pytest.param(lambda root: ["--root-path", str(root / "a")], id="root-given"),
+    ],
+)
+def test_validate_notes_every_file_by_the_runs_suffix_where_an_option_sets_one(tmp_path, option):
+    """An option that says what the run is holds for every file, the other
+    project's too, as it does for the root and the depth of its references."""
+    files = _two_projects(tmp_path)
+    result = runner.invoke(app, ["validate", *option(tmp_path), str(files["a"]), str(files["b"])])
+    assert (result.exit_code, result.output) == (0, f"{files['a']}: OK\n{files['b']}: OK\n{_not_collected('http')}2 files checked, 0 with errors, 0 with warnings\n")
 
 
 def test_validate_json_payload_holds_no_note(project):

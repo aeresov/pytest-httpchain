@@ -203,18 +203,41 @@ class ReferenceResolver:
         root_data: Any,
         root_path: Path,
         doc_path: tuple[str | int, ...],
+        ahead: tuple[Any, ...] = (),
     ) -> Any:
+        """``data`` with its references resolved, at ``doc_path``, its
+        position in the document.
+
+        ``ahead`` holds what the references ``data`` is written beside bring
+        to the same position, resolved. A list among them goes ahead of one
+        here when the two merge (`_merge_with_siblings`), so an item here is
+        counted after its items: the index it has in the document, not the
+        one it is written at. Nothing is ahead of a value at a position that
+        merges atomically, or below one: kept whole, its lists never
+        concatenate."""
         if self.opaque is not None and self.opaque(doc_path):
             return data
         match data:
             case dict() if (ref_key := self._get_ref_key(data)) is not None:
-                return self._resolve_single_ref(data, ref_key, current_path, root_data, root_path, doc_path)
+                return self._resolve_single_ref(data, ref_key, current_path, root_data, root_path, doc_path, ahead)
+            case dict() if ahead:
+                return {
+                    key: self._resolve_refs(value, current_path, root_data, root_path, doc_path + (key,), self._ahead_at(ahead, doc_path + (key,))) for key, value in data.items()
+                }
             case dict():
                 return {key: self._resolve_refs(value, current_path, root_data, root_path, doc_path + (key,)) for key, value in data.items()}
             case list():
-                return [self._resolve_refs(item, current_path, root_data, root_path, doc_path + (index,)) for index, item in enumerate(data)]
+                first = sum(len(held) for held in ahead if isinstance(held, list))
+                return [self._resolve_refs(item, current_path, root_data, root_path, doc_path + (index,)) for index, item in enumerate(data, first)]
             case _:
                 return data
+
+    def _ahead_at(self, ahead: tuple[Any, ...], path: tuple[str | int, ...]) -> tuple[Any, ...]:
+        """What the objects in ``ahead`` hold at ``path``, a key of theirs:
+        what is ahead of the value written there (see `_resolve_refs`)."""
+        if self._merges_atomically(path):
+            return ()
+        return tuple(held[path[-1]] for held in ahead if isinstance(held, dict) and path[-1] in held)
 
     def _get_ref_key(self, data: dict[str, Any]) -> str | None:
         """The reference key present in ``data``, or None; several is an error."""
@@ -231,6 +254,7 @@ class ReferenceResolver:
         root_data: Any,
         root_path: Path,
         doc_path: tuple[str | int, ...],
+        ahead: tuple[Any, ...],
     ) -> Any:
         ref_value = data[ref_key]
         if not isinstance(ref_value, str):
@@ -246,11 +270,11 @@ class ReferenceResolver:
         # The content lands at the reference site, so it resolves at the site's
         # position, not its source's.
         if file_path:
-            referenced_data = self._resolve_external_ref(file_path, pointer, current_path, root_path, doc_path)
+            referenced_data = self._resolve_external_ref(file_path, pointer, current_path, root_path, doc_path, ahead)
         else:
-            referenced_data = self._resolve_internal_ref(pointer, current_path, root_data, root_path, doc_path)
+            referenced_data = self._resolve_internal_ref(pointer, current_path, root_data, root_path, doc_path, ahead)
 
-        return self._merge_with_siblings(data, referenced_data, f"{ref_key} {ref_value!r}", current_path, root_data, root_path, doc_path)
+        return self._merge_with_siblings(data, referenced_data, f"{ref_key} {ref_value!r}", current_path, root_data, root_path, doc_path, ahead)
 
     def _resolve_external_ref(
         self,
@@ -259,6 +283,7 @@ class ReferenceResolver:
         current_path: Path,
         root_path: Path,
         doc_path: tuple[str | int, ...],
+        ahead: tuple[Any, ...],
     ) -> Any:
         resolved_path = validate_ref_path(file_path, current_path, root_path, self.max_parent_traversal_depth)
 
@@ -269,7 +294,7 @@ class ReferenceResolver:
             external_data = self._navigate_pointer(full_external_data, pointer, source=resolved_path) if pointer else full_external_data
 
             child_resolver = self._create_child_resolver(root_path)
-            return child_resolver._resolve_refs(external_data, resolved_path.parent, root_data=full_external_data, root_path=root_path, doc_path=doc_path)
+            return child_resolver._resolve_refs(external_data, resolved_path.parent, root_data=full_external_data, root_path=root_path, doc_path=doc_path, ahead=ahead)
 
         except _LOAD_ERRORS as e:
             raise FileLoadError(f"Failed to load external reference {file_path}: {_load_error_text(e)}", resolved_path) from e
@@ -283,12 +308,13 @@ class ReferenceResolver:
         root_data: Any,
         root_path: Path,
         doc_path: tuple[str | int, ...],
+        ahead: tuple[Any, ...],
     ) -> Any:
         self.tracker.check_internal_ref(pointer)
 
         try:
             referenced_data = self._navigate_pointer(root_data, pointer)
-            return self._resolve_refs(referenced_data, current_path, root_data, root_path, doc_path)
+            return self._resolve_refs(referenced_data, current_path, root_data, root_path, doc_path, ahead)
         finally:
             self.tracker.clear_internal_ref(pointer)
 
@@ -324,6 +350,7 @@ class ReferenceResolver:
         root_data: Any,
         root_path: Path,
         doc_path: tuple[str | int, ...],
+        ahead: tuple[Any, ...],
     ) -> Any:
         siblings = {k: v for k, v in ref_dict.items() if k not in REF_KEYS}
 
@@ -333,7 +360,8 @@ class ReferenceResolver:
         if not isinstance(referenced_data, dict):
             raise ReferenceResolverError("Cannot merge non-dict reference with sibling properties")
 
-        resolved_siblings = self._resolve_refs(siblings, current_path, root_data, root_path, doc_path)
+        # The referenced lists go ahead of the siblings', behind what was ahead of both.
+        resolved_siblings = self._resolve_refs(siblings, current_path, root_data, root_path, doc_path, (*ahead, referenced_data))
 
         return _build_atomic_aware_merger(self._merges_atomically, doc_path, reference).merge(referenced_data, resolved_siblings)
 

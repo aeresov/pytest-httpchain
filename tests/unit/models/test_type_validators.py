@@ -122,6 +122,26 @@ class TestJMESPathExpression:
             validate(JMESPathExpression, value)
         assert [error["msg"] for error in exc_info.value.errors()] == [f"Value error, Invalid JMESPath expression: {reason}"]
 
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param("a CANARY", id="unquoted-identifier"),
+            pytest.param('a "CANARY-9f"', id="quoted-identifier"),
+            pytest.param("items[?k==CANARY-9f]", id="a-piece-of-it"),
+            pytest.param("items[", id="incomplete"),
+        ],
+    )
+    def test_a_rendered_expression_is_refused_without_the_reason(self, value):
+        """The parser's reason quotes the token it stopped at. In the
+        scenario's own text that is what the author wrote; in an expression
+        a template rendered (`RENDERED`) it is a value's text, a saved
+        credential's as well, which the message would show from the middle
+        of an expression pydantic's ``input_value`` shortens. So a rendered
+        expression gets the message alone."""
+        with pytest.raises(ValidationError) as exc_info:
+            TypeAdapter(JMESPathExpression).validate_python(value, context=RENDERED)
+        assert [error["msg"] for error in exc_info.value.errors()] == ["Value error, Invalid JMESPath expression"]
+
     def test_an_exception_that_is_not_the_parsers_gives_no_reason(self, monkeypatch):
         """Only jmespath's own parse errors are about the expression: its
         1.0.0 cache raised a TypeError over nothing the expression said, and

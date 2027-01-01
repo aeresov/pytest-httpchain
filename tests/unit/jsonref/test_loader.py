@@ -84,6 +84,65 @@ class TestSiblingMergePolicy:
             load_json(files["main.json"])
         assert str(excinfo.value) == "Merge conflict at stages[2].request.timeout between $include 'frag.json#/login' and the keys beside it: a reference adds and never overrides"
 
+    _CONFLICT = {"$include": "frag.json#/login", "request": {"timeout": 10}}
+    _FRAGMENT = {"login": {"request": {"url": "/login", "timeout": 5}}}
+
+    @pytest.mark.parametrize(
+        ("files", "position"),
+        [
+            pytest.param({"base.json": {"stages": [{}, {}]}, "main.json": {"$merge": "base.json", "stages": [_CONFLICT]}}, "stages[2]", id="after-the-items-of-the-reference"),
+            pytest.param(
+                {"base.json": {"steps": [{}, {}]}, "main.json": {"stages": [{}, {"$merge": "base.json", "steps": [{}, _CONFLICT]}]}},
+                "stages[1].steps[3]",
+                id="below-a-reference-in-a-list",
+            ),
+            # The list is written in a fragment, which brings it to the document.
+            pytest.param(
+                {"base.json": {"stages": [{}, {}]}, "all.json": {"$merge": "base.json", "stages": [_CONFLICT]}, "main.json": {"$merge": "all.json"}},
+                "stages[2]",
+                id="written-in-a-fragment",
+            ),
+            # The items beside the reference are themselves brought by one.
+            pytest.param(
+                {"base.json": {"stages": [{}, {}]}, "more.json": [{}, _CONFLICT], "main.json": {"$merge": "base.json", "stages": {"$include": "more.json"}}},
+                "stages[3]",
+                id="a-list-a-reference-brings-beside-another",
+            ),
+            # Two references deep: each one's items go ahead.
+            pytest.param(
+                {
+                    "base.json": {"wrap": {"stages": [{}]}},
+                    "mid.json": {"stages": [{}, {}]},
+                    "main.json": {"$merge": "base.json", "wrap": {"$merge": "mid.json", "stages": [_CONFLICT]}},
+                },
+                "wrap.stages[3]",
+                id="behind-two-references",
+            ),
+        ],
+    )
+    def test_conflict_in_a_list_item_beside_a_reference_names_its_place_in_the_document(self, create_json_files, files, position):
+        """A list written beside a reference that brings items of the same
+        list goes after them, so its first item is not the document's first.
+        Counted as written, the conflict named another stage than the one it
+        is in: the place a typo in the same stage is reported at."""
+        files = create_json_files({"frag.json": self._FRAGMENT, **files})
+        with pytest.raises(ReferenceResolverError) as excinfo:
+            load_json(files["main.json"])
+        assert (
+            str(excinfo.value) == f"Merge conflict at {position}.request.timeout between $include 'frag.json#/login' and the keys beside it: a reference adds and never overrides"
+        )
+
+    @pytest.mark.parametrize("atomic", [("wrap", "stages"), ("wrap",)], ids=["the-list", "the-object-holding-it"])
+    def test_conflict_in_a_list_kept_whole_counts_its_items_as_written(self, create_json_files, atomic):
+        """Two values at an atomic position are kept whole, so their lists
+        never concatenate: an item of the one beside the reference stays
+        where it is written."""
+        files = create_json_files(
+            {"frag.json": self._FRAGMENT, "base.json": {"wrap": {"stages": [{}, {}]}}, "main.json": {"$merge": "base.json", "wrap": {"stages": [self._CONFLICT]}}}
+        )
+        with pytest.raises(ReferenceResolverError, match=r"^Merge conflict at wrap\.stages\[0\]\.request\.timeout between \$include "):
+            load_json(files["main.json"], atomic=lambda path: path == atomic)
+
     def test_conflict_prints_neither_value(self, create_json_files):
         """Either side may be a credential, and the resolver knows no
         redaction rules: the message names the place, never what is there."""
