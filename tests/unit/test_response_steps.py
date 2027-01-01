@@ -116,6 +116,56 @@ def test_msgpack_mismatch_shows_nested_binary_as_hex():
         process_verify(Verify.model_validate({"jmespath": {"@": {"eq": {"b": "wrong"}}}}), response)
 
 
+def _msgpack(value) -> httpx.Response:
+    return httpx.Response(200, content=msgpack.packb(value, use_bin_type=True), headers={"content-type": "application/msgpack"})
+
+
+@pytest.mark.parametrize(
+    ("value", "shown", "kind"),
+    [
+        pytest.param(msgpack.Timestamp(1700000000, 0), '"2023-11-14T22:13:20Z"', "timestamp", id="timestamp"),
+        pytest.param(msgpack.Timestamp(1700000000, 5), '"2023-11-14T22:13:20.000000005Z"', "timestamp", id="timestamp-to-the-nanosecond"),
+        pytest.param(msgpack.ExtType(5, b"abc"), '[5, "0x616263"]', "extension", id="extension"),
+    ],
+)
+def test_msgpack_value_that_json_has_no_form_for_is_shown_and_named(value, shown, kind):
+    """A MessagePack body holds two kinds of value JSON has none of, a
+    timestamp and an application's extension value. A failure shows a
+    timestamp as the report does, and names each for what it is, where both
+    read ``(not JSON: holds a JMESPath expression reference)``, or
+    ``expref``: what jmespath hands back for ``&name``, and nothing of a
+    body."""
+    response = _msgpack({"v": value})
+    with pytest.raises(VerificationError) as excinfo:
+        process_verify(Verify.model_validate({"jmespath": {"v": {"type": "string"}}}), response)
+    assert str(excinfo.value) == f"JMESPath 'v' doesn't match: expected type string, got {shown} ({kind})"
+    with pytest.raises(VerificationError) as excinfo:
+        process_verify(Verify.model_validate({"jmespath": {"@": {"eq": {"v": "x"}}}}), response)
+    assert str(excinfo.value) == f'JMESPath \'@\' doesn\'t match: expected eq {{"v": "x"}}, got {{"v": {shown}}}; first difference at v: expected "x", got {shown}'
+
+
+@pytest.mark.parametrize("redaction", [DEFAULT_REDACTION, NO_REDACTION], ids=["default", "disabled"])
+def test_msgpack_value_that_json_has_no_form_for_is_named_where_the_body_hides_one(redaction):
+    """Where a body hides anything, a value a JMESPath function refuses is
+    named by its type alone."""
+    response = _msgpack({"at": msgpack.Timestamp(1700000000, 0), "blob": msgpack.ExtType(5, b"abc"), "token": "s3cret"})
+    for expression, named, shown in (("abs(at)", "a timestamp", '"2023-11-14T22:13:20Z" (timestamp)'), ("abs(blob)", "an extension value", '[5, "0x616263"] (extension)')):
+        with pytest.raises(VerificationError) as excinfo:
+            process_verify(Verify.model_validate({"jmespath": {expression: 1}}), response, redaction=redaction)
+        assert str(excinfo.value).endswith(named if redaction.message_keys else shown)
+
+
+def test_msgpack_map_keyed_by_binary_is_not_shown():
+    """Binary keys are read, and no JSON writes them: the report shows no
+    such body either. A failure says so, not that it holds an expression
+    reference."""
+    response = _msgpack({b"raw": 1, "n": 1})
+    with pytest.raises(VerificationError) as excinfo:
+        process_verify(Verify.model_validate({"jmespath": {"@": {"eq": {"n": 2}}}}), response, redaction=NO_REDACTION)
+    got = "(not JSON: holds a map key that is not text)"
+    assert str(excinfo.value) == f"JMESPath '@' doesn't match: expected eq {{\"n\": 2}}, got {got}; first difference at n: expected 2, got 1"
+
+
 @pytest.mark.parametrize("packet", [{"id": 42, "nested": {"b": b"\x00\xff"}}, [{"b": b"\x00\xff"}, 42]])
 @pytest.mark.parametrize("expectation", [{"eq": "{{ saved_packet }}"}, "{{ saved_packet }}"])
 def test_msgpack_saved_structured_value_compares_with_nested_bytes(packet, expectation):
@@ -710,6 +760,14 @@ class TestSchemaFailureIsBounded:
                 "'identifier' is too long, at $\nValue (string): \"identifier\"",
                 id="property-name",
             ),
+            # The place is as long as the keys that lead to it, a map keyed by
+            # long texts: jsonschema's words are too long by it alone.
+            pytest.param(
+                {"additionalProperties": {"type": "string"}},
+                {"k" * 1200: 5},
+                f"5 is not of type 'string', at $.{'k' * 198}... (1202 characters)\nValue (number): 5",
+                id="place-longer-than-a-line",
+            ),
         ],
     )
     def test_message(self, schema, body, message):
@@ -735,6 +793,36 @@ class TestSchemaFailureIsBounded:
         message = str(_failure({"body": {"schema": {"additionalProperties": False}}}, httpx.Response(200, json=body)))
         assert message == f"Body schema validation failed: the value does not satisfy 'additionalProperties', at $\nValue (object): {_cut(body | {'password': '[REDACTED]'})}"
 
+    @pytest.mark.parametrize("redaction", [DEFAULT_REDACTION, NO_REDACTION], ids=["default", "disabled"])
+    def test_failure_of_a_msgpack_body_with_timestamps(self, redaction):
+        """A MessagePack body's timestamps are no JSON: the value is shown
+        all the same, each of them as the report shows it, and one that is
+        the value at the place is named a timestamp."""
+        events = [{"id": n, "kind": "created", "at": msgpack.Timestamp(1700000000 + n, 0)} for n in range(12)]
+        shown = [event | {"at": f"2023-11-14T22:13:{20 + n}Z"} for n, event in enumerate(events)]
+
+        def message(schema: dict, body: dict) -> str:
+            with pytest.raises(VerificationError) as failure:
+                process_verify(Verify.model_validate({"body": {"schema": schema}}), _msgpack(body), redaction=redaction)
+            return str(failure.value)
+
+        assert message({"required": ["next_page"]}, {"events": events}) == (
+            f"Body schema validation failed: 'next_page' is a required property, at $\nValue (object): {_cut({'events': shown})}"
+        )
+        assert message({"properties": {"events": {"maxItems": 10}}}, {"events": events}) == (
+            f"Body schema validation failed: the value does not satisfy 'maxItems', at $.events\nValue (array): {_cut(shown)}"
+        )
+        documented = {"properties": {"at": {"type": "string", "description": "When it happened. " * 60}}}
+        assert message(documented, events[0]) == (
+            "Body schema validation failed: Timestamp(seconds=1700000000, nanoseconds=0) is not of type 'string', at $.at\nValue (timestamp): \"2023-11-14T22:13:20Z\""
+        )
+
+    def test_failure_of_a_msgpack_body_keyed_by_binary(self):
+        body = {b"raw": 1, "items": self.ITEMS}
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"body": {"schema": {"required": ["phone"]}}}), _msgpack(body), redaction=NO_REDACTION)
+        assert str(failure.value) == "Body schema validation failed: 'phone' is a required property, at $\nValue (object): (not JSON: holds a map key that is not text)"
+
     def test_failure_of_a_message(self):
         with pytest.raises(VerificationError) as failure:
             process_verify(Verify.model_validate({"body": {"schema": {"required": ["phone"]}}}), MessageSubject({"items": self.ITEMS}))
@@ -753,6 +841,44 @@ class TestSchemaFailureIsBounded:
                 assert message == f"Body schema validation failed: 'phone' is a required property, at $\nValue (object): {_cut(body)}"
             kept.add(len(str(error)) <= 1000)
         assert kept == {True, False}
+
+    @pytest.mark.parametrize(("length", "kept"), [(1000, True), (1001, False)], ids=["the-limit", "one-past-it"])
+    def test_jsonschema_s_words_are_kept_up_to_the_limit_to_the_character(self, length, kept):
+        """The documented limit is 1000 characters: jsonschema's words of just
+        that many are printed, of one more are not."""
+        schema = {"required": ["phone"]}
+
+        def violation(pad: int) -> tuple[dict, jsonschema.ValidationError]:
+            body = {"note": "x" * pad}
+            [error] = jsonschema.Draft202012Validator(schema).iter_errors(body)
+            return body, error
+
+        body, error = next((body, error) for body, error in map(violation, range(1200)) if len(str(error)) == length)
+        message = str(_failure({"body": {"schema": schema}}, httpx.Response(200, json=body)))
+        if kept:
+            assert message == f"Body schema validation failed: {error}"
+        else:
+            assert message == f"Body schema validation failed: 'phone' is a required property, at $\nValue (object): {_cut(body)}"
+
+    @pytest.mark.parametrize(("length", "kept"), [(200, True), (201, False)], ids=["a-line", "one-past-it"])
+    def test_jsonschema_s_sentence_is_kept_up_to_a_line_to_the_character(self, length, kept):
+        """In the plugin's words, jsonschema's sentence stays where it is no
+        longer than a failure's line shows of a value, 200 characters."""
+        name = "y" * (length - len("'' is too long"))
+        schema = {"properties": {"name": {"maxLength": 5, "description": "A short name. " * 80}}}
+        [error] = jsonschema.Draft202012Validator(schema).iter_errors({"name": name})
+        assert len(error.message) == length
+        sentence = error.message if kept else "the value does not satisfy 'maxLength'"
+        message = str(_failure({"body": {"schema": schema}}, httpx.Response(200, json={"name": name})))
+        assert message == f"Body schema validation failed: {sentence}, at $.name\nValue (string): {_cut(name)}"
+
+    def test_nothing_is_copied_where_nothing_is_hidden(self, monkeypatch):
+        """With the message keys off the value shows as it is, and no
+        redacted copy of the body is made to show it."""
+        monkeypatch.setattr(failure_text, "copy_body", lambda *args, **kwargs: pytest.fail("copied"))
+        with pytest.raises(VerificationError) as failure:
+            process_verify(Verify.model_validate({"body": {"schema": {"required": ["phone"]}}}), httpx.Response(200, json={"items": self.ITEMS}), redaction=NO_REDACTION)
+        assert str(failure.value) == f"Body schema validation failed: 'phone' is a required property, at $\nValue (object): {_cut({'items': self.ITEMS})}"
 
     def test_body_too_deep_to_pretty_print(self):
         """Short enough to print, but pretty-printing recurses, and stops
@@ -2508,14 +2634,17 @@ class TestMessageMatches:
         assert message_matches(match, match, {"op": "pong", "id": 1}) == NoMatch("JMESPath 'id' doesn't match: expected gt 1, got 1")
         assert message_matches(match, match, {"op": "ping", "id": 2}) == NoMatch('JMESPath \'op\' doesn\'t match: expected "pong", got "ping"')
 
-    def test_object_form_miss_names_the_first_difference(self):
+    def test_object_form_miss_names_no_first_difference(self):
+        """A miss's reason shows the message as it is, and is searched for
+        what the report hides once it is written (`Redaction.message_text`):
+        where two objects first differ, which a verify step reads from the
+        copy, is not said of it. A place read from the message itself names
+        what stands under a listed key, which that search does not look for."""
         match = {"data": JMESPathMatcher(eq={"id": 1, "tags": ["a"]}), "ids": [1, 2]}
         assert message_matches(match, match, {"data": {"id": 1, "tags": ["b"]}, "ids": [1, 2]}) == NoMatch(
-            'JMESPath \'data\' doesn\'t match: expected eq {"id": 1, "tags": ["a"]}, got {"id": 1, "tags": ["b"]}; first difference at tags[0]: expected "a", got "b"'
+            'JMESPath \'data\' doesn\'t match: expected eq {"id": 1, "tags": ["a"]}, got {"id": 1, "tags": ["b"]}'
         )
-        assert message_matches(match, match, {"data": {"id": 1, "tags": ["a"]}, "ids": [1]}) == NoMatch(
-            "JMESPath 'ids' doesn't match: expected [1, 2], got [1]; first difference at [1]: expected 2, got no such element"
-        )
+        assert message_matches(match, match, {"data": {"id": 1, "tags": ["a"]}, "ids": [1]}) == NoMatch("JMESPath 'ids' doesn't match: expected [1, 2], got [1]")
 
     def test_object_form_evaluation_error_is_no_match(self):
         match = {"length(body)": 1}

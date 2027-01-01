@@ -11,9 +11,10 @@ import jsonschema
 import msgpack
 import pytest
 
-from pytest_httpchain.failure_text import BodyView, Shown, compared, first_difference, jsonschema_words, replacer
+from pytest_httpchain.failure_text import BodyView, Shown, _shown, compared, first_difference, jsonschema_words, replacer
 from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, Redaction
 from pytest_httpchain.redaction import REDACTED as R
+from pytest_httpchain.report_formatter import _msgpack_display
 from tests.unit.helpers import in_less_than
 
 
@@ -781,6 +782,30 @@ def test_jsonschema_words_that_cannot_be_printed(instance):
 
 
 @pytest.mark.parametrize(
+    "timestamp",
+    [
+        pytest.param(msgpack.Timestamp(0, 0), id="epoch"),
+        pytest.param(msgpack.Timestamp(1700000000, 5), id="nanoseconds"),
+        pytest.param(msgpack.Timestamp(1700000000, 120_000_000), id="milliseconds"),
+        pytest.param(msgpack.Timestamp(-1, 999_999_999), id="before-the-epoch"),
+        pytest.param(msgpack.Timestamp(2**40, 0), id="after-the-years-a-date-has"),
+        pytest.param(msgpack.Timestamp(-(2**40), 0), id="before-the-years-a-date-has"),
+        pytest.param(msgpack.Timestamp(2**62, 0), id="more-days-than-a-difference-has"),
+    ],
+)
+def test_timestamp_is_shown_as_the_report_shows_it(timestamp):
+    """A MessagePack timestamp reads the same in a failure's line and in the
+    body the report prints under it: the two are written in two modules."""
+    assert _shown(timestamp) == json.dumps(_msgpack_display(timestamp))
+    assert _shown({"at": [timestamp]}) == json.dumps({"at": [_msgpack_display(timestamp)]})
+
+
+def test_timestamp_shown():
+    assert _shown(msgpack.Timestamp(1700000000, 120_000_000)) == '"2023-11-14T22:13:20.12Z"'
+    assert _shown(msgpack.Timestamp(2**40, 7)) == '"Timestamp(seconds=1099511627776, nanoseconds=7)"'
+
+
+@pytest.mark.parametrize(
     ("expected", "actual", "difference"),
     [
         pytest.param({"a": 1, "b": 2}, {"a": 1, "b": 3}, "b: expected 2, got 3", id="member"),
@@ -799,6 +824,9 @@ def test_jsonschema_words_that_cannot_be_printed(instance):
         pytest.param([1, 2, 3], [1, 9], "[1]: expected 2, got 9", id="differs-before-the-end"),
         # A key JMESPath reads in quotes only.
         pytest.param({"content-type": {"a b": 1, "": 1}}, {"content-type": {"a b": 2, "": 1}}, '"content-type"."a b": expected 1, got 2', id="quoted-keys"),
+        # Written as it is, not as the escapes JSON may write in its place.
+        pytest.param({"naïve key": 1, "größe": 1}, {"naïve key": 1, "größe": 2}, '"größe": expected 1, got 2', id="key-that-is-not-ascii"),
+        pytest.param({"größe": {"naïve key": 1}}, {"größe": {"naïve key": 2}}, '"größe"."naïve key": expected 1, got 2', id="quoted-key-that-is-not-ascii"),
         pytest.param({"a": {"b": 1}}, {"a": [1]}, 'a: expected {"b": 1}, got [1]', id="other-kind"),
         pytest.param({"a": "x" * 300}, {"a": None}, f'a: expected "{"x" * 199}... (302 characters), got null', id="long-value"),
         # A key that is no text has no place in a path: the object it is in does.
@@ -846,7 +874,9 @@ def test_first_difference_compares_what_stands_before_it_once():
         return value
 
     expected, actual = comb(1), comb(2)
-    with in_less_than(10):
+    # Under half a second of processor time for the one walk, over twenty
+    # for one that compares at every level again.
+    with in_less_than(3):
         difference = first_difference(expected, actual, expected, actual)
     assert difference == f"; first difference at {'other.' * 33}ot... (1799 characters): expected 1, got 2"
 

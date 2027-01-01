@@ -330,7 +330,8 @@ JMESPath 'tags' doesn't match: expected ["new"], got ["new", "sale"]; first diff
 
 The place is named however long the two are: a whole body compared as
 `"@": {"eq": {...}}` shows the first 200 characters of each, then
-`; first difference at items[57].price: expected 999, got 58`. Of several
+`; first difference at items[57].price: expected 999, got 58`. A path of more
+than 200 characters is cut as a value is, to its first 200. Of several
 differences, the first is the one that comes first in the expected value, as
 the scenario writes it.
 
@@ -368,7 +369,13 @@ The first difference of two objects or arrays shows what the two values before
 it show: what they hide is hidden there too
 (`first difference at access_token: expected "[REDACTED]", got "[REDACTED]"`),
 and the path stops at a value found that is hidden whole, with nothing inside
-it named.
+it named. Where what was expected is hidden whole, as it is of a whole body
+with a token in it, it reads `"[REDACTED]"` at the place too
+(`first difference at user.name: expected "[REDACTED]", got "ann"`). A key, or
+an element, that only one of the two has is then not named, which would tell a
+key or the length of what is hidden: the place is the object or the array that
+holds it (`first difference at meta: expected "[REDACTED]", got {"page": 1}`),
+and none is named where that is the whole value compared.
 
 The body is parsed once per verify step, by the first check that reads it,
 `jmespath` or `body.schema`; one that is not JSON fails the stage, once for
@@ -885,8 +892,8 @@ A violation is reported in jsonschema's words, with the schema and the value
 that failed, as long as they take no more than 1000 characters, what the
 report shows of a body. Where they take more, or would name or show a value
 the report [hides](../getting-started.md#secrets-in-reports), the message is a
-short one: the rule, the place, and what may be shown of the value there, cut
-short when it is long:
+short one: the rule, the place, and what may be shown of the value there, the
+place and the value cut short when they are long:
 
 ```
 Body schema validation failed: 'access_token' is a required property, at $

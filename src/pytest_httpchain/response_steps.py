@@ -727,7 +727,9 @@ class _StructuredBody:
         return self._value
 
 
-# A view of a body all of which may be shown.
+# A view of a body all of which may be shown: `message_matches`' view of a
+# message, whose line is searched, once it is written, for what the report
+# hides (`Redaction.message_text`).
 _AS_IS = BodyView.of_message(None, NO_REDACTION)
 
 
@@ -757,10 +759,16 @@ def _unequal(expression: str, expected: Any, actual: Any, view: BodyView) -> str
     """What a mismatch says of ``expected`` and of ``actual``, the value
     ``expression`` found, which is not equal to it: the two as ``view`` lets
     them show, then where two objects or arrays first differ
-    (`first_difference`)."""
+    (`first_difference`).
+
+    No place for `_AS_IS`, which shows a message as it is: the place would be
+    a path into that, at any depth, naming the keys of an object under a
+    listed key, and true or false there, where the search that line goes
+    through looks for strings, bytes and numbers."""
     found = view.found(expression, actual)
     wanted = view.expected(expression, expected, actual, found)
-    return f"{_shown(wanted)}, got {_shown(found.value)}{first_difference(expected, actual, wanted, found.value)}"
+    place = "" if view is _AS_IS else first_difference(expected, actual, wanted, found.value)
+    return f"{_shown(wanted)}, got {_shown(found.value)}{place}"
 
 
 # JMESPath's names for its types, which its type error gives for an argument
@@ -782,6 +790,8 @@ _A_TYPE = {
     "binary": "binary",
     "array": "an array",
     "object": "an object",
+    "timestamp": "a timestamp",
+    "extension": "an extension value",
     "expref": "an expression reference",
 }
 

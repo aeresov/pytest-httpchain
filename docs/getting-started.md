@@ -184,7 +184,7 @@ A name that is too vague to guess is not hidden: `key`, `code`, `pin`, `tokens`,
 -   a token in a URL's path, in free text, or in a URL that any other header holds, such as `Link` or `X-Callback-Url`: add that header to `httpchain_redact_headers`, beside the default names;
 -   in a failure message: a failed `contains` or `matches` operand that is not a JWT; an expected value whose expression names no secret (`Parameter.Value`) or found a harmless string (`access_token || error`), unless it quotes what the body hides; a secret written in the expression itself; a save pattern or a template error that quotes a saved token;
 -   in an exception from a user function: a secret of fewer than 12 characters that is not in quotes or brackets, or of fewer than 4 that a sentence quotes, a cookie's value of fewer than 12 in quotes or not, a URL's token without the rest of the URL, the ends of a long one pytest shortened with `...`, and one cut off at the end of `response.text[:200]`;
--   in the reason a connection's message did not match its `expect`: a secret number of fewer than four digits, and what the expression makes of a secret (`join('-', [token, op])`, `to_string(@)`);
+-   in the reason a connection's message did not match its `expect`: a secret number of fewer than four digits, `true` or `false` under a secret name, the keys of an object and the length of a list under one, and what the expression makes of a secret (`join('-', [token, op])`, `to_string(@)`);
 -   an exception from a connection adapter or from a function called in a template, and an adapter's `debug_info()`;
 -   in a HAR file, a MessagePack body whose map keys are not text;
 -   a parametrized value, which becomes part of the test's name;

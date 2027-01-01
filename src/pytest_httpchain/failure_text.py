@@ -23,11 +23,13 @@ import json
 import re
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any, NamedTuple, Self
 
 import httpx
 import jmespath
 import jsonschema
+import msgpack
 
 from pytest_httpchain.body_redaction import (
     BodyCopy,
@@ -445,10 +447,11 @@ class BodyView:
 
     def schema_violation(self, error: jsonschema.ValidationError, fits: bool) -> str | None:
         """How the body fails its schema, in the plugin's words: the rule, the
-        place, and what may be shown of the value there. None where
-        jsonschema's own may be printed, which quote the value and the schema:
-        where they are short enough for it (``fits``, `jsonschema_words`) and
-        neither of them, nor the place, says anything of a secret.
+        place, and what may be shown of the value there, the two cut as a
+        failure's line cuts a value (`_SHOWN_MAX`). None where jsonschema's
+        own may be printed, which quote the value and the schema: where they
+        are short enough for it (``fits``, `jsonschema_words`) and neither of
+        them, nor the place, says anything of a secret.
 
         jsonschema's sentence is kept where it is no longer than a failure's
         line (`_SHOWN_MAX`): any sentence where nothing says a secret, else
@@ -481,7 +484,8 @@ class BodyView:
         if about_a_name:
             real, shown = error.instance, Shown(error.instance, False)
         value = REDACTED if shown.hidden and shown.value == REDACTED else _shown(shown.value)
-        return f"{sentence}, at {error.json_path}\nValue ({json_type(real)}): {value}"
+        # The place is as long as the keys that lead to it: cut as a value is.
+        return f"{sentence}, at {cut(error.json_path, _SHOWN_MAX)}\nValue ({json_type(real)}): {value}"
 
     def exception_text(self, text: str) -> str:
         """The text of an exception a user function raised over the body, or
@@ -745,10 +749,12 @@ def json_type(value: Any) -> str:
     """The JSON type of a value as a message names it: an int and a float are
     both a number here, whichever the ``type`` matcher's ``integer`` takes.
 
-    Only JSON gets here, the body as parsed and operands validated as JSON, and
-    one thing jmespath hands back that is not: an expression reference
-    (``&name``), from ``not_null(&a)`` or ``to_array(&a)``. That is an
-    ``expref``, as JMESPath names its type (`_evaluation_error`)."""
+    Only JSON gets here, the body as parsed and operands validated as JSON,
+    with what a MessagePack body holds besides (bytes, a ``timestamp``, an
+    application's ``extension`` value), and one thing jmespath hands back
+    that is neither: an expression reference (``&name``), from
+    ``not_null(&a)`` or ``to_array(&a)``. That is an ``expref``, as JMESPath
+    names its type (`_evaluation_error`)."""
     match value:
         case None:
             return "null"
@@ -764,6 +770,10 @@ def json_type(value: Any) -> str:
             return "array"
         case dict():
             return "object"
+        case msgpack.Timestamp():
+            return "timestamp"
+        case msgpack.ExtType():
+            return "extension"
         case _:
             return "expref"
 
@@ -805,10 +815,15 @@ def _shown(value: Any) -> str:
     forms `Redaction.message_text` finds a listed key's value in.
 
     JSON gets here, the body as parsed and operands validated as JSON, with
-    two exceptions. A template can render an int past Python's digit limit
-    (``10 ** 5000``), which no conversion to text takes. And jmespath hands
-    back an expression reference (``&name``) as it is, from ``not_null(&a)``
-    or ``to_array(&a)``, or names one in a type error (``length(&a)``).
+    three exceptions. A template can render an int past Python's digit limit
+    (``10 ** 5000``), which no conversion to text takes. jmespath hands back
+    an expression reference (``&name``) as it is, from ``not_null(&a)`` or
+    ``to_array(&a)``, or names one in a type error (``length(&a)``). And a
+    MessagePack body holds what JSON has no form for: a timestamp, written
+    as the report writes it (`_timestamp`); an application's extension
+    value, a tuple of its code and its bytes, which JSON writes as an array;
+    and a map keyed by binary, which no JSON writes, and the report shows no
+    such body either.
     """
     if issubclass(type(value), bytes):
         size = bytes.__len__(value)
@@ -818,15 +833,41 @@ def _shown(value: Any) -> str:
         text = json.dumps(value, ensure_ascii=False, default=_shown_non_json)
     except ValueError:
         return f"(a {json_type(value)} too long to show)"
-    except TypeError:
+    except _NoForm:
         return "(not JSON: holds a JMESPath expression reference)"
+    except TypeError:
+        # json's own, for a key that is no text: a MessagePack map's bytes.
+        return "(not JSON: holds a map key that is not text)"
     return cut(text, _SHOWN_MAX)
+
+
+class _NoForm(TypeError):
+    """A value `_shown` has no form for: an expression reference."""
 
 
 def _shown_non_json(value: Any) -> str:
     if issubclass(type(value), bytes):
         return _shown(value)
-    raise TypeError(f"Cannot show {type(value).__name__} as JSON")
+    if issubclass(type(value), msgpack.Timestamp):
+        return _timestamp(value)
+    raise _NoForm(f"Cannot show {type(value).__name__} as JSON")
+
+
+# What a MessagePack timestamp counts its seconds from, in UTC.
+_EPOCH = datetime(1970, 1, 1)
+
+
+def _timestamp(value: msgpack.Timestamp) -> str:
+    """A MessagePack timestamp as the report shows one
+    (`report_formatter._msgpack_display`): ISO 8601 text, in UTC and to the
+    nanosecond it holds, or its repr where it is outside the years a date
+    has."""
+    try:
+        moment = _EPOCH + timedelta(seconds=value.seconds)
+    except OverflowError:
+        return repr(value)
+    fraction = f".{value.nanoseconds:09d}".rstrip("0") if value.nanoseconds else ""
+    return f"{moment.isoformat()}{fraction}Z"
 
 
 # A key JMESPath reads without quotes.

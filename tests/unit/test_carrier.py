@@ -5276,28 +5276,32 @@ class TestConnectionStages:
             else:
                 assert "s3cret-VALUE" in text
 
-    @pytest.mark.parametrize("redaction", [DEFAULT_REDACTION, NO_REDACTION], ids=["default", "disabled"])
-    def test_miss_redacts_what_the_first_difference_quotes(self, redaction):
-        """A miss says where two objects first differ, past where it cuts
-        them: what it quotes there is searched as the rest of the line is."""
-        match = Verify.model_validate({"jmespath": {"user": {"eq": {"note": "x" * 250, "token": "{{ secret }}", "otp": "{{ otp }}"}}}}).jmespath
-        rendered = rendering_module.rendered_match(match, {"secret": "s3cret-VALUE", "otp": 4711}, redaction)
-        listed = rendering_module.listed_expectations(rendered, redaction)
-
-        def miss(token: str, otp: int) -> str:
-            found = carrier_module._message_miss(match, rendered, redaction, listed, {"user": {"note": "x" * 250, "token": token, "otp": otp}})
-            assert found is not None
-            return found.reason
-
-        hidden = bool(redaction.message_keys)
-        reason = miss("0ther-VALUE", 4711)
-        assert reason.endswith(
-            '; first difference at token: expected "[REDACTED]", got "[REDACTED]"' if hidden else '; first difference at token: expected "s3cret-VALUE", got "0ther-VALUE"'
-        )
-        assert ("VALUE" in reason) is not hidden
-        reason = miss("s3cret-VALUE", 1234)
-        assert reason.endswith("; first difference at otp: expected [REDACTED], got [REDACTED]" if hidden else "; first difference at otp: expected 4711, got 1234")
-        assert ("4711" in reason or "1234" in reason) is not hidden
+    @pytest.mark.parametrize(
+        ("expected", "message"),
+        [
+            # Past where the line cuts the two: the keys of an object under a
+            # listed key, and true or false there, which no search looks for.
+            pytest.param(
+                {"note": "x" * 250, "credentials": {"user": "ann"}},
+                {"note": "x" * 250, "credentials": {"user": "ann", "CANARY": 1}},
+                id="key-in-a-hidden-object",
+            ),
+            pytest.param({"note": "x" * 250, "credentials": {"is_CANARY": True}}, {"note": "x" * 250, "credentials": {"is_CANARY": False}}, id="boolean-in-a-hidden-object"),
+            pytest.param({"note": "x" * 250, "credentials": {"CANARY": [1, 2]}}, {"note": "x" * 250, "credentials": {"CANARY": [1]}}, id="length-in-a-hidden-object"),
+        ],
+    )
+    def test_miss_names_no_place_in_what_the_report_hides(self, expected, message):
+        """A miss's reason is searched once written, for the strings, bytes
+        and numbers the report hides. Where two objects first differ is a
+        path into the message, as it is: it would name what stands under a
+        listed key, which the Connection Exchange section shows as
+        ``[REDACTED]`` right under the reason. The reason says no place."""
+        match = Verify.model_validate({"jmespath": {"@": {"eq": expected}}}).jmespath
+        rendered = rendering_module.rendered_match(match, {}, DEFAULT_REDACTION)
+        found = carrier_module._message_miss(match, rendered, DEFAULT_REDACTION, rendering_module.listed_expectations(rendered, DEFAULT_REDACTION), message)
+        assert found is not None
+        assert "CANARY" not in found.reason
+        assert "first difference" not in found.reason
 
     def test_reserved_name_saved_dynamically_is_warned_of(self):
         from tests.unit import connections_test_helpers as helpers
