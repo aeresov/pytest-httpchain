@@ -11,6 +11,7 @@ itself never registers it.
 
 import functools
 import logging
+import os
 import sys
 import traceback
 import types
@@ -150,6 +151,27 @@ def _reject_ids_splitting_loadscope(items: list[pytest.Item]) -> None:
     )
 
 
+def _place_in_scenario_file(item: pytest.Item) -> None:
+    """Have ``item`` report its scenario file as where it is.
+
+    pytest asks an item where it is (``reportinfo``) for ``item.location``:
+    the file a ``-vv`` line adds after ``<-``, a JUnit testcase's ``file`` and
+    ``line``, where a skip mark skipped the test. A Python test is where its
+    function is, which for every stage is the one `factory` makes each stage
+    method of. A stage is in its scenario file, on no line of it, as the
+    loader keeps no positions: 0, which pytest's own example of a non-Python
+    test reports. The name, which heads a failure, stays the one pytest made.
+
+    Set on the item, as pytest makes a class's items itself, of its own class.
+    """
+    python_reportinfo = item.reportinfo
+
+    def reportinfo() -> tuple[os.PathLike[str] | str, int | None, str]:
+        return item.path, 0, python_reportinfo()[2]
+
+    item.reportinfo = reportinfo
+
+
 class JsonClass(pytest.Class):
     """Collector for a scenario's generated test class.
 
@@ -160,12 +182,16 @@ class JsonClass(pytest.Class):
     it. So the fixtures that split the scenario into chains are recorded here,
     for `regroup_carrier_items`, and all its items, for `Selection` to put back
     those a picked stage needs; and every stage's test id is checked here.
+    Each item is given its place here too (`_place_in_scenario_file`), before
+    pytest first asks for it.
     """
 
     @override
     def collect(self) -> Iterable[pytest.Item | pytest.Collector]:
         collected = list(super().collect())
         items = [node for node in collected if isinstance(node, pytest.Item)]
+        for item in items:
+            _place_in_scenario_file(item)
         if _dist_mode(self.config) == "loadscope":
             _reject_ids_splitting_loadscope(items)
         split_by = chain_args(items)
@@ -666,6 +692,28 @@ def _start_at_the_users_function(excinfo: pytest.ExceptionInfo[BaseException]) -
     excinfo.traceback = type(excinfo.traceback)(shown)
 
 
+# Where the plugin's own code is: a skip that pytest reports there, the plugin
+# raised.
+_PLUGIN_DIR = Path(__file__).parent
+
+
+def _skipped_where_the_stage_is(item: pytest.Item, report: pytest.TestReport) -> None:
+    """Report a skip of the plugin's own where the stage is.
+
+    pytest reports a skip at the line that raised it, and ``-rs`` folds the
+    skipped tests by that: for a stage the plugin skips (a stopped chain, a
+    ``skip_if``), a line of `carrier`, the same for every scenario. It is the
+    stage that is skipped, so the report says where that is, as pytest has it
+    for a test its skip mark skipped: the line after the item's, which counts
+    from 0. A skip that user code raised stays on the line that called
+    ``pytest.skip()``.
+    """
+    skip = report.longrepr
+    if report.skipped and isinstance(skip, tuple) and Path(skip[0]).is_relative_to(_PLUGIN_DIR):
+        path, line = item.reportinfo()[:2]
+        report.longrepr = (os.fspath(path), (line or 0) + 1, skip[2])
+
+
 def abort_reported(config: pytest.Config, report: pytest.TestReport) -> None:
     """Abort a chain for a failure only the logged report tells of.
 
@@ -737,6 +785,9 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[Any]) -> 
                 report.sections.append(("HAR File", str(har_path)))
             except Exception as e:
                 logger.warning("Failed to write HAR file for %s: %s", item.nodeid, e)
+
+    if cls is not None:
+        _skipped_where_the_stage_is(item, report)
 
     # The report, not the stage body, is the source of truth. Fixture setup and
     # teardown can fail without execute_stage running, and strict XPASS plus

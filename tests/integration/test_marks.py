@@ -1,6 +1,8 @@
+from xml.etree import ElementTree
+
 import pytest
 
-from tests.integration.helpers import HAR_ARGS, named, stage
+from tests.integration.helpers import HAR_ARGS, named, stage, write_scenario
 
 
 @pytest.mark.parametrize(
@@ -59,6 +61,19 @@ def test_skip_if_reports_its_template_and_records_nothing(run_scenario, har_dir)
 def test_skip_if_after_an_abort_says_which_gate_skipped(run_scenario):
     result = run_scenario("marks/test_skip_if_after_abort.http.json", args=("-rs",))
     result.stdout.fnmatch_lines(["SKIPPED [[]1[]] *: Flow aborted: the earlier stage 'create' failed", "SKIPPED [[]1[]] *: skip_if: {{ not exists('resource_id') }}"])
+
+
+def test_skips_are_reported_in_their_scenario_file(pytester, run_scenario):
+    """``-rs`` folds the skipped tests by where each was skipped and why, and
+    a JUnit report says the same of each: the stages a failure stopped are
+    skipped in their scenario, not all on one line of the plugin's own code."""
+    broken = {"stages": [stage("fails", "/bad"), stage("second"), stage("third")]}
+    other = write_scenario(pytester.path, broken, "test_other.http.json")
+    result = run_scenario(broken, args=("-rs", "--junitxml=report.xml"))
+    result.assert_outcomes(failed=2, skipped=4)
+    result.stdout.fnmatch_lines(["SKIPPED [[]2[]] test_inline.http.json:1: Flow aborted", "SKIPPED [[]2[]] test_other.http.json:1: Flow aborted"])
+    skipped = [skip.text for skip in ElementTree.parse(pytester.path / "report.xml").iter("skipped")]
+    assert skipped == [f"{path}:1: Flow aborted" for path in (other.with_name("test_inline.http.json"), other) for _ in range(2)]
 
 
 def test_always_run_template_error(run_scenario):

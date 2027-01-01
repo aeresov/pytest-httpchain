@@ -3,6 +3,7 @@ import logging
 import re
 import weakref
 from importlib import metadata
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -10,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
+import pytest_httpchain.carrier as carrier_module
 from pytest_httpchain.carrier import Carrier, GivenParameter
 from pytest_httpchain.models import Scenario
 from pytest_httpchain.parallel_stats import ParallelStats, parallel_stats
@@ -51,6 +53,25 @@ def test_dist_mode_is_the_one_xdist_distributes_by(pytester, args, mode):
     """``--tx`` is what ``-n`` becomes once pytest's main has run, which
     `parseconfigure` stops short of."""
     assert _dist_mode(pytester.parseconfigure(*args)) == mode
+
+
+def test_a_stage_reports_its_scenario_file_as_where_it_is(pytester):
+    """pytest asks an item where it is (``reportinfo``), for what ends a
+    ``-vv`` line, a JUnit testcase's ``file`` and ``line``, and where a skip
+    mark skipped it. A stage is in its scenario file, on no line of it that is
+    known (0, as pytest's own example of a test that is no Python has it),
+    not in the plugin's one function that every stage is a call of. The name
+    that heads its failure stays pytest's."""
+    stages = [
+        {"name": "login", "request": {"url": "https://x.test/login"}, "response": [{"verify": {"status": 200}}]},
+        {"name": "read", "parametrize": [{"individual": {"n": [1, 2]}}], "request": {"url": "https://x.test/{{ n }}"}, "response": [{"verify": {"status": 200}}]},
+    ]
+    path = pytester.path / "test_orders.http.json"
+    path.write_text(json.dumps({"stages": stages}))
+    items, _ = pytester.inline_genitems()
+    names = ["orders.test 0 - login", "orders.test 1 - read[1]", "orders.test 1 - read[2]"]
+    assert [item.reportinfo() for item in items] == [(path, 0, name) for name in names]
+    assert [item.location for item in items] == [("test_orders.http.json", 0, name) for name in names]
 
 
 class TestFixtureScopes:
@@ -546,6 +567,42 @@ class TestReportSectionsBuiltOnlyWhenShown:
 
         assert [title for title, _ in sections] == ["HTTP Request", "HTTP Request (curl)", "HTTP Response"]
         assert [record.getMessage().split(": ", 1)[0] for record in caplog.records] == ["Failed to write HAR file for t::s"]
+
+
+class TestSkipIsReportedWhereTheStageIs:
+    """pytest reports a skip at the line that raised it, which ``-rs`` folds
+    the skipped tests by: for a stage the plugin skips, a line of the plugin,
+    the same for every scenario. It is the stage that is skipped, so the
+    report says where that is, as pytest says of a test its skip mark skipped."""
+
+    SCENARIO = Path("/project/tests/test_orders.http.json")
+
+    @classmethod
+    def _reported(cls, pytester, longrepr: Any) -> Any:
+        """What the report hook leaves as the ``longrepr`` of a skipped
+        stage's report."""
+        config = pytester.parseconfigure()
+        _start_scenario_hooks(config)
+        report = pytest.TestReport("t::s", ("t", 0, "s"), {}, "skipped", longrepr, "call")
+        item = MagicMock(config=config, nodeid="t::s", reportinfo=lambda: (cls.SCENARIO, 0, "orders.test 1 - create"))
+        # `cls` is reserved by Mock's own constructor, so it is set afterwards.
+        item.cls = type("_Scenario", (Carrier,), {})
+        hook = pytest_runtest_makereport(item, MagicMock(when="call"))
+        hook.send(None)
+        with pytest.raises(StopIteration):
+            hook.send(report)
+        return report.longrepr
+
+    def test_a_skip_the_plugin_raised(self, pytester):
+        """On the line after the item's, which counts from 0, as pytest has
+        it for a skip mark."""
+        assert self._reported(pytester, (carrier_module.__file__, 1098, "Skipped: Flow aborted")) == (str(self.SCENARIO), 1, "Skipped: Flow aborted")
+
+    def test_a_skip_user_code_raised_stays_on_its_line(self, pytester):
+        """``pytest.skip()`` in a user function: the line that called it says
+        more than the stage does."""
+        raised = ("/project/tests/helpers.py", 12, "Skipped: no sandbox")
+        assert self._reported(pytester, raised) == raised
 
 
 def test_no_dependency_is_taken_for_a_user_function():

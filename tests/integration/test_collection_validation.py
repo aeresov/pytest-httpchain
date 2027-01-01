@@ -4,8 +4,11 @@ so a plain `pytest` run (even `--collect-only`) is the canonical validation gate
 """
 
 import json
+from xml.etree import ElementTree
 
 import pytest
+
+from tests.integration.helpers import stage
 
 
 def _write(pytester, name: str, data: dict) -> None:
@@ -241,3 +244,15 @@ def test_stages_collected_under_narrowed_python_functions(pytester, run_scenario
 
     result.stdout.fnmatch_lines(["*test_save_jmespath*"])
     assert "no tests ran" not in result.stdout.str()
+
+
+def test_a_stage_is_located_in_its_scenario_file(pytester, run_scenario):
+    """Where pytest says a test is: after ``<-`` on a ``-vv`` line, when that
+    is not the file its node id names, and in a JUnit testcase's ``file`` and
+    ``line`` (``junit_family=xunit1``). A stage is in its scenario file, on no
+    line of it that is known, not in the plugin's source."""
+    result = run_scenario({"stages": [stage("a"), stage("b")]}, args=("-vv", "--junitxml=report.xml", "-o", "junit_family=xunit1"))
+    result.assert_outcomes(passed=2)
+    result.stdout.fnmatch_lines(["test_inline.http.json::inline::test 0 - a PASSED*", "test_inline.http.json::inline::test 1 - b PASSED*"])
+    testcases = ElementTree.parse(pytester.path / "report.xml").iter("testcase")
+    assert [(case.get("name"), case.get("file"), case.get("line")) for case in testcases] == [(name, "test_inline.http.json", "0") for name in ("test 0 - a", "test 1 - b")]
