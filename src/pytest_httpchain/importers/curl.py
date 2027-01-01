@@ -1084,6 +1084,10 @@ def _arguments_requests(arguments: list[str], data_dir: Path | None, stdin: Stdi
     return requests, warnings
 
 
+# What `urlsplit` reads a URL without, anywhere in it.
+_URL_DROPS = re.compile(r"[\t\r\n]")
+
+
 def _requests(options: _Options, warnings: list[str], data_dir: Path | None, source: _Input) -> list[RecordedRequest]:
     if not options.urls:
         raise ImportSourceError("The curl command has no URL")
@@ -1144,6 +1148,10 @@ def _requests(options: _Options, warnings: list[str], data_dir: Path | None, sou
     urls = [url for word in options.urls for url in ([word] if options.globoff else _globbed(word, warnings))]
     requests = []
     for written in urls:
+        if written == "^":
+            # cmd.exe's line continuation, a word in any other shell: curl
+            # refuses it, and no URL a scenario takes is made of it.
+            raise ImportSourceError(f"The curl command's URL {written!r} is no URL")
         # curl's default scheme.
         schemeless = "://" not in written
         url = f"http://{written}" if schemeless else written
@@ -1159,8 +1167,10 @@ def _requests(options: _Options, warnings: list[str], data_dir: Path | None, sou
             # option curl does not have, a command's word.
             warnings.append(f"Imported {written!r} as the URL {url!r}, as curl reads a word that is no option: if it is no URL, remove it")
         if at and options.schemes:
-            # The URL's credentials, which curl sends as it does -u's.
-            url = url.replace(f"//{userinfo}@", "//", 1)
+            # The URL's credentials, which curl sends as it does -u's. They
+            # are in the URL as `urlsplit` read them once it is without the
+            # tabs and line breaks `urlsplit` drops, wherever those are.
+            url = _URL_DROPS.sub("", url).replace(f"//{userinfo}@", "//", 1)
             left_out = left_out or "the URL's credentials"
         # curl sends no fragment, and adds -G data and --url-query to the query.
         url = url.partition("#")[0]
@@ -1191,14 +1201,21 @@ def _requests(options: _Options, warnings: list[str], data_dir: Path | None, sou
 
 
 # What a browser's developer tools copy a request as beside a curl command
-# for a POSIX shell, each with what shows it in the text: a line starting
-# with PowerShell's command, the call the text starts with, and cmd.exe's ^
-# ending a line (its continuation) or before a word's quote (its escape).
-# None is read (see `_refusal`).
+# for a POSIX shell, each with what shows it in the text. PowerShell: a line
+# starting with its command, or with the alias iwr a command written by hand
+# has, and its ` continuing a line before a line of options, as around a
+# curl.exe (a POSIX shell's ` ending a line closes a command's text, or
+# opens one for the command on the next). fetch(): the call the text starts
+# with, awaited or its answer given a name. cmd.exe: its ^ ending a line
+# (its continuation) or before a word's quote (its escape). None is read
+# (see `_refusal`).
 _CMD_COPY = """a curl command for Windows' cmd.exe (a browser's "Copy as cURL (cmd)")"""
 _OTHER_COPIES: list[tuple[str, re.Pattern[str]]] = [
-    ("""a PowerShell command (a browser's "Copy as PowerShell")""", re.compile(r"^[ \t]*Invoke-(?:WebRequest|RestMethod)\b", re.MULTILINE | re.IGNORECASE)),
-    ("""a JavaScript fetch() call (a browser's "Copy as fetch")""", re.compile(r"\A\s*(?:await\s+)?fetch\(")),
+    (
+        """a PowerShell command (a browser's "Copy as PowerShell")""",
+        re.compile(r"^[ \t]*(?:Invoke-(?:WebRequest|RestMethod)|iwr)\b|[ \t]`[ \t]*\r?\n[ \t]*-", re.MULTILINE | re.IGNORECASE),
+    ),
+    ("""a JavaScript fetch() call (a browser's "Copy as fetch")""", re.compile(r"\A\s*(?:(?:const|let|var)\s+[\w$]+\s*=\s*)?(?:await\s+)?fetch\(")),
     (_CMD_COPY, re.compile(r'(?:^|[ \t])\^(?:"|[ \t]*\r?$)', re.MULTILINE)),
 ]
 
@@ -1208,8 +1225,10 @@ def _refusal(error: ImportSourceError, subject: str, text: str, words: Sequence[
     saying which of `_OTHER_COPIES` its ``text`` looks like, or ``error``
     itself where it looks like none. ``words`` are the command's where a
     shell split it: one that is not cmd.exe takes a cmd copy's quotes and
-    leaves the ``^`` before each, and the one that ended its line, so a
-    word starts with it.
+    leaves the ``^`` before each, so a word has one at both ends, and the
+    one that ended its line, the last word, which the text ends with. A
+    word that only starts with a ``^`` is a value of a command for a POSIX
+    shell, a regular expression say.
 
     The error keeps the reading's own: text for a POSIX shell that is
     refused for its own reason can hold what shows another copy (a ``^"``
@@ -1217,7 +1236,7 @@ def _refusal(error: ImportSourceError, subject: str, text: str, words: Sequence[
     one to read.
     """
     what = next((what for what, shown in _OTHER_COPIES if shown.search(text)), None)
-    if what is None and any(word.startswith("^") for word in words):
+    if what is None and any(len(word) > 1 and word[0] == word[-1] == "^" for word in words):
         what = _CMD_COPY
     if what is None:
         return error

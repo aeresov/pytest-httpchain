@@ -1478,6 +1478,17 @@ def test_import_reports_the_validators_warnings():
             "error: The curl command reads the file 'a\\x00b', which cannot be: no file name holds a NUL character\n",
             id="nul-in-file-name",
         ),
+        # A "Copy as cURL (cmd)" with plain quotes, pasted after the command
+        # in a POSIX shell: its first line arrives, the ^ that ended it a
+        # word. It was imported as the URL http://^ for validation to refuse.
+        pytest.param(
+            ["curl", "https://x.test/a", "^"],
+            """error: The command looks like a curl command for Windows' cmd.exe (a browser's "Copy as cURL (cmd)"), not a curl command for a POSIX shell such as bash, """
+            """which is what the import reads: copy the request as "cURL (bash)" (read as one for a POSIX shell: The curl command's URL '^' is no URL)\n""",
+            id="cmd-copy-words",
+        ),
+        # A command for bash whose data starts with a ^ is no such copy.
+        pytest.param(["curl", "-d", "^ERROR", "ws://x.test/grep"], "error: The curl command's URL 'ws://x.test/grep' is not http or https\n", id="caret-in-bash-words"),
     ],
 )
 def test_import_curl_of_what_is_no_command_exits_one(args, error):

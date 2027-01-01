@@ -203,6 +203,33 @@ def test_split_commands_keeps_each_command_as_written():
         pytest.param("curl https://x.test/a >", "The curl command's redirection '>' has nothing after it", id="redirection-without-file"),
         # A ^ before a quote inside a value makes no cmd.exe command of one.
         pytest.param("""curl -d '{"starts": "^"}'""", "The curl command has no URL", id="caret-in-a-value"),
+        # A ^ alone where curl takes a URL is none, as curl refuses it: it
+        # was imported as the URL http://^, which validation then refused.
+        pytest.param("curl ^ https://x.test/a", "The curl command's URL '^' is no URL", id="caret-for-a-url"),
+        # Nothing of PowerShell's alias iwr: a command whose name only starts
+        # as it does, an iwr that does not start its line.
+        pytest.param("curl https://x.test/a\niwrap -x", "Command 2 is not a curl command: 'iwrap -x'", id="a-name-starting-as-iwr"),
+        pytest.param("curl https://x.test/a\necho iwr -Uri x", "Command 2 is not a curl command: 'echo iwr -Uri x'", id="iwr-as-a-word"),
+        # ... nor of PowerShell's ` continuing a line, in a POSIX shell's
+        # command substitutions: one ending a line, one opened on a line for
+        # the command on the next, one ending a line before an option's.
+        pytest.param(
+            'TOKEN=`get-token`\ncurl -H "Authorization: Bearer $TOKEN" wss://x.test/a', "Command 1 is not a curl command: 'TOKEN=`get-token`'", id="substitution-ending-a-line"
+        ),
+        pytest.param(
+            "curl wss://x.test/a -d `\n  cat body.json\n`",
+            "Command 1 ('curl wss://x.test/a -d `'): The curl command's URL 'wss://x.test/a' is not http or https",
+            id="substitution-over-lines",
+        ),
+        pytest.param(
+            "curl wss://x.test/a -d `date`\n-H 'a: b'",
+            "Command 1 ('curl wss://x.test/a -d `date`'): The curl command's URL 'wss://x.test/a' is not http or https",
+            id="substitution-before-an-option-line",
+        ),
+        # ... nor of a fetch() call that is assigned: one after no declaration,
+        # one that does not start the text.
+        pytest.param("constant = fetch(1)", "The command is not a curl command: 'constant = fetch(1)'", id="fetch-after-no-declaration"),
+        pytest.param("curl https://x.test/a\nconst r = fetch(1)", "Command 2 is not a curl command: 'const r = fetch(1)'", id="fetch-on-a-later-line"),
     ],
 )
 def test_unreadable_commands_fail_cleanly(text, message):
@@ -216,8 +243,11 @@ _FETCH = """a JavaScript fetch() call (a browser's "Copy as fetch")"""
 _OTHER_COPY = (
     '{} looks like {}, not a curl command for a POSIX shell such as bash, which is what the import reads: copy the request as "cURL (bash)" (read as one for a POSIX shell: {})'
 )
-_CMD_LINE_2 = """Command 2 is not a curl command: '-H "accept: application/json" ^'"""
 _CMD_URL = "The curl command's URL '^https://x.test/a^' is not http or https"
+# An older copy's quotes are a POSIX shell's too: what is left of cmd.exe is
+# the ^ that continues a line, a word where curl takes a URL.
+_CMD_CARET = "The curl command's URL '^' is no URL"
+_CMD_LINE_1 = f"""Command 1 ('curl "https://x.test/a" ^'): {_CMD_CARET}"""
 
 
 @pytest.mark.parametrize(
@@ -225,9 +255,11 @@ _CMD_URL = "The curl command's URL '^https://x.test/a^' is not http or https"
     [
         # cmd.exe continues a line with a ^, and a newer browser escapes each
         # quote with one too.
-        pytest.param('curl "https://x.test/a" ^\n  -H "accept: application/json" ^\r\n  --compressed', _CMD, _CMD_LINE_2, id="cmd-continuations"),
+        pytest.param('curl "https://x.test/a" ^\n  -H "accept: application/json" ^\r\n  --compressed', _CMD, _CMD_LINE_1, id="cmd-continuations"),
         # Every line ending as the Windows clipboard holds it.
-        pytest.param('curl "https://x.test/a" ^\r\n  -H "accept: application/json" ^\r\n  --compressed', _CMD, _CMD_LINE_2, id="cmd-crlf-continuations"),
+        pytest.param('curl "https://x.test/a" ^\r\n  -H "accept: application/json" ^\r\n  --compressed', _CMD, _CMD_LINE_1, id="cmd-crlf-continuations"),
+        # The first line alone, which is what a shell passes on of a paste.
+        pytest.param('curl "https://x.test/a" ^', _CMD, _CMD_CARET, id="cmd-first-line"),
         pytest.param(
             'curl ^"https://x.test/a^" ^\n  -H ^"accept: application/json^" ^\n  --data-raw ^"^{^\\^"sku^\\^":1^}^"',
             _CMD,
@@ -255,11 +287,39 @@ _CMD_URL = "The curl command's URL '^https://x.test/a^' is not http or https"
             "The command is not a curl command: 'invoke-restmethod -Uri https://x.test/a -Method Get'",
             id="powershell-rest-method",
         ),
+        # Its alias, as a command written by hand has it.
+        pytest.param(
+            'iwr -Uri "https://x.test/a" `\n  -Headers @{ "accept"="application/json" }',
+            _POWERSHELL,
+            """Command 1 is not a curl command: 'iwr -Uri "https://x.test/a" `'""",
+            id="powershell-alias",
+        ),
+        pytest.param("  IWR https://x.test/a", _POWERSHELL, "The command is not a curl command: 'IWR https://x.test/a'", id="powershell-alias-alone"),
+        # curl itself, as PowerShell runs it: a ` continues a line, here
+        # before a line that starts with an option.
+        pytest.param(
+            'curl.exe "https://x.test/a" `\n  -H "accept: application/json" `\n  --compressed',
+            _POWERSHELL,
+            """Command 2 is not a curl command: '-H "accept: application/json" `'""",
+            id="powershell-curl",
+        ),
+        pytest.param('curl.exe -X POST "https://x.test/a"\t` \r\n-H "a: b"', _POWERSHELL, """Command 2 is not a curl command: '-H "a: b"'""", id="powershell-curl-crlf"),
         pytest.param(
             'fetch("https://x.test/a", {\n  "headers": {\n    "accept": "application/json"\n  },\n  "body": null,\n  "method": "GET"\n});',
             _FETCH,
             """Command 1 is not a curl command: 'fetch("https://x.test/a", {'""",
             id="fetch",
+        ),
+        # The call with its answer given a name, as it is pasted into code.
+        pytest.param(
+            'const r = await fetch("https://x.test/a", {\n  "method": "GET"\n});',
+            _FETCH,
+            """Command 1 is not a curl command: 'const r = await fetch("https://x.test/a", {'""",
+            id="fetch-assigned",
+        ),
+        pytest.param('let x = fetch("https://x.test/a")', _FETCH, """The command is not a curl command: 'let x = fetch("https://x.test/a")'""", id="fetch-assigned-let"),
+        pytest.param(
+            'var $res=await fetch("https://x.test/a")', _FETCH, """The command is not a curl command: 'var $res=await fetch("https://x.test/a")'""", id="fetch-assigned-var"
         ),
         pytest.param(
             'await fetch("https://x.test/a", {\n    "credentials": "include",\n    "method": "GET"\n});',
@@ -307,6 +367,10 @@ def test_another_copy_of_the_request_is_named(text, what, read):
         # the one ending the line is a word.
         pytest.param(["curl", "^https://x.test/a^", "^"], _CMD, _CMD_URL, id="cmd"),
         pytest.param(["curl", "^https://x.test/a^", "-H", "^accept: application/json^"], _CMD, _CMD_URL, id="cmd-one-line"),
+        # An older copy, and Postman's snippet for cmd: the quotes were the
+        # shell's, and the ^ that ended the line is where curl takes a URL.
+        pytest.param(["curl", "https://x.test/a", "^"], _CMD, _CMD_CARET, id="cmd-plain-quotes"),
+        pytest.param(["curl", "--location", "https://x.test/a", "^"], _CMD, _CMD_CARET, id="cmd-postman"),
         pytest.param(
             ["Invoke-WebRequest", "-UseBasicParsing", "-Uri", "https://x.test/a"],
             _POWERSHELL,
@@ -316,6 +380,7 @@ def test_another_copy_of_the_request_is_named(text, what, read):
         pytest.param(
             ["invoke-restmethod", "https://x.test/a"], _POWERSHELL, "The command is not a curl command: 'invoke-restmethod https://x.test/a'", id="powershell-rest-method"
         ),
+        pytest.param(["iwr", "-Uri", "https://x.test/a"], _POWERSHELL, "The command is not a curl command: 'iwr -Uri https://x.test/a'", id="powershell-alias"),
         pytest.param(["fetch(https://x.test/a,", "{"], _FETCH, """The command is not a curl command: "'fetch(https://x.test/a,' '{'\"""", id="fetch"),
     ],
 )
@@ -323,19 +388,52 @@ def test_words_of_another_copy_are_named(words, what, read):
     """Another copy pasted after ``import curl`` in a shell that is not its
     own arrives as words, and is named as the text is. It got the errors
     the naming replaced: a URL ``'^https://x.test/a^'`` that ``is not http
-    or https``, ``The command is not a curl command``."""
+    or https``, ``The command is not a curl command``.
+
+    A cmd copy with plain quotes arrives as its first line and the ``^``
+    that ended it. That read, the ``^`` as the URL ``http://^``, and
+    validation refused the scenario with nothing said of cmd.exe: a ``^``
+    alone is no URL, as curl has it, so the reading refuses it."""
     with pytest.raises(ImportSourceError) as excinfo:
         parse_curl_words(words)
     assert str(excinfo.value) == _OTHER_COPY.format("The command", what, read)
 
 
-def test_words_that_are_no_other_copy():
-    """Words that read are a curl command's, a ``^`` starting one too, and
-    those refused with nothing of another copy keep their error as it is."""
+def test_words_that_read_are_no_other_copy():
+    """Words that read are a curl command's, a ``^`` starting one too."""
     [request], warnings = parse_curl_words(["curl", "-d", "^a", "https://x.test/a"])
     assert (request.body, warnings) == (TextData("^a"), [])
-    with pytest.raises(ImportSourceError, match=r"^The curl command has no URL$"):
-        parse_curl_words(["curl", "-sS"])
+
+
+_NO_URL = "The curl command has no URL"
+
+
+@pytest.mark.parametrize(
+    ("words", "message"),
+    [
+        pytest.param(["curl", "-sS"], _NO_URL, id="no-caret"),
+        # What a cmd copy leaves is a ^ at both ends of a word, or a last
+        # word that is one: a ^ elsewhere is a value's, a regular expression
+        # say, in a command written for bash.
+        pytest.param(["curl", "-d", "^foo$", "ws://x.test/a"], "The curl command's URL 'ws://x.test/a' is not http or https", id="caret-starting-a-value"),
+        pytest.param(["curl", "-d", "^x", "-H"], "The curl option -H needs a value", id="caret-starting-a-value-before-an-option"),
+        pytest.param(["curl", "-d", "a^b"], _NO_URL, id="caret-inside-a-value"),
+        pytest.param(["curl", "-d", "a^"], _NO_URL, id="caret-ending-a-value"),
+        pytest.param(["curl", "-d", "^", "-s"], _NO_URL, id="caret-as-a-value"),
+        pytest.param(["curl", "-H", "X-Pattern: ^", "-d", "a"], _NO_URL, id="caret-ending-a-word-that-is-not-the-last"),
+        # The words are one line: a later one starts no line of PowerShell.
+        pytest.param(["curl", "-d", "Invoke-WebRequest"], _NO_URL, id="powershell-command-as-a-value"),
+        pytest.param(["curl", "-d", "iwr"], _NO_URL, id="powershell-alias-as-a-value"),
+    ],
+)
+def test_words_refused_that_are_no_other_copy(words, message):
+    """Words refused with nothing another shell leaves of another copy keep
+    their error as it is. Any word starting with a ``^`` made a cmd copy of
+    the command: one with a regular expression for its data, refused for its
+    URL, was told to copy the request as "cURL (bash)", its own reason some
+    260 characters into the line."""
+    with pytest.raises(ImportSourceError, match=f"^{re.escape(message)}$"):
+        parse_curl_words(words)
 
 
 @pytest.mark.parametrize(
@@ -782,6 +880,43 @@ def test_credentials_curl_does_not_send_as_basic_are_left_out(command, requests,
     stages = build_scenario(recorded, description="credentials").scenario["stages"]
     ignored, *left_out = warnings
     assert ([stage["request"] for stage in stages], found) == (requests, [f"Ignored the curl options the import does not map: {ignored}", *left_out])
+
+
+_URL_CREDENTIALS = [_NOT_BASIC.format("the URL's credentials", "--ntlm")]
+
+
+@pytest.mark.parametrize(
+    ("url", "imported", "warnings"),
+    [
+        pytest.param("https://alice:pw@x.test/a", "https://x.test/a", _URL_CREDENTIALS, id="credentials"),
+        # The characters a URL parser reads a URL without, wherever they are.
+        pytest.param("https://al\tice:pw@x.test/a", "https://x.test/a", _URL_CREDENTIALS, id="tab-in-the-user"),
+        pytest.param("https://alice:p\r\nw@x.test/a", "https://x.test/a", _URL_CREDENTIALS, id="line-break-in-the-password"),
+        pytest.param("ht\ttps:/\n/alice:pw@x.test/a?next=http://b@c", "https://x.test/a?next=http://b@c", _URL_CREDENTIALS, id="line-break-before-the-host"),
+        pytest.param("alice:pw\t@x.test/a", "http://x.test/a", _URL_CREDENTIALS, id="tab-without-a-scheme"),
+        # The credentials end at the host's last @: one in them is theirs,
+        # and one in the path or the query stays.
+        pytest.param("https://al@ice:p@w@x.test/a", "https://x.test/a", _URL_CREDENTIALS, id="at-in-the-credentials"),
+        pytest.param("https://alice:pw@x.test/a@b//c@d?e=f@g#h@i", "https://x.test/a@b//c@d?e=f@g", _URL_CREDENTIALS, id="at-in-the-path-and-query"),
+        pytest.param("https://alice:pw@[::1]:8443/a@b", "https://[::1]:8443/a@b", _URL_CREDENTIALS, id="ipv6-host"),
+        pytest.param("https://a@x.test/b//a@c?d=//a@e", "https://x.test/b//a@c?d=//a@e", _URL_CREDENTIALS, id="the-same-text-after-the-host"),
+        pytest.param("https://alice:pw@x.test", "https://x.test", _URL_CREDENTIALS, id="no-path"),
+        # No credentials: nothing is left out, whatever the URL holds.
+        pytest.param("https://x.test/a//b@c?d=e@f", "https://x.test/a//b@c?d=e@f", [], id="none-but-an-at-in-the-path"),
+        pytest.param("https://[::1]/a@b", "https://[::1]/a@b", [], id="none-on-an-ipv6-host"),
+    ],
+)
+def test_url_credentials_left_out_are_out_of_the_url(url, imported, warnings):
+    """The credentials of a URL beside ``--ntlm`` and its like are left out
+    of the URL the scenario is built of, and nothing else of it is. They
+    were looked for as the URL parser read them, without the tabs and line
+    breaks it drops: where the URL held one, they stayed, and the scenario
+    got them as its ``basic`` auth under a warning saying they were left
+    out."""
+    requests, found = parse_curl_words(["curl", "--ntlm", "-g", url])
+    assert ([request.url for request in requests], found) == ([imported], ["Ignored the curl options the import does not map: --ntlm", *warnings])
+    [stage] = build_scenario(requests, description="credentials").scenario["stages"]
+    assert "auth" not in stage["request"]
 
 
 def test_a_word_that_looks_like_no_url_is_named():

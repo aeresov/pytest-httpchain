@@ -86,10 +86,12 @@ jobs:
     # The tests ran against the editable checkout, with every dev dependency
     # importable. What is published is the wheel: installed without them in a
     # fresh environment, every module under src/ must import from it, so one
-    # the build left out, or an import of a package the project does not
-    # declare, stops the release here. A job of its own, on the uploaded
-    # artifact: the build job runs nothing that comes from PyPI, and the
-    # packages imported here never see the dist/ that is uploaded.
+    # the build left out, or an import of a package that neither the project's
+    # dependencies nor theirs bring, stops the release here. (One that only
+    # a dependency declares, as typer does rich, still imports.) A job of its
+    # own, on the uploaded artifact: the build job runs nothing that comes
+    # from PyPI, and the packages imported here never see the dist/ that is
+    # uploaded.
     smoke:
         name: Smoke-test the built wheel
         runs-on: ubuntu-latest
