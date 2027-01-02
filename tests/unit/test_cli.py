@@ -1936,14 +1936,18 @@ def test_a_command_from_a_directory_that_was_deleted(project, tmp_path_factory, 
 )
 def test_a_command_without_a_current_directory_exits_one(project, monkeypatch, args):
     """Rows of the test above, in this process: the system call that reads
-    the current directory fails as it does for one deleted."""
+    the current directory fails as it does for one deleted. Windows makes a
+    path absolute by a call of its own, which reads that directory too, and
+    would find the one this process is really in."""
     scenario = _write(project / "test_a.http.json", OK)
     monkeypatch.chdir(project)
+    absolute = os.path.abspath
 
     def deleted():
         raise FileNotFoundError(2, "No such file or directory")
 
     monkeypatch.setattr(os, "getcwd", deleted)
+    monkeypatch.setattr(os.path, "abspath", lambda path: absolute(path) if os.path.isabs(path) else deleted())
     result = runner.invoke(app, [arg.format(scenario=scenario) for arg in args])
     assert (result.exit_code, result.stdout, result.stderr) == NO_CURRENT_DIRECTORY
 
