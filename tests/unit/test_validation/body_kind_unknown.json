@@ -1,0 +1,13 @@
+{
+    "stages": [
+        {
+            "name": "typo_in_body_kind",
+            "request": {
+                "url": "https://x.test/items",
+                "method": "POST",
+                "body": { "jsn": { "name": "a" } }
+            },
+            "response": [ { "verify": { "status": 201 } } ]
+        }
+    ]
+}

@@ -67,8 +67,22 @@ re-validates a template-form parametrize step's rendered values),
 hide_input=..., rendered=True)` leaves it, rebuilt with
 `validation_error(title, errors, hide_input=...)` only when an error goes,
 hiding the input as the outermost validator does (`hide_input_in_errors`,
-which a rebuilt error does not inherit). `validation_error` also rebuilds the
-relocated verify errors of the carrier's renderer (`rendering._relocated`).
+which a rebuilt error does not inherit). `validation_error` also rebuilds
+every report of a rendered model (`rendering._refused`).
+
+`model_at(model, loc)` (`validation_errors`) — the model an error's location
+leads to, found by walking the model's core schema; None where a union leaves
+several or the location leads to no model. The loader reads an unknown key
+against that model's fields, for the field it misspells.
+
+A JMESPath literal's refusal (`types._invalid_jmespath`) carries the first
+line of jmespath's own parse error where the text is the scenario's own: what
+the parser says and the token it quotes are each cut at 200 characters
+(`types._cut`, the bound `failure_text._SHOWN_MAX` has, kept local since models
+import no plugin module), the column between them kept. An
+expression a template rendered gets the bare `Invalid JMESPath expression`:
+the parser's reason quotes the token it stopped at, which is then a value's
+text.
 
 `parse_schema_file_ref(ref)` — a `verify.body.schema` file reference taken
 apart (`SchemaFileRef`): the file path and, after the first `#`, an RFC 6901
@@ -98,11 +112,27 @@ reason, which keeps pydantic's `input_value` out of its errors.
 
 Only the outermost validator's `hide_input_in_errors` counts, so it sits on
 each one the carrier validates on its own once rendered and that can carry a
-credential: `ClientConfig`, `Request` (a request's auth and headers) and the
-adapter behind `validate_rendered_scenario_auth` (a scenario's `auth`).
+credential: `ClientConfig`, `Request` (a request's auth and headers),
+`ConnectionStep`, the adapter behind `validate_rendered_scenario_auth` (a
+scenario's `auth`), and those whose template as readily renders what the chain
+saved (`_RENDERED_BLOCK`): `SSLConfig`, `ParallelConfigBase`, `RetryConfig`,
+`Verify` and the save members `JMESPathSave`, `RegexSave` and
+`UserFunctionsSave`. `SubstitutionsSave` is not validated again, so it has
+none. Above the report of a save, a verify step, `parallel`, `retry` and `ssl`
+the carrier names each template whose value is refused, as declared
+(`rendering._refused`).
 
 `hide_input_in_errors` keeps out only pydantic's `input_value`, not a
-validator's own message. A whole `auth` written as one template renders a
+validator's own message. Once rendered, `rendering._refused` puts a fixed
+sentence in place of that, unless the validator raised it as `UnquotedRefusal`
+(`types`), which says that it quotes nothing of the value beyond true or false,
+a kind or a count. A new validator needs nothing to be safe: raise
+`UnquotedRefusal` only where the words hold nothing of the value and help once
+rendered. Text a message quotes other than by its repr goes through
+`_printable`: pydantic cannot encode a lone surrogate, and the
+`UnicodeEncodeError` is no validation error.
+
+A whole `auth` written as one template renders a
 token as readily as a function name (`"auth": "{{ token }}"`), and the name's
 validators quote what they refuse, so both auth unions refuse a string that is
 neither a `module:function` name nor a template ahead of their members, in one
@@ -120,6 +150,8 @@ Body types, substitutions, and save types use Pydantic discriminators based on f
 `auth` does too: a string is a user function's `module:function` name, an object is told by its key (`name` for a user function with kwargs, `basic`, `digest` or `bearer` for a built-in), and several keys are resolved as everywhere (the first by name wins, the rest are its extras). `_create_discriminator`'s `extra` tells a `str` by the `module:function` tag, and its `value_to_tag` maps `False` (by identity: not `0`, not `true`) to the `false` tag, which only a request's union (`RequestAuth`) has; a scenario's (`ScenarioAuth`) refuses `false` ahead of it with a message saying where it belongs. A member that is no class (`Literal[False]`) has its tag in `value_to_tag`, or building the discriminator fails as the module imports.
 
 A union told by key writes its members once, as a plain union of tagged models (`_RequestBodyMember`: `Annotated[JsonBody, Tag("json")] | ...`) that the discriminated union is built from: `_create_discriminator` reads from their `Tag` metadata the tag a model instance is told by its class, so no map beside the union repeats the pairs. Unions that share members are built from one plain union, as a discriminated union cannot take another one as a member: `Auth` from `_AuthMember`, `RequestAuth` from `_RequestAuthMember` (`_AuthMember` and `false`), and both multipart-file unions from `_FileMember` (the second adding the list form).
+
+`TOLD_BY_A_KEY` lists the body and parameter models whose union tag is also the name of one of their fields, so that `rendering._declared_at` does not read the tag in an error's location as that field. Within a JSON value pydantic puts the tag `dict` ahead of each object's key; the models with a field that is one (`JsonBody`, `JMESPathMatcher`) are named in `_declared_at`, and a new one is added there. The sweep in `tests/unit/test_rendering.py` (`BLOCKS`) has keys named as tags, which shows a misreading.
 
 A scenario's `auth` is rendered on its own, not as part of `Scenario`, so the carrier re-validates it with `validate_rendered_scenario_auth` against the whole union: declared as one template, it is a `UserFunctionName` until it renders, and may render any member (`"{{ creds }}"` a built-in). A request's is re-validated as part of `Request`, so it gets the union anyway.
 

@@ -19,6 +19,7 @@ a schema file (`read_json_schema_file`) and word a jsonschema error
 
 import collections
 import functools
+import itertools
 import json
 import os
 import re
@@ -821,7 +822,8 @@ def _referencing(dialect: Dialect, max_parent_traversal: int | None) -> Any:
     order, they had the file of a rule-breaking ``$ref`` written after them
     read, which could make a body pass under ``not``; written before them,
     the ``$ref`` failed the stage."""
-    keywords = {keyword: functools.partial(_reference, keyword, dialect, max_parent_traversal) for keyword in _REFERENCE_KEYWORDS if keyword in dialect.VALIDATORS}
+    keywords: dict[str, Any] = {keyword: functools.partial(_reference, keyword, dialect, max_parent_traversal) for keyword in _REFERENCE_KEYWORDS if keyword in dialect.VALIDATORS}
+    keywords[_ADDITIONAL] = functools.partial(_in_the_body_order, dialect.VALIDATORS[_ADDITIONAL])
     validators: dict[str, Any] = {**dialect.VALIDATORS, **keywords}
     extended: Any = jsonschema.validators.create(
         meta_schema=dialect.META_SCHEMA,
@@ -845,6 +847,32 @@ def _referencing(dialect: Dialect, max_parent_traversal: int | None) -> Any:
 
     extended.evolve = evolve
     return extended
+
+
+_ADDITIONAL = "additionalProperties"
+
+
+def _in_the_body_order(additional: Any, validator: Any, value: Any, instance: Any, schema: Any) -> Iterator[Any]:
+    """What jsonschema's ``additionalProperties`` refuses, a member after
+    another in the order the object has them in. jsonschema walks the members
+    the keyword is held to as a set, whose order is another in each process
+    (Python seeds the hash of text anew), and a stage reports the first
+    violation: of several members that failed, each run named another.
+
+    So jsonschema's keyword is asked of one member at a time, each an object
+    of its own: which members it is held to it tells from a name and the
+    schema alone. A member is validated when its turn comes, as under
+    ``properties`` and ``patternProperties``, and none after the one a stage
+    reports. What it costs is a call of the keyword for each member. The
+    calls are chained, not yielded from: this is no generator, which would
+    take one more frame of the stack for each level of a body that the schema
+    recurses into, and a body nested as deep as before would fail.
+
+    Where the keyword is no schema but ``false``, its one violation lists
+    every name, sorted, and it is asked of the whole object as before."""
+    if validator.is_type(value, "object") and validator.is_type(instance, "object"):
+        return itertools.chain.from_iterable(additional(validator, value, {name: instance[name]}, schema) for name in instance)
+    return additional(validator, value, instance, schema)
 
 
 # The dialects in which a `$ref` stands alone, its sibling keywords ignored,
@@ -1249,9 +1277,11 @@ class _LocalFiles:
             raise _Refused(f"names {shown}, which is not a local file path: {e}") from e
         # As a scenario's $include has it: a file that is not there is not
         # found, wherever it would be, and one that is there but outside the
-        # root is refused.
+        # root is refused. By os.path: a name the system refuses to look for
+        # (one too long) is not there, where Path.exists() raises up to
+        # Python 3.13.
         named = _shown(str(path))
-        if not path.exists():
+        if not os.path.exists(path):
             raise _Refused(f"names {named}, which does not exist", missing=True)
         if self._root is not None and not path.resolve().is_relative_to(self._root):
             raise _Refused(f"names {named}, outside the reference root {self._root}: a schema's references must stay within it, as a scenario's $include must")

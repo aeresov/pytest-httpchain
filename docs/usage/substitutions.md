@@ -180,6 +180,66 @@ dict, such as a saved object or a `{...}` literal: compare
 object in it, `{k: user[k] for k in user}` (`dict(user)` too, unless the object
 has a key named `keys`).
 
+### Values per environment
+
+To run the same scenarios against several environments, keep each
+environment's values as an object in one file, and pick the object by an
+environment variable:
+
+**env/profiles.json:**
+```json
+{
+    "dev": {"base_url": "http://localhost:8000", "user": "dev-user"},
+    "staging": {"base_url": "https://staging.example.com", "user": "qa-user"}
+}
+```
+
+**test_profile.http.json:**
+```json
+{
+    "substitutions": [
+        {"vars": {"profiles": {"$include": "env/profiles.json"}}},
+        {"vars": {"cfg": "{{ profiles[env('TARGET', 'dev')] }}"}}
+    ],
+    "client": {"base_url": "{{ cfg.base_url }}"},
+    "stages": [
+        {
+            "name": "profile",
+            "request": {"url": "/users/{{ cfg.user }}"},
+            "response": [{"verify": {"status": 200}}]
+        }
+    ]
+}
+```
+
+`pytest` requests `http://localhost:8000/users/dev-user`, and
+`TARGET=staging pytest` requests `https://staging.example.com/users/qa-user`.
+The first step takes the file in as the `profiles` object, by an
+[`$include`](../advanced/ref-merging.md), and the second reads one profile
+from it by key: [`env('TARGET', 'dev')`](#built-in-functions) is the
+variable's value, or `dev` where it is not set. They are two steps because a
+step cannot read a name it defines itself (`HTTPCHAIN017`). A `TARGET` the
+file has no profile for fails the scenario's initialization, naming the key:
+
+```text
+Failed to initialize scenario: Key error in expression '{{ profiles[env('TARGET', 'dev')] }}': Key 'prod' does not exist in expression 'profiles[env('TARGET', 'dev')]'
+```
+
+A `TARGET` that is set but empty is one of them (`Key '' does not exist`):
+`dev` stands in only for a variable that is not set.
+
+The file's name cannot hold the template instead: a reference is resolved as
+the scenario loads, before any template renders, so
+`"$include": "env/{{ env('TARGET') }}.json"` looks for a file of that name,
+braces and all.
+
+To write this once for a suite, move `substitutions` and `client` to a file of
+their own, as [Shared Login and Base URL](shared-login.md) does: each scenario
+takes it over with `"$merge": "env/shared.json"` beside its `stages`. In
+`env/shared.json` the reference reads `"$include": "profiles.json"`, since a
+path is looked up from the file that holds it. A `substitutions` list of the
+scenario's own is added after the shared steps, so its steps read `cfg` too.
+
 ## Function Substitutions
 
 Bind a name to a Python function so it can be **called** from templates:
@@ -255,8 +315,8 @@ may be found in one run and not in another:
     imports, so a module beside one is found until you delete that file, or make
     the directory a package with an `__init__.py`.
 
-`validate --deep` looks in the current directory too, and does not read
-`pythonpath`. Give it the same directories with
+`validate --deep` reads `pythonpath` as a run does, and looks in the current
+directory too. Without the setting, give it the directories with
 [`--syspath`](../cli.md#validate), else it may pass where `pytest` fails to
 import a module, or the other way round.
 
@@ -477,7 +537,9 @@ defined there.
 
 `timestamp()` and `timestamp_ms()` are numbers, and a header value must be
 text: a header that is the call alone, `"X-Timestamp": "{{ timestamp() }}"`,
-fails the stage ("Input should be a valid string"). Write
+fails the stage (`'request.headers.X-Timestamp' was declared as
+'{{ timestamp() }}' but rendered to int; a header is text: ...`), as any
+header whose template renders a number does. Write
 `"{{ str(timestamp()) }}"`, or put the call inside text
 (`"t={{ timestamp() }}"`), which renders as text. A number is fine as it is in
 `params` and in a JSON body.
@@ -706,7 +768,8 @@ object, even one shaped like a matcher (`{"ne": null}`): a matcher is written
 as an object, never rendered whole.
 
 A required field such as `url`, `timeout` or a built-in auth's credential
-(`request.auth.bearer`, `auth.basic.password`), the `pattern` and `all` of a
+(`request.auth.bearer`, `auth.basic.password`), a header of the request or of
+`client.headers`, the `pattern` and `all` of a
 `save.regex` entry written as an object, and a header matcher whose only
 field rendered to `null`, cannot be switched off, but they fail with the same
 message, naming the field and the template; it just ends at "rendered to None".
@@ -746,7 +809,10 @@ fails the file's collection (see
 [Resolution Phases](../advanced/context-layering.md#resolution-phases)).
 
 The usual causes are a JMESPath save whose path is misspelt, and an environment
-variable that is not set. Where the value may well be missing, say what to
+variable that is not set. For the first, where the template is the saved name
+alone, a second line names the stage that saved it and the expression
+(`user_id is null: stage 'create' saved it from save.jmespath 'data.usr.id', which matched nothing, or a null`).
+Where the value may well be missing, say what to
 write for it: `"/users/{{ user_id or 'me' }}"`, or
 `"https://{{ env('API_HOST', 'localhost') }}/v1"`. `or` also replaces `0`,
 `false` and empty text; where one of those is a real value, write

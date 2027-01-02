@@ -1,5 +1,8 @@
 # Troubleshooting
 
+This page goes by what went wrong. For the ways to see more of a run, what a
+passing stage sent and received among them, see [Debugging a Scenario](debugging.md).
+
 ## Test Files Not Discovered
 
 Ensure your test files follow the naming pattern `test_<name>.<suffix>.json` (or `.jsonc`) where the suffix (`httpchain_suffix` ini option) defaults to `http`.
@@ -13,7 +16,9 @@ Ensure your test files follow the naming pattern `test_<name>.<suffix>.json` (or
 
 `pytest-httpchain validate tests/` searches a directory as pytest collects it,
 so the files it reports are the ones pytest finds, and a directory where it
-finds none fails with `HTTPCHAIN039`, naming the suffix it searched by.
+finds none fails with `HTTPCHAIN039`, naming the suffix it searched by. Given a
+file by name, it checks the file whatever it is called, and adds a `note:` line
+when pytest would not collect it.
 
 **Example valid names:**
 
@@ -111,11 +116,60 @@ a template may hold.
 
 A setting or check — a header matcher field, `verify.status`, a
 `verify.jmespath` matcher operand, `parallel.calls_per_sec`, `request.auth`,
-`ssl.cert`, `url`, ... — was written as a template that rendered to `null`,
+`ssl.cert`, `url`, a request header, ... — was written as a template that rendered to `null`,
 typically `get()` without a default or a JMESPath save of a key the response
 did not have. Fix where the value comes from, or give `get()` a default; where
 a `verify.jmespath` operand was meant to be `null`, write `null`. See
 [Templates that render to `null`](usage/substitutions.md#templates-that-render-to-null).
+
+### "was declared as ... but rendered to a value that is not valid there"
+
+A value of a save or a verify step — a `save.jmespath` expression, a `save.regex`
+pattern, a matcher's pattern or number, `verify.status` — or of a stage's
+`parallel` or `retry`, or of the scenario's `ssl`, was written with a template, and
+what the template rendered is not a value that place takes. The lines under it are
+the validation report:
+
+```text
+'save.jmespath.id' was declared as 'items[?name=={{ name }}].id' but rendered to a value that is not valid there (str):
+1 validation error for JMESPathSave
+jmespath.id.function-after[validate_jmespath_expression(), str]
+  Value error, Invalid JMESPath expression [type=value_error]
+    For further information visit https://errors.pydantic.dev/...
+```
+
+The message names the template as the scenario writes it and the type of what
+it rendered (`str`, `None`, `dict`), not the value: a template often renders what
+an earlier stage saved, a token as readily as an id. Here a name that holds a
+space is put into the expression bare, where JMESPath takes a quoted string:
+`items[?name=='{{ name }}'].id`.
+
+The report does not show the value either. Where a check's own message can quote
+it, the report says so in the message's place:
+
+```text
+'retry.attempts' was declared as '{{ max_polls }}' but rendered to a value that is not valid there (str):
+2 validation errors for RetryConfig
+attempts.constrained-int
+  Input should be a valid integer, unable to parse string as an integer [type=int_parsing]
+    For further information visit https://errors.pydantic.dev/...
+attempts.function-after[validate_template_expression(), str]
+  Not valid (the check's own message is not shown, as it can quote the value) [type=value_error]
+```
+
+To read that message, write a made-up value of the same form in place of the
+template and run `pytest-httpchain validate`, which shows it. Where a template
+rendered an object or a list, the report says what is wrong with it but not where
+in it, since the keys are the value's too.
+
+A check of an object as a whole, such as that a `save.regex` pattern has the `group`
+beside it, fails with the report alone, which says where the object is. So does a
+value of a request, of the scenario's `client` or `auth`, or of a connection's
+`send` or `expect.match`, and its report hides the value in the same way.
+
+A connection's `connect_timeout` or `expect.timeout` fails with one line, such as
+`connection.expect.timeout must be a positive number, got str`. It says the type
+too, and the value only if that is a number or a bool.
 
 ### "Null value in expression ... rendered to None inside text"
 
@@ -124,6 +178,17 @@ to `null`: most often a JMESPath save whose path matched nothing (check its
 spelling against the response), or `env()` of a variable that is not set. If the
 value may well be missing, give the text to write in its place:
 `{{ user_id or 'me' }}`.
+
+Where the template is the saved name alone (`{{ user_id }}`), a second line
+says which stage saved the null, and from which `save.jmespath` expression:
+`user_id is null: stage 'create' saved it from save.jmespath 'data.usr.id', which matched nothing, or a null`.
+That stage passed, and is the one to fix. The line is there for a template in a
+stage's request, `parallel.foreach` values, connection step or response steps,
+in its connection's `params` and in the scenario's `auth`; not for one inside
+`substitutions`, nor among several failures of one verify step.
+
+To have the saving stage fail instead, check the value in a verify step before
+the save: see [JMESPath Extraction](usage/responses.md#jmespath-extraction).
 
 ### Comprehension Limits
 
@@ -240,13 +305,21 @@ curl -X POST 'https://api.example.com/users?access_token=[REDACTED]' \
 -   For a parallel stage, a [retried](advanced/retry.md) stage or a followed redirect, the command is for the request the section's title names (`(failing of 3 parallel iterations)`, `(attempt 3 of 10)`, `(after 1 redirect)`), like the `HTTP Request` section's.
 -   [`pytest-httpchain import curl`](cli.md#import) reads the command back into a scenario sending the same request, to reproduce the failure on its own: paste it, `#` notes included, as one argument or on stdin (`import curl - < command.txt`). Its `[REDACTED]` values become placeholders the scenario reads from environment variables.
 
+### A Failure Shows No Request or Response
+
+A stage that failed before it sent anything, on a template in its request, say,
+has no exchange to show. If the stage did send its request, the run has pytest's
+`--show-capture` set to something other than `all`, often in `addopts`: pass
+`--show-capture=all`. See
+[A Failure Without Its HTTP Sections](debugging.md#a-failure-without-its-http-sections).
+
 ### `[REDACTED]` in a Report
 
 The report hides the values of credentials: headers, URL parameters, and fields of a body or of a connection stage's message whose name is on a list or ends in a word for a secret (`password`, `clientSecret`, `X-Vault-Token`). See [Secrets in reports](getting-started.md#secrets-in-reports) for the rules. A failure message hides them too, so it can read:
 
 -   `JMESPath 'access_token' doesn't match: expected "[REDACTED]", got "[REDACTED]"`, or `expected session=[REDACTED]; Path=/, got session=[REDACTED]; Path=/` for a header: the values differ, both are hidden;
 -   `Body contains '[REDACTED]' (not_contains[1]) while it shouldn't`: an operand found in a hidden part of the body, named by its place in the scenario, counted from 0. For a header, which has few operands, the place is left out;
--   `Body schema validation failed: the value does not satisfy 'type', at $.token`: jsonschema's own message would quote the value;
+-   `Body schema validation failed: the value does not satisfy 'type', at $.token`, with `Value (number): [REDACTED]` under it: jsonschema's own message would quote the value. The same short form is no sign of a hidden value where the line under it shows one: it is also how a violation reads when jsonschema's message would take more than 1000 characters, as it does for a long value (`the value does not satisfy 'maxItems', at $.items`, then `Value (array):` and the first 200 characters of the array). See [JSON Schema validation](usage/responses.md#json-schema-validation);
 -   `Illegal header value b'[REDACTED]'`: a header value the HTTP library refused, usually for a trailing newline in a token read from a file.
 
 If a hidden value is no secret, show that one name with a `!` entry in the list for its place (`httpchain_redact_headers`, `httpchain_redact_query_params`, `httpchain_redact_message_keys` for bodies and messages). The rest stays hidden:
@@ -306,9 +379,12 @@ Or specify a custom CA bundle:
 ### Timeout Errors
 
 The server let more than `timeout` seconds pass without sending anything or taking more of the
-request, or could not be connected to in that time. In a parallel stage with more requests at once
+request, or could not be connected to in that time. The message says which of these waits ran out,
+and the `timeout` it had: `HTTP request timed out waiting for the response (timeout 30 s)`,
+`... sending the request` or `... connecting`. In a parallel stage with more requests at once
 than [`client.max_connections`](usage/scenarios.md#client-configuration), it can also be that no
-connection came free: the message then ends at `timed out:`. Increase the timeout for slow endpoints (or for every stage of a
+connection came free: the message then reads `... waiting for a free connection`, and the limit
+is the scenario's own, not a slow server. Increase the timeout for slow endpoints (or for every stage of a
 scenario, with [`client.timeout`](usage/scenarios.md#client-configuration)):
 
 ```json

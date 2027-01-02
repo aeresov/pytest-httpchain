@@ -77,6 +77,9 @@ def test_duplicate_key_rejected(tmp_path, entry):
     ("content", "match", "cause"),
     [
         pytest.param('{"name": "café"}'.encode("latin-1"), "is not valid UTF-8", UnicodeDecodeError, id="not-utf8"),
+        # What Windows PowerShell's `>` writes: "byte 0xff in position 0" says nothing of it.
+        pytest.param(b"\xff\xfe" + '{"name": "a"}'.encode("utf-16-le"), "is not valid UTF-8: it starts with a UTF-16 byte-order mark", UnicodeDecodeError, id="utf-16-le"),
+        pytest.param(b"\xfe\xff" + '{"name": "a"}'.encode("utf-16-be"), "is not valid UTF-8: it starts with a UTF-16 byte-order mark", UnicodeDecodeError, id="utf-16-be"),
         # Well-formed JSON past CPython's default int-string conversion limit (4300 digits).
         pytest.param(b'{"n": ' + b"1" * 5000 + b"}", "cannot be parsed: Exceeds the limit", ValueError, id="int-too-long"),
     ],

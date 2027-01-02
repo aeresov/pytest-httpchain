@@ -6,11 +6,13 @@ file, and a parallel stage's stats) to test reports, credentials redacted.
 
 `plugin` loads this module in a run that has scenarios (`start`), and
 each ``pytest_*`` function here is called by the hook of that name there: pytest
-itself never registers it.
+itself never registers it. The one hook that is registered from here is
+`_CallPositions`'s.
 """
 
 import functools
 import logging
+import os
 import sys
 import traceback
 import types
@@ -27,8 +29,11 @@ from pytest_httpchain.carrier import Carrier, GivenParameter, ItemStart, StageEn
 from pytest_httpchain.chains import (
     CHAIN_KEY,
     apply_xdist_group_nodeids,
+    call_positions,
     carrier_class,
     chain_args,
+    number_direct_params,
+    param_scopes,
     regroup_carrier_items,
     scenario_nodeid,
     stage_index,
@@ -82,6 +87,7 @@ def _dist_mode(config: pytest.Config) -> str:
     """The pytest-xdist ``--dist`` mode of this run: "no" without xdist, and
     when it distributes nothing, as xdist decides it, by its workers (``tx``,
     which ``-n`` sets): a mode in `addopts` says nothing of a run without ``-n``.
+    Nor does one under ``--collect-only``, for which xdist starts no worker.
 
     Inside a worker the real mode is only visible via workerinput, seeded by
     `pytest_configure_node`.
@@ -89,7 +95,8 @@ def _dist_mode(config: pytest.Config) -> str:
     workerinput = getattr(config, "workerinput", None)
     if workerinput is not None:
         return workerinput.get("httpchain_dist", "no")
-    return config.getoption("dist", default="no") if config.getoption("tx", default=None) else "no"
+    distributes = config.getoption("tx", default=None) and not config.getoption("collectonly", default=False)
+    return config.getoption("dist", default="no") if distributes else "no"
 
 
 # Collection order, recorded before any sorter runs: the regroup tiebreaker.
@@ -147,6 +154,71 @@ def _reject_ids_splitting_loadscope(items: list[pytest.Item]) -> None:
     )
 
 
+def _place_in_scenario_file(item: pytest.Item) -> None:
+    """Have ``item`` report its scenario file as where it is.
+
+    pytest asks an item where it is (``reportinfo``) for ``item.location``:
+    the file a ``-vv`` line adds after ``<-``, a JUnit testcase's ``file`` and
+    ``line``, where a skip mark skipped the test. A Python test is where its
+    function is, which for every stage is the one `factory` makes each stage
+    method of. A stage is in its scenario file, on no line of it, as the
+    loader keeps no positions: 0, which pytest's own example of a non-Python
+    test reports. The name, which heads a failure, stays the one pytest made.
+
+    A warning raised on the item (``item.warn``: pytest's ``record_property``
+    under ``--junitxml``, a fixture's ``request.node.warn``) pytest puts on
+    the line after the item's, taken for a real one, and its warnings summary
+    quotes that line of the file. So it is raised here, in the file as pytest
+    names it and on no line of it, as a scenario's validation warnings are
+    (`collect_scenario`): the first line may be the whole file. Where a
+    filter makes it an error, the report ends on the line that raised it on
+    the item, as it does under pytest's own ``warn``.
+
+    Both set on the item, as pytest makes a class's items itself, of its own
+    class. The scenario's class and its file raise theirs the same
+    (`JsonClass.warn`, `plugin.JsonModule.warn`), by the file's whole path,
+    as pytest names a Python test's class or module.
+    """
+    python_reportinfo, python_warn = item.reportinfo, item.warn
+
+    def reportinfo() -> tuple[os.PathLike[str] | str, int | None, str]:
+        return item.path, 0, python_reportinfo()[2]
+
+    def warn(warning: Warning) -> None:
+        __tracebackhide__ = True
+        if not isinstance(warning, Warning):
+            return python_warn(warning)  # pytest's to refuse, in its words
+        warnings.warn_explicit(warning, category=None, filename=item.location[0], lineno=0)
+
+    item.reportinfo = reportinfo
+    item.warn = warn
+
+
+class _CallPositions:
+    """A plugin that reads where each call of a scenario's stages stands in
+    its ``parametrize`` calls (`chains.call_positions`): once every plugin's
+    ``pytest_generate_tests`` hook has made the calls, and before pytest
+    numbers anew the values given in place of a fixture, which it does as soon
+    as the hooks return.
+
+    `JsonClass` has it registered while pytest makes the scenario's items, and
+    no longer. Registered last, it is the outermost of the wrappers, and reads
+    what a conftest's gives a stage after its own ``yield``. And a Python
+    test's hooks are called without it: a wrapper they are called in is in the
+    traceback of their errors, where ``--tb=native`` shows it, hidden or not.
+    """
+
+    def __init__(self) -> None:
+        self.recorded: list[tuple[object, dict[str, int]]] = []
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_generate_tests(self, metafunc: pytest.Metafunc) -> Generator[None, Any, Any]:
+        __tracebackhide__ = True  # It is no call on the way to another hook's error.
+        result = yield
+        self.recorded += call_positions(metafunc)
+        return result
+
+
 class JsonClass(pytest.Class):
     """Collector for a scenario's generated test class.
 
@@ -157,12 +229,27 @@ class JsonClass(pytest.Class):
     it. So the fixtures that split the scenario into chains are recorded here,
     for `regroup_carrier_items`, and all its items, for `Selection` to put back
     those a picked stage needs; and every stage's test id is checked here.
+    Each item is given its place here too (`_place_in_scenario_file`), before
+    pytest first asks for it, and which parameter set it has, which pytest's
+    own index does not say of a value given in place of a fixture
+    (`number_direct_params`): where its call stood in each ``parametrize``
+    call when the stage's ``pytest_generate_tests`` hooks had run
+    (`_CallPositions`).
     """
 
     @override
     def collect(self) -> Iterable[pytest.Item | pytest.Collector]:
-        collected = list(super().collect())
+        positions = _CallPositions()
+        self.config.pluginmanager.register(positions)
+        try:
+            collected = list(super().collect())
+        finally:
+            self.config.pluginmanager.unregister(positions)
         items = [node for node in collected if isinstance(node, pytest.Item)]
+        for item in items:
+            _place_in_scenario_file(item)
+        number_direct_params(items, positions.recorded)
+        positions.recorded.clear()  # pytest keeps every plugin that was ever registered.
         if _dist_mode(self.config) == "loadscope":
             _reject_ids_splitting_loadscope(items)
         split_by = chain_args(items)
@@ -173,14 +260,27 @@ class JsonClass(pytest.Class):
                 selection.record(items, self.stash[_SCENARIO_DATA], names)
         return collected
 
+    @override
+    def warn(self, warning: Warning) -> None:
+        """Raise a warning on the scenario's class (a class-scoped fixture's
+        ``request.node.warn``) in the scenario file, on no line of it, as
+        its file's node does (`plugin.JsonModule.warn`). pytest raises it
+        where the class is made, which for every scenario is the plugin's
+        `factory`."""
+        __tracebackhide__ = True
+        if not isinstance(warning, Warning):
+            return super().warn(warning)  # pytest's to refuse, in its words
+        warnings.warn_explicit(warning, category=None, filename=str(self.path), lineno=0)
 
-def _reject_chain_splitting_dist_mode(config: pytest.Config, scenario: Scenario) -> None:
+
+def _reject_chain_splitting_dist_mode(config: pytest.Config, scenario: Scenario, path: Path) -> None:
     """Fail collection when pytest-xdist would scatter a stage chain.
 
     Modes that distribute tests individually would break a multi-stage
     chain silently: no in-worker ordering can reunite a scattered chain.
     Class-preserving modes are fine, and single-stage scenarios have no
-    chain to break.
+    chain to break. The message names the scenario's file, ``path``: xdist
+    reports a collection error once for each text, whichever file it is of.
     """
     if len(scenario.stages) <= 1:
         return
@@ -188,7 +288,7 @@ def _reject_chain_splitting_dist_mode(config: pytest.Config, scenario: Scenario)
     if dist_mode in {"load", "each", "worksteal"}:
         raise pytest.Collector.CollectError(
             f"pytest-httpchain scenarios cannot run under pytest-xdist --dist={dist_mode}: "
-            f"a multi-stage scenario's stages must run in order on a single worker. "
+            f"a multi-stage scenario's stages must run in order on a single worker, and {path} has {len(scenario.stages)} stages. "
             f"Use --dist loadscope, loadfile, or loadgroup (scenario classes are grouped automatically), "
             f"or deselect scenario files when running with -n."
         )
@@ -209,12 +309,15 @@ def collect_scenario(module: pytest.Module) -> Iterator[JsonClass]:
     )
     if loaded is not None:
         scenario, test_data = loaded
-        _reject_chain_splitting_dist_mode(module.config, scenario)
+        _reject_chain_splitting_dist_mode(module.config, scenario, module.path)
         diagnostics += check_scenario(scenario, test_data)
 
     for diagnostic in diagnostics:
         if diagnostic.severity == "warning":
-            warnings.warn(ScenarioValidationWarning(f"{module.path}: [{diagnostic.code}] {diagnostic.message}"), stacklevel=2)
+            # Raised in the scenario file, as far as pytest's warnings summary
+            # can tell. On no line of it, as a diagnostic has no position:
+            # pytest then quotes none, where line 1 may be the whole file.
+            warnings.warn_explicit(ScenarioValidationWarning(f"{module.path}: [{diagnostic.code}] {diagnostic.message}"), ScenarioValidationWarning, str(module.path), 0)
     error_diagnostics = [d for d in diagnostics if d.severity == "error"]
     if error_diagnostics:
         detail = "\n".join(f"  - [{d.code}] {d.message}" for d in error_diagnostics)
@@ -466,16 +569,14 @@ def _fixture_scopes(item: pytest.Item) -> dict[str, str]:
     """Each fixture ``item`` requests, by name, with its effective scope:
     a connection's params must read none narrower than the class
     (`Carrier._open_connection`). An indirect parametrize's scope overrides
-    the fixture definition's, as pytest records on the callspec. pytest keeps
-    the definitions on the item's fixture info, which is not public API:
-    without it, no scope is known and nothing is checked."""
+    the fixture definition's, as pytest records on the callspec
+    (`param_scopes`). pytest keeps the definitions on the item's fixture info,
+    which is not public API: without it, no scope is known and nothing is
+    checked."""
     definitions = getattr(getattr(item, "_fixtureinfo", None), "name2fixturedefs", None)
     if not isinstance(definitions, Mapping):
         return {}
-    scopes = {name: str(defs[-1].scope) for name, defs in definitions.items() if defs}
-    if (callspec := getattr(item, "callspec", None)) is not None:
-        scopes.update({name: scope.value for name, scope in callspec._arg2scope.items()})
-    return scopes
+    return {name: str(defs[-1].scope) for name, defs in definitions.items() if defs} | param_scopes(item)
 
 
 def _given_parameters(item: pytest.Item) -> dict[str, GivenParameter]:
@@ -515,21 +616,25 @@ def _sections_will_be_shown(config: pytest.Config, report: pytest.TestReport) ->
 
     Formatting an exchange re-parses and re-serializes its whole body, which on a
     suite of passing stages nobody ever reads: the terminal renders sections from
-    the FAILURES block, and from the PASSES block only under -rP/-rA (XFAILURES
-    needs --xfail-tb). An xdist worker unregisters the terminal reporter and ships
-    its sections to the controller, which does the rendering — so there, yes.
+    the FAILURES block, from the PASSES block only under -rP/-rA, and from the
+    XFAILURES block, which holds the expected failures alone, only under
+    --xfail-tb. An xdist worker unregisters the terminal reporter and ships its
+    sections to the controller, which does the rendering — so there, yes.
     """
-    return report.failed or _passed_sections_shown(config)
+    # As pytest's skipping plugin tells an expected failure: its report is
+    # `skipped`, and has the reason.
+    xfailed = report.skipped and hasattr(report, "wasxfail")
+    return report.failed or _passed_sections_shown(config) or (xfailed and bool(config.option.xfail_tb))
 
 
 def _passed_sections_shown(config: pytest.Config) -> bool:
-    """Whether pytest prints the sections of a report that did not fail (see
+    """Whether pytest prints the sections of a report that passed (see
     `_sections_will_be_shown`): a connection stage that passes then takes its
     full snapshot (`Carrier.snapshot_passed_exchanges`)."""
     terminal_reporter = config.pluginmanager.get_plugin("terminalreporter")
     if terminal_reporter is None:
         return True
-    return terminal_reporter.hasopt("P") or bool(config.option.xfail_tb)
+    return terminal_reporter.hasopt("P")
 
 
 def _earlier_hops(history: list[httpx.Response]) -> str:
@@ -657,6 +762,28 @@ def _start_at_the_users_function(excinfo: pytest.ExceptionInfo[BaseException]) -
     excinfo.traceback = type(excinfo.traceback)(shown)
 
 
+# Where the plugin's own code is: a skip that pytest reports there, the plugin
+# raised.
+_PLUGIN_DIR = Path(__file__).parent
+
+
+def _skipped_where_the_stage_is(item: pytest.Item, report: pytest.TestReport) -> None:
+    """Report a skip of the plugin's own where the stage is.
+
+    pytest reports a skip at the line that raised it, and ``-rs`` folds the
+    skipped tests by that: for a stage the plugin skips (a stopped chain, a
+    ``skip_if``), a line of `carrier`, the same for every scenario. It is the
+    stage that is skipped, so the report says where that is, as pytest has it
+    for a test its skip mark skipped: the line after the item's, which counts
+    from 0. A skip that user code raised stays on the line that called
+    ``pytest.skip()``.
+    """
+    skip = report.longrepr
+    if report.skipped and isinstance(skip, tuple) and Path(skip[0]).is_relative_to(_PLUGIN_DIR):
+        path, line = item.reportinfo()[:2]
+        report.longrepr = (os.fspath(path), (line or 0) + 1, skip[2])
+
+
 def abort_reported(config: pytest.Config, report: pytest.TestReport) -> None:
     """Abort a chain for a failure only the logged report tells of.
 
@@ -728,6 +855,9 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[Any]) -> 
                 report.sections.append(("HAR File", str(har_path)))
             except Exception as e:
                 logger.warning("Failed to write HAR file for %s: %s", item.nodeid, e)
+
+    if cls is not None:
+        _skipped_where_the_stage_is(item, report)
 
     # The report, not the stage body, is the source of truth. Fixture setup and
     # teardown can fail without execute_stage running, and strict XPASS plus

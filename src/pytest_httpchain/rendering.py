@@ -6,7 +6,8 @@ template that rendered away would look like a field never declared: a check
 skipped, a setting not applied, a stage green. `render_declared` is the guard
 every model the carrier renders goes through; `verify_renderer` renders a
 verify step value by value through it, `render_save` a save step, and
-`rendered_match` a connection's ``expect.match``.
+`rendered_match` a connection's ``expect.match``. What does not validate is
+reported without the value a template rendered (`_refused`).
 """
 
 import functools
@@ -16,24 +17,30 @@ from typing import Any, NamedTuple
 import jmespath
 import pytest
 from pydantic import BaseModel, RootModel, ValidationError
+from pydantic_core import ErrorDetails
 
 from pytest_httpchain.errors import SaveError, StageExecutionError, VerificationError
 from pytest_httpchain.models import (
+    TOLD_BY_A_KEY,
+    ClientConfig,
     FileSpec,
+    GraphQL,
     JMESPathMatcher,
     JsonBody,
     MsgpackBody,
     RegexCapture,
+    Request,
     ResponseBody,
+    UnquotedRefusal,
     Verify,
     validate_rendered,
     validate_rendered_expectations,
     validate_rendered_verify,
     validation_error,
 )
-from pytest_httpchain.redaction import DEFAULT_REDACTION, Redaction
+from pytest_httpchain.redaction import Redaction
 from pytest_httpchain.response_steps import RenderFailure, RenderOutcome, VerifyRender
-from pytest_httpchain.templates import TemplatesError, needs_rendering, walk, walker
+from pytest_httpchain.templates import TemplatesError, extract_template_expression, needs_rendering, template_form, walk, walker
 from pytest_httpchain.utils import path_segment
 
 
@@ -91,12 +98,14 @@ class _Vanished(NamedTuple):
     """A declared field a template rendered to None: where it sits, the
     template as written, whether None is an operand there
     (`_none_is_compared`), and what it would have done otherwise
-    (`_none_would`)."""
+    (`_none_would`). A header that rendered to a number instead is one too,
+    ``number`` naming its type (`_headers_not_text`)."""
 
     keys: _Keys
     template: str
     compared: bool = False
     would: str = "disable it"
+    number: str | None = None
 
 
 def _rendered_away(declared: Any, substituted: Any, keys: _Keys = ()) -> Iterator[_Vanished]:
@@ -140,6 +149,26 @@ def _rendered_away(declared: Any, substituted: Any, keys: _Keys = ()) -> Iterato
             # Substitution rewrites a sequence element-wise, so the lengths match.
             for i, (declared_value, substituted_value) in enumerate(zip(declared, substituted, strict=True)):
                 yield from _rendered_away(declared_value, substituted_value, (*keys, i))
+
+
+def _headers_not_text(declared: Any, substituted: Any) -> Iterator[_Vanished]:
+    """Each header of a request or of the client that a template rendered to
+    None or to a number, where a header is text.
+
+    A header is a dict's value, which `_rendered_away` hands on, and
+    validation refuses either in pydantic's words ("Input should be a valid
+    string"), naming neither the template nor what it rendered. A whole-value
+    template keeps its value's type, so the ids, counts and timestamps that
+    headers carry render as numbers. Read once validation has failed, as it
+    does on each of these; a header of any other type keeps pydantic's report.
+    """
+    if not (isinstance(declared, Request | ClientConfig) and isinstance(substituted, dict)):
+        return
+    for name, rendered in substituted.get("headers", {}).items():
+        if rendered is None:
+            yield _Vanished(("headers", name), declared.headers[name])
+        elif isinstance(rendered, int | float) and not isinstance(rendered, bool):
+            yield _Vanished(("headers", name), declared.headers[name], number=type(rendered).__name__)
 
 
 def _rendered_whole_away(declared: Any, rendered: Any, keys: _Keys = ()) -> Iterator[_Vanished]:
@@ -232,7 +261,7 @@ def render_declared[M: BaseModel](
     instead, without the claim that the None would have disabled anything. Which
     errors the Nones account for is settled by putting the declared templates
     back, which validated in those places before: whatever still fails is
-    reported as pydantic has it, under the refusal. Where None is an operand
+    reported under the refusal (`_refused`). Where None is an operand
     (`_none_is_compared`) it validates but disables nothing either: the
     message says how to compare with null instead.
     """
@@ -245,7 +274,13 @@ def render_declared[M: BaseModel](
     # and no template is rendered too: only rendering removes the escape.
     if not needs_rendering(declared):
         return declared
-    return _validate_substituted(declared, walk(declared.model_dump(mode="python", exclude_unset=True), context), where, error, validate)
+    return _validate_substituted(declared, _substituted(declared, context), where, error, validate)
+
+
+def _substituted(declared: BaseModel, context: Mapping[str, Any]) -> Any:
+    """``declared``'s declared fields, dumped, with their templates rendered
+    (`render_declared`): what `_validate_substituted` validates."""
+    return walk(declared.model_dump(mode="python", exclude_unset=True), context)
 
 
 def _validate_substituted[M: BaseModel](
@@ -259,20 +294,25 @@ def _validate_substituted[M: BaseModel](
     """`render_declared` from the substitution on: ``substituted`` is
     ``declared`` dumped (its declared fields) with its templates rendered,
     validated here as rendered text (by default `validate_rendered`), and
-    refused where a template rendered a field to None.
+    refused where a template rendered a field to None, or a header to None or
+    to a number (`_headers_not_text`). Any other value that does not validate
+    is an ``error`` in the blocks whose failure names its template (`_NAMED`)
+    and a `ValidationError` elsewhere, either without what it is (`_refused`).
 
     ``relocate`` maps where a value sits in ``declared`` to where its messages
     say it is, when ``declared`` holds it elsewhere than the scenario does
     (`_validated_values`): the guard's refusal and pydantic's report alike."""
     validate = validate or functools.partial(validate_rendered, type(declared))
-    if relocate is not None:
-        validate = _relocating(validate, relocate)
     vanished = list(_rendered_away(declared, substituted))
     try:
         rendered = validate(substituted)
     except ValidationError as e:
+        message, report = _refused(where, declared, substituted, e, relocate)
+        vanished += _headers_not_text(declared, substituted)
         if not vanished:
-            raise
+            if where not in _NAMED:
+                raise report from None
+            raise error(message) from report
         refusal = _rendered_to_none(where, vanished[0], relocate)
         restored = substituted
         for keys, template, *_ in vanished:
@@ -280,8 +320,8 @@ def _validate_substituted[M: BaseModel](
         try:
             validate(restored)
         except ValidationError as other:
-            raise error(f"{refusal}\n{other}") from e
-        raise error(refusal) from e
+            refusal = f"{refusal}\n{_refused(where, declared, restored, other, relocate)[0]}"
+        raise error(refusal) from report
     vanished = vanished or list(_rendered_whole_away(declared, rendered))
     if vanished:
         first = vanished[0]
@@ -298,28 +338,6 @@ def _relocation(in_part: _Keys, at: _Keys) -> _Relocation | None:
     if in_part == at:
         return None
     return lambda keys: (*at, *keys[len(in_part) :]) if keys[: len(in_part)] == in_part else keys
-
-
-def _relocating[M](validate: Callable[[Any], M], relocate: _Relocation) -> Callable[[Any], M]:
-    """``validate``, its `ValidationError` located by ``relocate``."""
-
-    def relocated(value: Any) -> M:
-        try:
-            return validate(value)
-        except ValidationError as e:
-            raise _relocated(e, relocate) from None
-
-    return relocated
-
-
-def _relocated(e: ValidationError, relocate: _Relocation) -> ValidationError:
-    """``e``, each error at the location ``relocate`` gives its own: the same
-    errors, in the same order, each of its type, message and input, rebuilt
-    as pydantic wrote them (`validation_error`)."""
-    errors = e.errors()
-    for error in errors:
-        error["loc"] = relocate(error["loc"])
-    return validation_error(e.title, errors)
 
 
 def verify_renderer(declared: Verify, context: Mapping[str, Any]) -> VerifyRender:
@@ -372,8 +390,7 @@ def _validated_values(declared: Verify, dumped: dict[str, Any], substituted: dic
     the guard every declared model does (`_validate_substituted`), so a
     template that rendered to None is refused, not read as undeclared, and a
     ``verify.jmespath`` value stays a value, an object it rendered included
-    (`validate_rendered_verify`). Pydantic's report becomes the step's error
-    type, its message kept.
+    (`validate_rendered_verify`).
 
     The step is validated whole first, the values put in ``dumped`` (its
     declared fields, dumped for this rendering alone). When every value is
@@ -402,7 +419,8 @@ def _validated_values(declared: Verify, dumped: dict[str, Any], substituted: dic
     for at, value in substituted.items():
         part, in_part = _verify_part(declared, at)
         try:
-            values[at] = _at(_validated_verify(part, _replaced(part.model_dump(mode="python", exclude_unset=True), in_part, value), _relocation(in_part, at)), in_part)
+            alone = _validated_verify(part, _replaced(part.model_dump(mode="python", exclude_unset=True), in_part, value), _relocation(in_part, at))
+            values[at] = _at(alone, in_part)
         except VerificationError as e:
             values[at] = RenderFailure(e)
     return values
@@ -412,10 +430,7 @@ def _validated_verify(declared: Verify, substituted: Any, relocate: _Relocation 
     """``substituted``, ``declared`` dumped with its templates substituted,
     validated as it rendered (`_validate_substituted`, ``relocate`` locating
     its messages), or the `VerificationError` saying why it is not valid."""
-    try:
-        return _validate_substituted(declared, substituted, "verify", VerificationError, functools.partial(validate_rendered_verify, declared), relocate)
-    except ValidationError as e:
-        raise VerificationError(str(e)) from e
+    return _validate_substituted(declared, substituted, "verify", VerificationError, functools.partial(validate_rendered_verify, declared), relocate)
 
 
 def render_save[M: BaseModel](declared: M, context: Mapping[str, Any]) -> M:
@@ -428,11 +443,131 @@ def render_save[M: BaseModel](declared: M, context: Mapping[str, Any]) -> M:
     the extraction from this response."""
     try:
         return render_declared(declared, context, "save", SaveError)
-    except ValidationError as e:
-        raise SaveError(str(e), retryable=False) from e
     except SaveError as e:
         e.retryable = False
         raise
+
+
+# The blocks whose failure starts with a line for each template whose value is
+# refused. A request's, the client's, an auth's and a connection's is pydantic's
+# report alone.
+_NAMED = frozenset({"save", "verify", "parallel", "retry", "ssl"})
+
+# What a report says in place of a message that can quote the value.
+_NOT_SHOWN = "Not valid (the check's own message is not shown, as it can quote the value)"
+# ... and of a GraphQL request as a whole, which has one check: of the query's
+# operations and the one to execute (`GraphQL._operation_is_in_the_query`).
+_OPERATION_NOT_SHOWN = "The query's operations or its operation_name are not valid (the check's own message is not shown, as it can quote the value)"
+
+# What can be in the context of an error of pydantic's own, which its message
+# is written from, and is of the model or a count of items, not of the value.
+_OF_THE_MODEL = frozenset({"expected", "gt", "ge", "lt", "le", "pattern", "class_name", "expected_schemes", "field_type", "min_length", "max_length", "actual_length"})
+
+# Pydantic's other errors whose message is one of its fixed sentences: no path,
+# no JSON value, and no URL, for a reason its URL parser words.
+_FIXED = frozenset({"path_type", "invalid-json-value", "url_parsing"})
+
+# What a template renders that holds no keys of its own.
+_SCALARS = (str, bytes, int, float, bool, type(None))
+
+
+def _refused(where: str, declared: Any, substituted: Any, e: ValidationError, relocate: _Relocation | None = None) -> tuple[str, ValidationError]:
+    """What a failure says of values the templates of ``declared`` rendered
+    that do not validate, and pydantic's report ``e`` as it says it: under a
+    line for each template it refuses the value of, in the blocks that name
+    them (`_NAMED`), where the scenario declares it, as written.
+
+    Neither shows what a template rendered: that is what the chain saved, the
+    environment holds or a user function returned, and the report beside the
+    failure writes a token as ``[REDACTED]`` where a body or a header holds
+    it. So the line says the type of what the template rendered, or None,
+    which is no secret and is most often what went wrong, and in the report,
+    of each error at, within or above a template's place:
+
+    - the input is left out, as the models the carrier renders leave it;
+    - a message that can quote the value is not shown (`_may_quote`);
+    - the location ends at the template's place where it rendered an object or
+      a list: what is below are the value's own keys. Errors that then read
+      the same are one.
+
+    Any other error is of the scenario's own text, and reads as it was.
+    ``substituted`` is ``declared`` dumped with its templates rendered."""
+    lines: dict[str, None] = {}
+    errors: dict[tuple[Any, ...], ErrorDetails] = {}
+    for error in e.errors():
+        keys, at, read = _declared_at(declared, error["loc"])
+        if isinstance(at, str) and needs_rendering(at):
+            rendered = _at(substituted, keys)
+            place = "".join(map(path_segment, keys if relocate is None else relocate(keys)))
+            shown = "None" if rendered is None else type(rendered).__name__
+            lines[f"'{where}{place}' was declared as {at!r} but rendered to a value that is not valid there ({shown}):"] = None
+            if not isinstance(rendered, _SCALARS):
+                error["loc"] = error["loc"][:read]
+        if needs_rendering(at) and _may_quote(error):
+            # Without its link: one of no kind pydantic words (`validation_error`).
+            error["msg"] = _OPERATION_NOT_SHOWN if isinstance(at, GraphQL) else _NOT_SHOWN
+            error.pop("url", None)
+        if relocate is not None:
+            error["loc"] = relocate(error["loc"])
+        errors.setdefault((error["loc"], error["type"], error["msg"]), error)
+    report = validation_error(e.title, errors.values(), hide_input=True)
+    return "\n".join([*(lines if where in _NAMED else ()), str(report)]), report
+
+
+def _may_quote(error: ErrorDetails) -> bool:
+    """Whether an error's message can quote the value it refuses: a
+    validator's own does unless it says otherwise (`UnquotedRefusal`), and so
+    does one of pydantic's that is written from more than the model
+    (``Input tag 's3cret' found using ...``). One of a kind not known here,
+    pydantic's or a validator's, is taken to."""
+    context = error.get("ctx", {})
+    if error["type"] in _FIXED or isinstance(context.get("error"), UnquotedRefusal):
+        return False
+    return "url" not in error or not context.keys() <= _OF_THE_MODEL
+
+
+def _declared_at(declared: Any, loc: tuple[int | str, ...]) -> tuple[_Keys, Any, int]:
+    """Where an error located at ``loc`` is in what the scenario declares: the
+    keys that lead there, what is declared there, and how much of ``loc``
+    leads there.
+
+    ``loc`` is read as far as it names a field, a key or an index of what is
+    declared. What else it holds is passed over: the tags pydantic gives the
+    members of a union, and from a template on, which is a string, where the
+    error is within what the template rendered.
+
+    A key the scenario chose can have a tag's name, and is told from it by
+    where it is: an object within a JSON value has the tag ``dict`` ahead of
+    its key, and one that maps a model's names (a ``regex`` save's variables,
+    an ``expect.match``'s expressions, a message's keys) has its key first."""
+    keys: _Keys = ()
+    read = 0
+    # Whether an object here is within a JSON value, its ``dict`` not yet read.
+    tagged = False
+    for i, key in enumerate(loc, start=1):
+        match declared:
+            case RootModel():
+                # A user function's name: a model of the one string.
+                break
+            case BaseModel() if i == read + 1 and isinstance(declared, TOLD_BY_A_KEY):
+                # Its tag, which a field of it is named too.
+                continue
+            case dict() if tagged:
+                tagged = key != "dict"
+                continue
+            case BaseModel() if key in type(declared).model_fields:
+                # The models whose objects are JSON values.
+                tagged = isinstance(declared, JsonBody | JMESPathMatcher)
+                declared = getattr(declared, str(key))
+            case dict() if key in declared:
+                tagged = True
+                declared = declared[key]
+            case list() | tuple() if isinstance(key, int) and key < len(declared):
+                declared = declared[key]
+            case _:
+                continue
+        keys, read = (*keys, key), i
+    return keys, declared.root if isinstance(declared, RootModel) else declared, read
 
 
 # What `_verify_part` cuts a step down from: nothing set (``model_fields_set``
@@ -473,19 +608,22 @@ def _one_value(whole: Any, name: str, rest: list[str | int]) -> tuple[dict[str, 
 def _rendered_to_none(where: str, vanished: _Vanished, relocate: _Relocation | None = None) -> str:
     keys = vanished.keys if relocate is None else relocate(vanished.keys)
     path = where + "".join(map(path_segment, keys))
+    if vanished.number is not None:
+        # The type alone: a header's value can be a credential. Only a template
+        # that is the whole value keeps a number as one.
+        in_text = template_form(f"str({extract_template_expression(vanished.template)})")
+        return f"'{path}' was declared as {vanished.template!r} but rendered to {vanished.number}; a header is text: write {in_text!r}"
     message = f"'{path}' was declared as {vanished.template!r} but rendered to None"
     return f"{message}; to compare with null, write null" if vanished.compared else message
 
 
-def rendered_match(declared: dict[str, Any], context: Mapping[str, Any], redaction: Redaction = DEFAULT_REDACTION) -> dict[str, Any]:
+def rendered_match(declared: dict[str, Any], context: Mapping[str, Any]) -> dict[str, Any]:
     """A connection's ``expect.match`` object with its values' templates
     rendered, all with one walker, and validated again
     (`validate_rendered_expectations`), so a value declared as a value stays
     one, whatever it rendered to. A matcher operand a template rendered to
     None is refused, as `render_declared` refuses a field's. Each failure is
-    the scenario's: no attempt retries it. A value that does not validate is
-    quoted by its error, so the error is shown through ``redaction``: an
-    operand a template rendered from a secret, on a listed key, is hidden."""
+    the scenario's: no attempt retries it."""
     if not needs_rendering(declared):
         return declared
     dumped = {expression: expected.model_dump(mode="python", exclude_unset=True) if isinstance(expected, BaseModel) else expected for expression, expected in declared.items()}
@@ -495,7 +633,8 @@ def rendered_match(declared: dict[str, Any], context: Mapping[str, Any], redacti
     try:
         return validate_rendered_expectations(declared, substituted)
     except ValidationError as e:
-        raise VerificationError(redaction.message_text(str(e), *listed_expectations(substituted, redaction)), retryable=False) from e
+        message, report = _refused("connection.expect.match", declared, substituted, e)
+        raise VerificationError(message, retryable=False) from report
 
 
 def listed_expectations(rendered: Mapping[str, Any] | None, redaction: Redaction) -> list[Any]:

@@ -149,7 +149,9 @@ A `calls_per_sec` template that renders to `null` fails the stage before any req
 As in stage [`parametrize`](parametrization.md#template-expressions-in-parameters),
 the list can also be one template, such as `"combinations": "{{ matrix }}"` with
 `matrix` a list of objects in scenario `vars`. It is resolved each time the stage
-runs.
+runs. A list kept in a file comes in through `$include`, as
+`"combinations": {"$include": "data/matrix.json"}` (see
+[Parameter Values from a File](parametrization.md#parameter-values-from-a-file)).
 
 ## Dynamic Values with Templates
 
@@ -275,6 +277,118 @@ it saves nothing (see the notes below), so `created_ids` does not exist, and
   value, `null` or text such as `"true"` included, fails the stage before any
   request is sent.
 
+## Fetching every page
+
+A scenario has no loop: nothing repeats a stage with what the round before
+saved. A `foreach` needs all its values before the first request, and a
+[`retry`](retry.md#what-an-attempt-is) repeats a stage until its checks pass
+but sends the same request each time, since a failed attempt's saves go with
+it. A listing is paged through with what there is, in one of two ways.
+
+**Page numbers.** When the first response says how many pages there are, a
+`foreach` over the saved count fetches them:
+
+```json
+{
+    "client": {"base_url": "https://api.example.com"},
+    "stages": [
+        {
+            "name": "count_pages",
+            "request": {"url": "/orders", "params": {"page": 1}},
+            "response": [
+                {"verify": {"status": 200}},
+                {"save": {"jmespath": {"total_pages": "total_pages"}}}
+            ]
+        },
+        {
+            "name": "fetch_pages",
+            "parallel": {
+                "foreach": [{"individual": {"page": "{{ list(range(1, total_pages + 1)) }}"}}],
+                "max_concurrency": 1,
+                "collect_saves": true
+            },
+            "request": {"url": "/orders", "params": {"page": "{{ page }}"}},
+            "response": [
+                {"verify": {"status": 200}},
+                {"save": {"jmespath": {"pages": "items"}}}
+            ]
+        },
+        {
+            "name": "check_total",
+            "substitutions": [{"vars": {"orders": "{{ [order for page in pages for order in page] }}"}}],
+            "request": {"url": "/orders/count"},
+            "response": [
+                {"verify": {"status": 200, "jmespath": {"count": "{{ len(orders) }}"}}}
+            ]
+        }
+    ]
+}
+```
+
+`pages` holds each page's `items`, in page order, and `orders` joins them into
+one list. Page 1 is requested twice, by `count_pages` for the count and by
+`fetch_pages` for its items. `max_concurrency: 1` fetches one page at a time;
+without it up to ten are fetched at once, and `collect_saves` keeps them in
+page order all the same. `fetch_pages` is one test: its report shows the last
+page's exchange, and the [HAR file](../getting-started.md#har-export) has
+every page's. A `foreach` takes no empty list, and a stage given one fails
+before it sends anything, so where a listing may have no page at all, give
+`fetch_pages` a `"skip_if": "{{ total_pages == 0 }}"` and read the pages after
+it as `get('pages', [])`.
+
+**A cursor.** When each response names the next page, the stage that fetches a
+page is written once, in a file of its own, and included as many times as
+there may be pages:
+
+**next_page.json:**
+
+```json
+{
+    "skip_if": "{{ cursor is null }}",
+    "request": {"url": "/events", "params": {"cursor": "{{ cursor }}"}},
+    "response": [
+        {"verify": {"status": 200}},
+        {"save": {"jmespath": {"page_items": "items", "cursor": "next"}}},
+        {"save": {"substitutions": [{"vars": {"events": "{{ events + page_items }}"}}]}}
+    ]
+}
+```
+
+**test_events.http.json:**
+
+```json
+{
+    "client": {"base_url": "https://api.example.com"},
+    "substitutions": [{"vars": {"cursor": "", "events": []}}],
+    "stages": {
+        "page 1": {"$include": "next_page.json"},
+        "page 2": {"$include": "next_page.json"},
+        "page 3": {"$include": "next_page.json"},
+        "page 4": {"$include": "next_page.json"},
+        "page 5": {"$include": "next_page.json"},
+        "page 6": {"$include": "next_page.json"},
+        "check_total": {
+            "request": {"url": "/events/count"},
+            "response": [
+                {"verify": {"status": 200, "jmespath": {"count": "{{ len(events) }}"}, "expressions": ["{{ cursor is null }}"]}}
+            ]
+        }
+    }
+}
+```
+
+`cursor` starts as what the API takes for the first page, here an empty
+string. Each page stage sends the cursor saved by the one before it, saves the
+next one and adds its items to `events`. Once a response has `"next": null`,
+the page stages left are skipped, with the reason `skip_if: {{ cursor is null }}`,
+and the chain goes on. Each page is a test of its own, with its exchange in
+the report.
+
+This costs what a loop would not: the listing is read up to as many pages as
+there are stages, and the stages not needed are reported as skipped. A longer
+listing is cut short without a failure, unless a stage checks that the last
+cursor was `null`, as `check_total` does.
+
 ## Stats and thresholds
 
 A parallel stage is often a small load test, where passing is not all there
@@ -317,11 +431,41 @@ What it counts and measures:
   and waiting for one, which an iteration does when
   [`client.max_connections`](../usage/scenarios.md#client-configuration) is
   below `max_concurrency`, or for an HTTP/2 stream, past 100 at a time (see
-  [Repeat Mode](#repeat-mode)). For a latency that is the server's alone,
-  leave `max_connections` unset or at least `max_concurrency`, set
-  `max_keepalive_connections` at least as high, so that connections are
-  reused rather than opened anew, and keep an HTTP/2 stage within 100 at a
-  time or set `client.http2` to `false`.
+  [Repeat Mode](#repeat-mode)). To keep that waiting out, leave
+  `max_connections` unset or at least `max_concurrency`, and keep an HTTP/2
+  stage within 100 at a time or set `client.http2` to `false`.
+- Above 20 iterations at a time over HTTP/1.1, opening a connection is in
+  many durations. The client keeps connections open for reuse up to
+  `client.max_keepalive_connections`, 20 by default. With more than that
+  open, a connection that falls idle is closed, and a request that finds
+  none idle opens one of its own, with its TLS handshake where there is
+  one. How many requests do varies with the server and the machine: it
+  was counted at two thirds of them at 21 at a time and, from 30 at a time
+  on, at every one in fifteen runs of sixteen and at four fifths in the
+  other, and on a busy machine at as few as a fifth. For a latency that is
+  the server's alone, run at most 20 iterations at a time, where a stage
+  keeps to as many connections as it runs at a time; above that, a
+  duration is the server's time and, for many requests, a connection's.
+- Raising `max_keepalive_connections` is no remedy to rely on: above 20 at
+  a time it can make a stage several times slower, and whether it does
+  differs from one run to the next. With the limit at the number at a time
+  or `null`, against a server answering in 200 ms, stages of up to 50 at a
+  time were counted on one connection for each iteration at a time in
+  every run, their medians the server's 200 ms. Against a server answering
+  in 50 ms, a stage of 50 at a time did so in two runs of eight, and in
+  the other six ran at 105 to 196 iterations a second, where the default
+  client ran at 500 to 856. Measured with CPython 3.13 and httpx 0.28,
+  2,000 iterations at 100 at a time against the server answering in
+  200 ms: with the default client the stage opened a connection for every
+  request, and its summary showed a median of 204 to 210 ms at 442 to 465
+  iterations a second. With the limit at 100 or `null`, one run of ten
+  matched that; seven showed a median of 0.9 to 1.7 seconds at 45 to 59
+  iterations a second, about a tenth of the throughput, and two a median
+  near 200 ms with a 95th percentile near 4 seconds, at 140 iterations a
+  second. At 20 at a time, against a server answering in 50 ms, the three
+  settings measured alike: a median of 51 to 52 ms, on 20 connections. To
+  count the connections a stage of yours opens, a `DEBUG`
+  [log](../debugging.md#logs) has a `connect_tcp.started` line for each.
 - **Latency** is the durations of the iterations that passed. A failure's
   duration, a timeout's whole wait or a refused connection's next to nothing,
   says nothing of how fast the server answers. Its percentiles are
@@ -586,9 +730,11 @@ A scenario's stages form an ordered chain over shared state, so they must all
 run on the same worker, in order. Modes that distribute tests individually —
 `--dist load` (the default when only `-n` is given), `--dist each`, and
 `--dist worksteal` — would scatter the chain across workers and are rejected
-at collection time (the error names the supported modes). Different scenarios
-never share state, so scenario-level distribution is safe under the supported
-modes.
+at collection time (each scenario file's error names it and the supported
+modes). A run that starts no workers has no chain to scatter, so
+`pytest -n 4 --collect-only` lists the tests under any mode. Different
+scenarios never share state, so scenario-level distribution is safe under the
+supported modes.
 
 The supported modes decide what runs together from each test's node id (plus,
 under `--dist loadgroup`, its `xdist_group` marks), so a few things a scenario

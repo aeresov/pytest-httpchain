@@ -15,6 +15,45 @@ use JSON Schema's types, so a MessagePack value containing binary data may
 need JMESPath assertions or a user function instead. An `eq` or `ne` JMESPath
 expectation can compare a saved object or array containing binary values.
 
+These checks read a map by its text keys, so a MessagePack map must be keyed
+by text. One with a key of another kind, such as an integer, fails the step
+that reads the body (a `save.jmespath` step's failure begins
+`Cannot extract variables`, a `body.schema` check's `Cannot validate schema`):
+
+```text
+Cannot check verify.jmespath, response is MessagePack with map keys that are not text (int): JMESPath and JSON Schema address text keys only
+```
+
+A binary key is the exception: the step runs, but no JMESPath key matches it,
+so `id` gives `null` for an entry keyed by the bytes `id`. A `body.schema`
+check whose schema has `patternProperties` cannot hold a pattern to such a
+key, and fails on an object that has one:
+
+```text
+Cannot validate schema, response is MessagePack with map keys that are not text (binary), which a patternProperties of the schema cannot read: JSON Schema addresses text keys only
+```
+
+A failed `jmespath` check writes a binary value as its bytes in hex
+(`0x00ff`), a MessagePack timestamp as ISO 8601 text, as the report does, and
+an application's extension value as its code and its data. Neither of the
+last two is equal to the JSON it is written as, so a comparison that found
+one names its type:
+
+```text
+JMESPath 'seen' doesn't match: expected "2023-11-14T22:13:20Z", got "2023-11-14T22:13:20Z" (timestamp)
+JMESPath 'blob' doesn't match: expected [5, "0x616263"], got [5, "0x616263"] (extension)
+```
+
+A failed `contains` names the first element of the array that is written as
+its operand is and is not equal to it, by its place, or the value in it that
+makes the difference:
+
+```text
+JMESPath 'seen' doesn't match: expected contains "2023-11-14T22:13:20Z", got ["2023-11-14T22:13:20Z"] (a timestamp at [0])
+JMESPath 'rows' doesn't match: expected contains {"id": 1, "at": "2023-11-14T22:13:20Z"}, got [{"id": 1, "at": "2023-11-14T22:13:20Z"}] (a timestamp at [0].at)
+JMESPath 'raw' doesn't match: expected contains "0x00ff", got ["0x00ff"] (binary at [0])
+```
+
 ## Response Structure
 
 ```json
@@ -318,6 +357,23 @@ JMESPath 'tags' doesn't match: expected length 2, got ["new"] (length 1)
 JMESPath 'name': gt needs a number, got "Alice" (string)
 ```
 
+Where two objects, or two arrays, are not equal, the message goes on to the
+first place they differ at, a path from what the expression gave, and what each
+has there. A key, or an element, that one of them has not reads `no such key`,
+`no such element`:
+
+```
+JMESPath 'meta' doesn't match: expected eq {"page": 1, "size": 20}, got {"page": 1, "size": 50}; first difference at size: expected 20, got 50
+JMESPath 'tags' doesn't match: expected ["new"], got ["new", "sale"]; first difference at [1]: expected no such element, got "sale"
+```
+
+The place is named however long the two are: a whole body compared as
+`"@": {"eq": {...}}` shows the first 200 characters of each, then
+`; first difference at items[57].price: expected 999, got 58`. A path of more
+than 200 characters is cut as a value is, to its first 200. Of several
+differences, the first is the one that comes first in the expected value, as
+the scenario writes it.
+
 A value the report [hides](../getting-started.md#secrets-in-reports), such as a
 token's, is hidden in the message too, and so is the value expected of it. The
 rest shows, what a server says about a secret included:
@@ -347,6 +403,18 @@ What an expression works out from a hidden value is hidden as well, whole
 (`length(access_token)`) or where the hidden value is in it
 (`join('-', [access_token, role])` shows `"[REDACTED]-admin"`): what is shown is
 real, never worked out from the text `[REDACTED]`.
+
+The first difference of two objects or arrays shows what the two values before
+it show: what they hide is hidden there too
+(`first difference at access_token: expected "[REDACTED]", got "[REDACTED]"`),
+and the path stops at a value found that is hidden whole, with nothing inside
+it named. Where what was expected is hidden whole, as it is of a whole body
+with a token in it, it reads `"[REDACTED]"` at the place too
+(`first difference at user.name: expected "[REDACTED]", got "ann"`). A key, or
+an element, that only one of the two has is then not named, which would tell a
+key or the length of what is hidden: the place is the object or the array that
+holds it (`first difference at meta: expected "[REDACTED]", got {"page": 1}`),
+and none is named where that is the whole value compared.
 
 The body is parsed once per verify step, by the first check that reads it,
 `jmespath` or `body.schema`; one that is not JSON fails the stage, once for
@@ -860,9 +928,11 @@ next to pytest-httpchain. A format name the schema's dialect does not define
 (`uuid` under Draft 7, for example) is never checked.
 
 A violation is reported in jsonschema's words, with the schema and the value
-that failed. Where those would name or show a value the report
-[hides](../getting-started.md#secrets-in-reports), the message is a short one:
-the rule, the place, and what may be shown of the value there:
+that failed, as long as they take no more than 1000 characters, what the
+report shows of a body. Where they take more, or would name or show a value
+the report [hides](../getting-started.md#secrets-in-reports), the message is a
+short one: the rule, the place, and what may be shown of the value there, the
+place and the value cut short when they are long:
 
 ```
 Body schema validation failed: 'access_token' is a required property, at $
@@ -871,6 +941,18 @@ Value (object): {"error": "invalid_grant"}
 Body schema validation failed: the value does not satisfy 'type', at $.token
 Value (number): [REDACTED]
 ```
+
+Of several violations, the one reported is the first jsonschema finds, the
+same in every run: of the members an `additionalProperties` schema refuses,
+the first in the body.
+
+The place is a path from the body, `$`: `$.items[0].name`, with a key that is
+no plain name in brackets (`$['content-type']`). A MessagePack map's binary
+key is written there as its bytes in hex: `$[0x726177]` for the bytes `raw`.
+The `Value` line writes a MessagePack body's binary, timestamp and extension
+values as a failed `jmespath` check does; jsonschema's own words write them
+as Python does
+(`Timestamp(seconds=1700000000, nanoseconds=0) is not of type 'string'`).
 
 ### User Function Verification
 
@@ -954,6 +1036,47 @@ Extract values from JSON responses:
 }
 ```
 
+A path that matches nothing saves `null`, which is what JMESPath gives for it,
+and the step passes: a misspelt path and a key the response does not have yet
+save the same `null` as a key that holds one. What becomes of it depends on
+where a later template puts it (see
+[Templates that render to `null`](substitutions.md#templates-that-render-to-null)).
+Where `null` is itself a value, it is passed on as one: a JSON body sends
+`null`, a query parameter or form field is sent with an empty value
+(`?user=`), and a `verify.jmespath` value is compared with `null`. A field
+that takes no `null`, such as a header or `verify.status`, fails the stage
+that reads it, naming the field and the template, and so does the operand of
+a `verify.jmespath` matcher (`{"eq": "{{ user_id }}"}`). Inside text, such as
+`"/users/{{ user_id }}"`, it fails that stage too, and where the text is in
+the request, before anything is sent; where the template is the saved name
+alone, a second line names the stage that saved it and the path:
+
+```text
+Null value in expression '{{ user_id }}': it rendered to None inside text, which would write the word None there; where it may be null, say what to write instead, as in {{ value or '' }}
+user_id is null: stage 'create' saved it from save.jmespath 'data.usr.id', which matched nothing, or a null
+```
+
+To fail in the stage that saves, check the path in a verify step before the
+save:
+
+```json
+{
+    "response": [
+        {"verify": {"status": 200, "jmespath": {"data.user.id": {"ne": null}}}},
+        {"save": {"jmespath": {"user_id": "data.user.id"}}}
+    ]
+}
+```
+
+A response without the value then fails that stage, its request and response
+in the report: with the path misspelt `data.usr.id` in both steps,
+`JMESPath 'data.usr.id' doesn't match: expected ne null, got null`. It is a
+verify failure, so a stage with
+[`retry`](../advanced/retry.md#which-failures-are-retried) makes another
+attempt after it (`"on": "verify"`, or `on` left out) and saves from the
+attempt whose response has the value. Without the check, `retry` does not wait
+for the value: the save passes on the first attempt, with `null`.
+
 ### Regex Extraction
 
 For a body that is not JSON, such as an HTML page or plain text, a `regex` save
@@ -1013,12 +1136,14 @@ step's scope: `"<a href=\"(/item/{{ item_id }})\">"`. What a template puts
 there is part of the pattern, so a `.` or a `+` in a value is regex syntax, not
 the character. `group` and `all` take a template too. A pattern that is not a
 valid regular expression, or a `group` the pattern does not have, fails
-`validate` and collection when the pattern is written out, and fails the stage
-when a template renders it:
+`validate` and collection when it is written out:
 
 ```text
 regex 'Order #(?P<id>\d+)' has no group named 'order' (its named groups: 'id')
 ```
+
+When a template renders either, the stage fails, and the report of what is not
+valid [does not show the value](../troubleshooting.md#was-declared-as-but-rendered-to-a-value-that-is-not-valid-there).
 
 Because a pattern takes templates, a `{{` in one opens a template, closed by
 the first `}}`, as in any value (a header or body `matches` pattern too).

@@ -510,11 +510,12 @@ def _reserved_message_name_diagnostics(scenario: Scenario, scopes: list[StageSco
     and a save of that name in the stage itself, which the steps after it
     cannot read. The carrier warns the same of a save whose keys this cannot
     see (a user function's). A stage that does not bind the name shadows
-    nothing, and an HTTP stage's ``response`` is HTTPCHAIN027's."""
+    nothing, nor does one that never runs (`scoping.never_runs`), and an HTTP
+    stage's ``response`` is HTTPCHAIN027's."""
     for i, stage in enumerate(scenario.stages):
         step = stage.connection
         scope = scopes[i]
-        if step is None or scope.never_called:
+        if step is None or never_runs(scenario, stage):
             continue
         visible = scope.phases().request
         for name in sorted(scope.response_names):
@@ -927,7 +928,8 @@ def _connection_stage_diagnostics(
     lifecycles: dict[str, ConnectionLifecycle],
 ) -> Iterator[Diagnostic]:
     """HTTPCHAIN041/042/043/044: what a connection stage cannot do, as the
-    carrier runs one.
+    carrier runs one. A stage that never runs (`scoping.never_runs`) is
+    reported for none of it.
 
     042, a connection the scenario does not declare: the stage fails. 044, a
     stage without ``open: true`` that finds its connection closed whatever
@@ -953,7 +955,7 @@ def _connection_stage_diagnostics(
     for i, (stage, raw) in enumerate(stages_with_raw(scenario, test_data)):
         step = stage.connection
         scope = scopes[i]
-        if step is None or scope.never_called:
+        if step is None or never_runs(scenario, stage):
             continue
 
         if step.name not in scenario.connections:

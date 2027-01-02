@@ -6,7 +6,8 @@ body as the reports capture it (`request_content`), what parsing JSON raises
 on bad input (`JSON_PARSE_ERRORS`), and, for an exception user code raised,
 whether it is an interrupt the catch-alls let through to pytest
 (`INTERRUPTS`, re-exported from errors) and how it is described
-(`exception_text`, `describe_exception`).
+(`exception_text`, `describe_exception`), and how a message writes a timeout's
+seconds (`seconds_text`).
 
 ``process_substitutions`` raises ``StageExecutionError`` even when called at
 collection time (the collection caller re-wraps it into a ``CollectError``)
@@ -30,7 +31,7 @@ import pytest
 from pytest_httpchain.errors import INTERRUPTS as INTERRUPTS
 from pytest_httpchain.errors import StageExecutionError
 from pytest_httpchain.models import FunctionsSubstitution, Substitution, VarsSubstitution
-from pytest_httpchain.templates import needs_rendering, walk, walker
+from pytest_httpchain.templates import flattened, needs_rendering, walk, walker
 from pytest_httpchain.userfunc import call_target, wrap_function
 
 logger = logging.getLogger(__name__)
@@ -212,6 +213,8 @@ def process_substitutions(
     for step in substitutions:
         # Flattened per step, deliberately: a snapshot taken before the step
         # seeds anything, which keeps a step's own names out of its own scope.
+        # Layer by layer (`flattened`): copied as a mapping, a ChainMap context
+        # resolves every name through its layers.
         # A vars step renders through one `walker()` over it, built at the first
         # value that holds a template or an escape (so `result` may already hold
         # the step's earlier names by then), and pays the evaluator's pass over
@@ -219,7 +222,7 @@ def process_substitutions(
         # nothing to render skip the walk entirely and are stored as they are:
         # the scenario model's own objects, not copies, as such namespace values
         # already were.
-        current_context = {**(context or {}), **result}
+        current_context = {**flattened(context or {}), **result}
         match step:
             case FunctionsSubstitution():
                 for alias, func_def in step.functions.items():
@@ -261,3 +264,15 @@ def describe_exception(e: BaseException) -> str:
     `exception_text`'s. One without a message is its type alone."""
     text = exception_text(e)
     return f"{type(e).__name__}: {text}" if text else type(e).__name__
+
+
+def seconds_text(seconds: float) -> str:
+    """The seconds of a timeout as a failure or a report section quotes them,
+    an HTTP request's and a connection stage's wait alike: as the scenario
+    writes them, 30 and not 30.0, and every digit of 100000.5. ``:g`` keeps
+    six, and writes a million as 1e+06.
+
+    It is the float's repr, the shortest text that reads back as it, without
+    the ``.0`` of a whole one. From 1e16 up that is by its exponent, 1e+23:
+    the float's own digits there are not the number the scenario wrote."""
+    return repr(float(seconds)).removesuffix(".0")

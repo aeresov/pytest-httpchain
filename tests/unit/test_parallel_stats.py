@@ -10,7 +10,7 @@ import math
 import pytest
 
 from pytest_httpchain.models import ParallelThresholds
-from pytest_httpchain.parallel_stats import MAX_LISTED_FAILURES, THRESHOLDS, Latency, failed_iterations, nearest_rank, parallel_stats, threshold_failure
+from pytest_httpchain.parallel_stats import MAX_LISTED_FAILURES, PERCENTILES, THRESHOLDS, Latency, failed_iterations, nearest_rank, parallel_stats, threshold_failure
 
 
 class TestNearestRank:
@@ -40,6 +40,18 @@ class TestNearestRank:
     )
     def test_rank(self, values, percent, expected):
         assert nearest_rank(values, percent) == expected
+
+    @pytest.mark.parametrize("percent", PERCENTILES)
+    def test_rank_by_its_definition_at_every_count(self, percent):
+        """The smallest value that at least ``percent`` % of the values are at
+        most, found by looking for it: of the values 1 to n, v are at most v.
+        At every count up to 300, because a rank computed a little off is
+        right at most of them: dividing by 101 for 100 first shows at 17
+        values, in p95, and in none of the rows above."""
+        for count in range(1, 301):
+            values = [float(value) for value in range(1, count + 1)]
+            expected = next(value for value in values if 100 * value >= percent * count)
+            assert nearest_rank(values, percent) == expected, f"p{percent} of {count} values"
 
 
 class TestLatency:
@@ -83,6 +95,12 @@ class TestParallelStats:
     def test_zero_wall_time_has_no_throughput(self):
         stats = parallel_stats(["passed"], [0.0], 0.0)
         assert (stats.rps, stats.completed_rps) == (0.0, 0.0)
+
+    def test_wall_time_under_a_millisecond_has_throughput(self):
+        """Only no wall time at all has none: two iterations in half a
+        millisecond are 4000 a second."""
+        stats = parallel_stats(["passed", "failed"], [0.0001, 0.0002], 0.0005)
+        assert (stats.rps, stats.completed_rps) == pytest.approx((2000.0, 4000.0))
 
     def test_saved(self):
         stats = parallel_stats(["passed", "failed", "passed", "passed"], [0.01, 0.2, 0.02, 0.03], 0.5)
@@ -245,6 +263,10 @@ class TestFailedIterations:
         lines = failed_iterations([(idx, "boom") for idx in range(count)], " tolerated by min_success_ratio")
         assert lines[0] == heading
         assert len(lines) == 1 + min(count, MAX_LISTED_FAILURES)
+
+    def test_five_are_listed(self):
+        """The number docs/advanced/parallel.md gives for both listings."""
+        assert failed_iterations([(idx, "boom") for idx in range(6)]) == ["First 5 of 6 failed iterations:", *(f"  iteration {idx}: boom" for idx in range(5))]
 
     def test_none_lists_nothing(self):
         assert failed_iterations([], " tolerated by min_success_ratio") == []

@@ -1,8 +1,10 @@
 import json
 import logging
 import re
+import warnings
 import weakref
 from importlib import metadata
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -10,7 +12,10 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
+import pytest_httpchain.carrier as carrier_module
+from pytest_httpchain import scenario_hooks
 from pytest_httpchain.carrier import Carrier, GivenParameter
+from pytest_httpchain.chains import CHAIN_KEY, call_positions, high_scoped_params
 from pytest_httpchain.models import Scenario
 from pytest_httpchain.parallel_stats import ParallelStats, parallel_stats
 from pytest_httpchain.plugin import _start_scenario_hooks
@@ -18,6 +23,8 @@ from pytest_httpchain.scenario_hooks import (
     _CALLERS,
     _CONNECTION_CLEANUP_INTERRUPT,
     _LAST_ITEM,
+    _CallPositions,
+    _dist_mode,
     _earlier_hops,
     _fixture_scopes,
     _format_section,
@@ -35,6 +42,227 @@ from pytest_httpchain.scenario_hooks import (
 )
 
 
+@pytest.mark.parametrize(
+    ("args", "mode"),
+    [
+        pytest.param((), "no", id="no-xdist-option"),
+        # A mode in `addopts`, meant for the runs with -n.
+        pytest.param(("--dist", "worksteal"), "no", id="mode-without-workers"),
+        pytest.param(("--tx", "popen", "--dist", "worksteal"), "worksteal", id="workers"),
+        # xdist starts no worker to list the tests.
+        pytest.param(("--tx", "popen", "--dist", "worksteal", "--collect-only"), "no", id="collect-only"),
+    ],
+)
+def test_dist_mode_is_the_one_xdist_distributes_by(pytester, args, mode):
+    """``--tx`` is what ``-n`` becomes once pytest's main has run, which
+    `parseconfigure` stops short of."""
+    assert _dist_mode(pytester.parseconfigure(*args)) == mode
+
+
+def test_a_stage_reports_its_scenario_file_as_where_it_is(pytester):
+    """pytest asks an item where it is (``reportinfo``), for what ends a
+    ``-vv`` line, a JUnit testcase's ``file`` and ``line``, and where a skip
+    mark skipped it. A stage is in its scenario file, on no line of it that is
+    known (0, as pytest's own example of a test that is no Python has it),
+    not in the plugin's one function that every stage is a call of. The name
+    that heads its failure stays pytest's."""
+    stages = [
+        {"name": "login", "request": {"url": "https://x.test/login"}, "response": [{"verify": {"status": 200}}]},
+        {"name": "read", "parametrize": [{"individual": {"n": [1, 2]}}], "request": {"url": "https://x.test/{{ n }}"}, "response": [{"verify": {"status": 200}}]},
+    ]
+    path = pytester.path / "test_orders.http.json"
+    path.write_text(json.dumps({"stages": stages}))
+    items, _ = pytester.inline_genitems()
+    names = ["orders.test 0 - login", "orders.test 1 - read[1]", "orders.test 1 - read[2]"]
+    assert [item.reportinfo() for item in items] == [(path, 0, name) for name in names]
+    assert [item.location for item in items] == [("test_orders.http.json", 0, name) for name in names]
+
+
+def test_a_warning_on_a_stage_is_on_no_line_of_its_scenario_file(pytester):
+    """pytest raises a warning on an item (``Node.warn``: its own
+    ``record_property`` under ``--junitxml``, a fixture's
+    ``request.node.warn``) on the line after the one the item reports, and its
+    warnings summary quotes that line of the file. For a stage that would be
+    the scenario's first line, which may be the whole file, with the
+    credentials a report hides: the warning is raised in the file, as pytest
+    names it, on no line of it. What is no warning, pytest still refuses.
+
+    A filter can make the warning an error (``-W error``), and its report
+    ends on the line that raised it on the stage, as a Python test's does: no
+    function of the plugin's is the place to look."""
+    path = pytester.path / "test_orders.http.json"
+    path.write_text(json.dumps({"stages": [{"name": "login", "request": {"url": "https://x.test/login"}, "response": [{"verify": {"status": 200}}]}]}))
+    items, _ = pytester.inline_genitems()
+    with pytest.warns(UserWarning, match="recorded twice") as caught:
+        items[0].warn(UserWarning("recorded twice"))
+    assert [(warning.filename, warning.lineno) for warning in caught] == [("test_orders.http.json", 0)]
+    with pytest.raises(ValueError, match="warning must be an instance of Warning"):
+        items[0].warn("recorded twice")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(UserWarning, match="recorded twice") as raised:
+            items[0].warn(UserWarning("recorded twice"))
+    assert [entry.name for entry in raised.traceback.filter(raised)] == ["test_a_warning_on_a_stage_is_on_no_line_of_its_scenario_file"]
+
+
+def test_a_warning_on_a_scenario_s_class_is_in_the_scenario_file(pytester):
+    """A class-scoped fixture's ``request.node.warn`` is raised on the
+    scenario's class. pytest raises it where the node's Python object is:
+    for the class the plugin's factory.py, which makes every scenario's. It
+    is raised in the scenario file, by its whole path as for a Python test's
+    class, on no line of it; and with a filter that makes it an error, the
+    report ends on the line that raised it. The file's node does the same
+    (`plugin.JsonModule.warn`, pinned in test_plugin.py)."""
+    path = pytester.path / "test_orders.http.json"
+    path.write_text(json.dumps({"stages": [{"name": "login", "request": {"url": "https://x.test/login"}, "response": [{"verify": {"status": 200}}]}]}))
+    items, _ = pytester.inline_genitems()
+    node = items[0].getparent(pytest.Class)
+    assert node is not None
+    with pytest.warns(UserWarning, match="recorded twice") as caught:
+        node.warn(UserWarning("recorded twice"))
+    assert [(warning.filename, warning.lineno) for warning in caught] == [(str(path), 0)]
+    with pytest.raises(ValueError, match="warning must be an instance of Warning"):
+        node.warn("recorded twice")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(UserWarning, match="recorded twice") as raised:
+            node.warn(UserWarning("recorded twice"))
+    assert [entry.name for entry in raised.traceback.filter(raised)] == ["test_a_warning_on_a_scenario_s_class_is_in_the_scenario_file"]
+
+
+def _regions(values: str) -> dict[str, Any]:
+    """A scenario run once per ``region`` of a class-scoped ``parametrize``
+    mark, whose middle stage has a ``parametrize`` of its own."""
+
+    def one(name: str, **fields: Any) -> dict[str, Any]:
+        return {"name": name, "request": {"url": "https://x.test/{{ region }}"}, "response": [{"verify": {"status": 200}}], **fields}
+
+    stages = [one("login"), one("create", parametrize=[{"individual": {"size": ["s", "l"]}}]), one("read")]
+    return {"fixtures": ["region"], "marks": [f"parametrize('region', {values}, scope='class')"], "stages": stages}
+
+
+class TestCallsNumberedByPosition:
+    """Which parameter set each call of a scenario's stage has: where its
+    value stands in its ``parametrize`` call, read as the
+    ``pytest_generate_tests`` hooks end, as pytest then numbers a value given
+    in place of a fixture by the stage's calls."""
+
+    def test_each_item_gets_the_positions_of_its_call(self, pytester):
+        """Through a real collection: the two runs of a value listed twice
+        are two chains, each in stage order. What was read of the calls is
+        dropped once the class has its items, as pytest keeps the plugin
+        that read it."""
+        pytester.path.joinpath("test_orders.http.json").write_text(json.dumps(_regions("['e', 'e']")))
+        items: list[Any] = []
+        readers: list[_CallPositions] = []
+
+        class Collected:
+            def pytest_plugin_registered(self, plugin):
+                if isinstance(plugin, _CallPositions):
+                    readers.append(plugin)
+
+            @pytest.hookimpl(trylast=True)
+            def pytest_collection_finish(self, session):
+                items.extend(session.items)
+
+        pytester.inline_run("--collect-only", plugins=[Collected()])
+        one_run = ["login[{}]", "create[s-{}]", "create[l-{}]", "read[{}]"]
+        assert [item.name.partition(" - ")[2] for item in items] == [name.format(region) for region in ("e0", "e1") for name in one_run]
+        assert [high_scoped_params(item) for item in items] == [{"region": number} for number in (0, 1) for _ in one_run]
+        assert [item.stash[CHAIN_KEY] for item in items] == [(("region", number),) for number in (0, 1) for _ in one_run]
+        assert [item.callspec.indices["region"] for item in items if "create" in item.name] == [0, 2, 1, 3], "pytest's own: its number among the stage's calls"
+        assert [reader.recorded for reader in readers] == [[]]
+
+    @pytest.mark.parametrize("fails", [False, True], ids=["collected", "a-hook-fails"])
+    def test_a_scenario_s_calls_alone_are_read(self, pytester, monkeypatch, fails):
+        """The plugin's hook is registered for as long as pytest makes a
+        scenario's items, whether it can or another hook fails: a Python
+        test's calls, before the scenario or after it, are made without."""
+        read = []
+        monkeypatch.setattr(scenario_hooks, "call_positions", lambda metafunc: read.append(metafunc.definition.nodeid) or call_positions(metafunc))
+        made: dict[str, int] = {}
+
+        class Hooks:
+            def pytest_generate_tests(self, metafunc):
+                hooks = metafunc.config.hook.pytest_generate_tests.get_hookimpls()
+                made[metafunc.definition.nodeid] = sum(isinstance(hook.plugin, _CallPositions) for hook in hooks)
+                if fails and "login" in metafunc.definition.name:
+                    raise RuntimeError("no values")
+
+        pytester.makepyfile(test_a="def test_before(): pass", test_z="def test_after(): pass")
+        pytester.path.joinpath("test_orders.http.json").write_text(json.dumps(_regions("['eu', 'us']")))
+        pytester.inline_run("--collect-only", plugins=[Hooks()])
+        stages = [f"test_orders.http.json::orders::test {stage}" for stage in ("0 - login", "1 - create", "2 - read")]
+        assert made == {"test_a.py::test_before": 0, **dict.fromkeys(stages[:1] if fails else stages, 1), "test_z.py::test_after": 0}
+        assert read == ([] if fails else stages)
+
+    def test_the_reader_is_not_in_the_report_of_another_hook_s_error(self, pytester):
+        """For a stage, whose calls it reads, pytest prints every function
+        between the scenario's class and the hook that failed."""
+        pytester.makeconftest("def pytest_generate_tests(metafunc):\n    raise RuntimeError('no values')\n")
+        pytester.path.joinpath("test_orders.http.json").write_text(json.dumps(_regions("['eu', 'us']")))
+        result = pytester.runpytest("--tb=short")
+        result.stdout.fnmatch_lines(["*ERROR collecting test_orders.http.json*", "conftest.py:2: in pytest_generate_tests", "E   RuntimeError: no values"])
+        result.stdout.no_fnmatch_line("*scenario_hooks.py:*: in pytest_generate_tests")
+
+    REFUSED = (
+        "*ERROR collecting test_orders.http.json*",
+        "With pytest * pytest-httpchain cannot tell which parameter set 'test 0 - login?eu?' has: "
+        "its call was not in the metafunc's '_calls' when the pytest_generate_tests hooks had run",
+    )
+
+    def test_a_pytest_without_the_calls_fails_a_scenario_run_once_per_value(self, pytester, monkeypatch):
+        """None is recorded then (`chains.call_positions`), and the
+        scenario's collection fails by the name they are read under. One
+        whose only parameters are a stage's own needs none, and is
+        collected."""
+        monkeypatch.setattr(scenario_hooks, "call_positions", lambda metafunc: call_positions(SimpleNamespace()))  # type: ignore[arg-type]
+        pytester.path.joinpath("test_orders.http.json").write_text(json.dumps(_regions("['eu', 'us']")))
+        pytester.path.joinpath("test_sizes.http.json").write_text(
+            json.dumps(_regions("['eu', 'us']") | {"fixtures": [], "marks": [], "substitutions": [{"vars": {"region": "eu"}}]})
+        )
+        result = pytester.runpytest("--collect-only", "-q")
+        result.stdout.fnmatch_lines(["test_sizes.http.json::sizes::test 0 - login", "test_sizes.http.json::sizes::test 1 - create?s?", *self.REFUSED])
+        result.assert_outcomes(errors=1)
+
+    @pytest.mark.parametrize(
+        "hookimpl", ["wrapper=True", "wrapper=True, tryfirst=True", "hookwrapper=True, tryfirst=True"], ids=["wrapper", "tryfirst-wrapper", "tryfirst-old-style-wrapper"]
+    )
+    @pytest.mark.parametrize(
+        ("scope", "collected"),
+        [
+            # They split the scenario into runs.
+            ("class", ["login[eu]", "create[s-eu]", "create[l-eu]", "read[eu]", "login[us]", "create[s-us]", "create[l-us]", "read[us]"]),
+            # They repeat each stage in place, as its own ``parametrize`` does.
+            ("function", ["login[eu]", "login[us]", "create[s-eu]", "create[s-us]", "create[l-eu]", "create[l-us]", "read[eu]", "read[us]"]),
+        ],
+        ids=["for-the-class", "for-the-function"],
+    )
+    def test_a_call_made_once_the_other_hooks_have_returned(self, pytester, hookimpl, scope, collected):
+        """A wrapper of ``pytest_generate_tests`` can parametrize after its
+        ``yield``, and the calls of one that is tryfirst come after all those
+        of the hooks registered before it. This one's are read all the same,
+        though its conftest is loaded once a first scenario is collected: the
+        plugin's hook is registered later still."""
+        subdirectory = pytester.mkdir("zone")
+        subdirectory.joinpath("conftest.py").write_text(
+            "import pytest\n\n"
+            f"@pytest.hookimpl({hookimpl})\n"
+            "def pytest_generate_tests(metafunc):\n"
+            "    result = yield\n"
+            f"    metafunc.parametrize('region', ['eu', 'us'], scope='{scope}')\n" + ("    return result\n" if "hookwrapper" not in hookimpl else "")
+        )
+        subdirectory.joinpath("test_orders.http.json").write_text(json.dumps(_regions("") | {"marks": []}))
+        pytester.path.joinpath("test_first.http.json").write_text(json.dumps(_regions("['eu', 'us']")))
+        result = pytester.runpytest("--collect-only", "-q")
+        result.assert_outcomes()
+        found = re.findall(r"^(test_first|zone/test_orders)\.http\.json::\w+::test \d - (.+)$", result.stdout.str(), re.MULTILINE)
+        assert [file for file, _ in found] == ["test_first"] * 8 + ["zone/test_orders"] * 8
+        assert [stage for file, stage in found if file != "test_first"] == collected
+
+
 class TestFixtureScopes:
     def test_closest_definition_without_parametrize(self):
         item = SimpleNamespace(_fixtureinfo=SimpleNamespace(name2fixturedefs={"resource": [SimpleNamespace(scope="session"), SimpleNamespace(scope="class")], "missing": []}))
@@ -49,6 +277,12 @@ class TestFixtureScopes:
 
     def test_missing_fixture_info_is_unknown(self):
         assert _fixture_scopes(SimpleNamespace()) == {}
+
+    def test_a_callspec_without_its_scopes_is_refused(self):
+        """Read as the chains' are (`chains.param_scopes`)."""
+        item = SimpleNamespace(_fixtureinfo=SimpleNamespace(name2fixturedefs={}), callspec=SimpleNamespace())
+        with pytest.raises(pytest.Collector.CollectError, match="'_arg2scope', which SimpleNamespace does not have"):
+            _fixture_scopes(item)
 
 
 class TestGivenParameters:
@@ -357,23 +591,37 @@ class TestReportSectionsBuiltOnlyWhenShown:
     suite of thousands of passing stages nothing ever prints the result — but
     -rA/-rP do print it, so the guard must not cost those runs their output."""
 
+    @staticmethod
+    def _report(outcome: str, *, wasxfail: bool = False) -> pytest.TestReport:
+        """A stage's report as pytest's skipping plugin leaves it: an expected
+        failure's is ``skipped`` and has the reason."""
+        report = pytest.TestReport("t::s", ("t", 0, "s"), {}, outcome, None, "call")
+        if wasxfail:
+            report.wasxfail = "known bug"
+        return report
+
     @pytest.mark.parametrize(
-        ("args", "failed", "expected"),
+        ("args", "outcome", "wasxfail", "expected"),
         [
-            pytest.param((), True, True, id="failed"),
+            pytest.param((), "failed", False, True, id="failed"),
             # Default reportchars ('fE') renders no PASSES block at all.
-            pytest.param((), False, False, id="passed-default"),
-            pytest.param(("-rA",), False, True, id="passed-rA"),
-            pytest.param(("-rP",), False, True, id="passed-rP"),
-            pytest.param(("-rfEP",), False, True, id="passed-rfEP"),
-            # --xfail-tb renders the XFAILURES block, whose reports are 'skipped'.
-            pytest.param(("--xfail-tb",), False, True, id="xfail-tb"),
+            pytest.param((), "passed", False, False, id="passed-default"),
+            pytest.param(("-rA",), "passed", False, True, id="passed-rA"),
+            pytest.param(("-rP",), "passed", False, True, id="passed-rP"),
+            pytest.param(("-rfEP",), "passed", False, True, id="passed-rfEP"),
+            # --xfail-tb renders the XFAILURES block, whose reports are
+            # 'skipped', and no other report's sections.
+            pytest.param(("--xfail-tb",), "skipped", True, True, id="xfailed-xfail-tb"),
+            pytest.param((), "skipped", True, False, id="xfailed-default"),
+            pytest.param(("--xfail-tb",), "passed", False, False, id="passed-xfail-tb"),
+            pytest.param(("--xfail-tb",), "skipped", False, False, id="skipped-xfail-tb"),
+            pytest.param(("--xfail-tb",), "passed", True, False, id="xpassed-xfail-tb"),
         ],
     )
-    def test_sections_will_be_shown(self, pytester, args, failed, expected):
-        assert _sections_will_be_shown(pytester.parseconfigure(*args), MagicMock(failed=failed)) is expected
+    def test_sections_will_be_shown(self, pytester, args, outcome, wasxfail, expected):
+        assert _sections_will_be_shown(pytester.parseconfigure(*args), self._report(outcome, wasxfail=wasxfail)) is expected
 
-    @pytest.mark.parametrize(("args", "shown"), [((), False), (("-rP",), True), (("-rA",), True), (("--xfail-tb",), True)], ids=["default", "rP", "rA", "xfail-tb"])
+    @pytest.mark.parametrize(("args", "shown"), [((), False), (("-rP",), True), (("-rA",), True), (("--xfail-tb",), False)], ids=["default", "rP", "rA", "xfail-tb"])
     def test_passed_sections_shown(self, pytester, args, shown):
         """What a connection stage that passes goes by for its snapshot
         (`Carrier.snapshot_passed_exchanges`): in full only where pytest
@@ -418,14 +666,15 @@ class TestReportSectionsBuiltOnlyWhenShown:
         tell what will be shown, so it must not drop anything."""
         config = pytester.parseconfigure()
         config.pluginmanager.unregister(name="terminalreporter")
-        assert _sections_will_be_shown(config, MagicMock(failed=False))
+        assert _sections_will_be_shown(config, self._report("passed"))
 
     @staticmethod
     def _run_hook(
-        config, *, failed: bool, request: httpx.Request | None = None, history: list[httpx.Response] | None = None, stats: ParallelStats | None = None
+        config, *, failed: bool, xfailed: bool = False, request: httpx.Request | None = None, history: list[httpx.Response] | None = None, stats: ParallelStats | None = None
     ) -> list[tuple[str, str]]:
         """Drive the report hook over one recorded exchange, and a parallel
-        stage's ``stats`` when given, returning the sections it attached."""
+        stage's ``stats`` when given, returning the sections it attached.
+        ``xfailed`` makes the report an expected failure's."""
         if request is None:
             request = httpx.Request("GET", "https://example.com/")
         response = httpx.Response(200, json={"a": 1}, request=request, history=history)
@@ -437,7 +686,9 @@ class TestReportSectionsBuiltOnlyWhenShown:
             last_parallel_stats = stats
 
         _start_scenario_hooks(config)
-        report = MagicMock(failed=failed, skipped=False, sections=[])
+        report = MagicMock(failed=failed, skipped=xfailed, sections=[])
+        if not xfailed:
+            del report.wasxfail
         # `cls` is reserved by Mock's own constructor, so it is set afterwards.
         item = MagicMock(config=config, nodeid="t::s")
         item.cls = _Scenario
@@ -453,10 +704,16 @@ class TestReportSectionsBuiltOnlyWhenShown:
             pytest.param((), False, [], id="passed"),
             pytest.param((), True, ["HTTP Request", "HTTP Request (curl)", "HTTP Response"], id="failed"),
             pytest.param(("-rA",), False, ["HTTP Request", "HTTP Request (curl)", "HTTP Response"], id="passed-with-rA"),
+            # pytest prints an expected failure's sections then, no passing stage's.
+            pytest.param(("--xfail-tb",), False, [], id="passed-with-xfail-tb"),
         ],
     )
     def test_hook_formats_only_when_the_sections_will_be_read(self, pytester, args, failed, expected):
         assert [title for title, _ in self._run_hook(pytester.parseconfigure(*args), failed=failed)] == expected
+
+    @pytest.mark.parametrize(("args", "expected"), [((), []), (("--xfail-tb",), ["HTTP Request", "HTTP Request (curl)", "HTTP Response"])], ids=["default", "xfail-tb"])
+    def test_hook_formats_an_expected_failure_under_xfail_tb(self, pytester, args, expected):
+        assert [title for title, _ in self._run_hook(pytester.parseconfigure(*args), failed=False, xfailed=True)] == expected
 
     @pytest.mark.parametrize(
         ("args", "shown"),
@@ -499,6 +756,42 @@ class TestReportSectionsBuiltOnlyWhenShown:
 
         assert [title for title, _ in sections] == ["HTTP Request", "HTTP Request (curl)", "HTTP Response"]
         assert [record.getMessage().split(": ", 1)[0] for record in caplog.records] == ["Failed to write HAR file for t::s"]
+
+
+class TestSkipIsReportedWhereTheStageIs:
+    """pytest reports a skip at the line that raised it, which ``-rs`` folds
+    the skipped tests by: for a stage the plugin skips, a line of the plugin,
+    the same for every scenario. It is the stage that is skipped, so the
+    report says where that is, as pytest says of a test its skip mark skipped."""
+
+    SCENARIO = Path("/project/tests/test_orders.http.json")
+
+    @classmethod
+    def _reported(cls, pytester, longrepr: Any) -> Any:
+        """What the report hook leaves as the ``longrepr`` of a skipped
+        stage's report."""
+        config = pytester.parseconfigure()
+        _start_scenario_hooks(config)
+        report = pytest.TestReport("t::s", ("t", 0, "s"), {}, "skipped", longrepr, "call")
+        item = MagicMock(config=config, nodeid="t::s", reportinfo=lambda: (cls.SCENARIO, 0, "orders.test 1 - create"))
+        # `cls` is reserved by Mock's own constructor, so it is set afterwards.
+        item.cls = type("_Scenario", (Carrier,), {})
+        hook = pytest_runtest_makereport(item, MagicMock(when="call"))
+        hook.send(None)
+        with pytest.raises(StopIteration):
+            hook.send(report)
+        return report.longrepr
+
+    def test_a_skip_the_plugin_raised(self, pytester):
+        """On the line after the item's, which counts from 0, as pytest has
+        it for a skip mark."""
+        assert self._reported(pytester, (carrier_module.__file__, 1098, "Skipped: Flow aborted")) == (str(self.SCENARIO), 1, "Skipped: Flow aborted")
+
+    def test_a_skip_user_code_raised_stays_on_its_line(self, pytester):
+        """``pytest.skip()`` in a user function: the line that called it says
+        more than the stage does."""
+        raised = ("/project/tests/helpers.py", 12, "Skipped: no sandbox")
+        assert self._reported(pytester, raised) == raised
 
 
 def test_no_dependency_is_taken_for_a_user_function():

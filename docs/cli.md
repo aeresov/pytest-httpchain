@@ -10,6 +10,16 @@ runs at pytest collection time. Every command reads a file as collection does,
 [comments and trailing commas](usage/scenarios.md#comments-and-trailing-commas)
 included, whether it is named `.json` or `.jsonc`.
 
+What a command prints to be kept as a file (`schema`, `resolve`, `graph`,
+`--format json`, and an `import` without `--output`) is UTF-8 whatever the
+platform's encoding, as every file the plugin reads is, and `import` reads
+standard input as UTF-8 too. A report for a reader (`validate` and `show` as
+text, and the messages on stderr) is written in the encoding of the terminal,
+pipe or file it goes to, which on Windows is a code page for the last two up to
+Python 3.14: a character that encoding lacks is written as an escape
+(`\u0441`). Windows PowerShell's `>` writes UTF-16 whatever a command printed:
+there, write an import with `--output`.
+
 If you only want to try one, `uvx pytest-httpchain --help` needs no install:
 
 ```bash
@@ -72,7 +82,16 @@ pytest-httpchain validate tests/test_login.http.json tests/test_orders.http.json
 ```
 
 A file you name is validated whatever its name. One named anything but `.json`
-or `.jsonc` gets an `HTTPCHAIN013` warning: pytest would not collect it.
+or `.jsonc` gets an `HTTPCHAIN013` warning: pytest would not collect it. Nor
+would it collect one not named `test_<name>.<suffix>.json` or `.jsonc`, by
+`--suffix` or else the suffix your pytest configuration sets: the text report
+says so under the file, in a `note:` line. A file the default root does not
+hold (see [Common options](#common-options)), as when one run names the files
+of two projects side by side, is judged by the suffix its own project's
+configuration sets, unless `--suffix` or `--root-path` is given. A project
+inside that root, with a configuration of its own, is judged by the root's
+suffix: one pytest run on these paths collects by it. A note is no finding: it
+changes neither the exit code nor the JSON payload.
 
 Findings carry a stable `HTTPCHAINxxx` code and a severity — see
 [Validation diagnostics](diagnostics.md) for the full table.
@@ -83,7 +102,7 @@ Findings carry a stable `HTTPCHAINxxx` code and a severity — see
 | `--strict` | Treat warnings as failures for the exit code. |
 | `--suffix SUFFIX` | Search directories for `test_<name>.<SUFFIX>.json` and `.jsonc` files. Default: the `httpchain_suffix` your pytest configuration sets, else `http` (see [Directories](#directories)). |
 | `--deep` | Also import your `module:func` references and check their signatures, import each connection's adapter class and check it has the methods the plugin calls, taking the arguments it passes, and a constructor that takes the connection's `params` (`HTTPCHAIN046`, see [Writing an adapter](usage/connections.md#writing-an-adapter)), and confirm referenced files and schema files exist. A body schema is followed as the runtime follows it: its JSON pointer must resolve, the schema it selects must be valid, and every `$ref` and `$dynamicRef` it reaches must resolve to a valid schema, locally and under the path rules a scenario's `$include` keeps (`--root-path`, `--ref-parent-traversal-depth`) (see [JSON Schema validation](usage/responses.md#a-schema-inside-a-document-openapi-and-shared-schema-files)). |
-| `--syspath DIR` | Extra directory on `sys.path` for `--deep` import resolution. Repeatable. The directories go to the front of `sys.path` in the order given, and the current directory after them, as pytest puts its [`pythonpath`](https://docs.pytest.org/en/stable/reference/reference.html#confval-pythonpath) entries ahead of the current directory under `python -m pytest`: a module two of them hold is imported from the first, one already on `sys.path` (`PYTHONPATH`) among them. In pytest's default import mode, a run also puts the directory it imports each `conftest.py` and test module from ahead of its `pythonpath` entries: their own, or for one in a package, the directory above the outermost package that holds it. Give such a directory first, for `--deep` to check the copy the run imports. |
+| `--syspath DIR` | Extra directory on `sys.path` for `--deep` import resolution. Repeatable. The directories go to the front of `sys.path` in the order given, then the ones your pytest configuration's [`pythonpath`](https://docs.pytest.org/en/stable/reference/reference.html#confval-pythonpath) names, and the current directory after them, as pytest puts its `pythonpath` entries ahead of the current directory under `python -m pytest`: a module two of them hold is imported from the first, one already on `sys.path` (`PYTHONPATH`) among them. In pytest's default import mode, a run also puts the directory it imports each `conftest.py` and test module from ahead of its `pythonpath` entries: their own, or for one in a package, the directory above the outermost package that holds it. Give such a directory first, for `--deep` to check the copy the run imports. |
 
 `--deep` imports your code, which is why it is opt-in and never runs at pytest
 collection time:
@@ -92,9 +111,40 @@ collection time:
 pytest-httpchain validate --deep --strict --syspath tests tests/
 ```
 
-`validate` does not read pytest's `pythonpath` setting, which says
-[where a run finds your modules](usage/substitutions.md#where-the-module-is-found):
-give the directories it names with `--syspath`.
+`validate --deep` reads pytest's `pythonpath` setting, which says
+[where a run finds your modules](usage/substitutions.md#where-the-module-is-found),
+from the configuration file pytest would read for the same paths (see
+[Directories](#directories)), each entry taken from that file's directory, as
+pytest takes it. `--syspath` is for a directory the setting does not name
+(`validate` reads neither `-o` nor `PYTEST_ADDOPTS`). A `pythonpath` pytest
+would refuse stops the command with an `error:` line before anything is
+checked, as it stops pytest.
+
+Where one command names the files of two projects, a file the default root does
+not hold (see [Common options](#common-options)) takes the `pythonpath` its own
+project's configuration sets, as it takes that project's root, unless
+`--root-path` is given. Each file is then checked against its own project's
+modules, also where both projects have a module of the same name: the files that
+import from the same directories are checked together, and before the next ones,
+every module imported so far is forgotten but those of the standard library and
+of installed packages (below a `site-packages` or `dist-packages` directory).
+One command for two projects can still report something else than one command for
+each:
+
+- A module that both projects import, from a directory both list, through an
+  editable install, or from an installed package the earlier project adds modules
+  of its own to, is imported once for each, and its import-time code runs again
+  in the same process. Where it may run only once (it registers a metric, say),
+  the second project's file gets a finding it does not get alone, `HTTPCHAIN022`,
+  or `HTTPCHAIN046` for an adapter.
+- An installed package stays imported, as an earlier project's code left it: with
+  the settings it read, a metric registered in it, or another name it was given
+  (`pymysql.install_as_MySQLdb()`). A later project that needs other settings,
+  registers a metric of the same name, or has a module or a version of its own
+  under the package's name is checked against what is there, and can get a finding
+  it does not get alone, or miss one.
+
+Validate such projects with one command each.
 
 In the JSON payload, the top-level `valid` is the gate result — it matches the
 exit code and accounts for `--strict` — while each file's own `result.valid` is
@@ -317,7 +367,13 @@ neither on is the command's (its name `curl`, a URL, or a curl option such as
 the answer, not the scenario's); an argument holding a whole command followed
 by more is refused, saying so. The text is read with POSIX shell (bash)
 quoting: single and double quotes, `$'...'`, a `\` before a line break (or a
-CRLF), `#` comments. A `$VAR` is not expanded, with a warning. Text holding
+CRLF), `#` comments. A `$VAR` is not expanded, with a warning. What a browser
+copies a request as for another shell or language is not read: a curl command
+for Windows' cmd.exe ("Copy as cURL (cmd)", with its `^`), a PowerShell
+`Invoke-WebRequest` or a JavaScript `fetch()` call. Where a command that is
+refused looks like one of them, given as text or as the words a shell made of
+it, the error says which, before what the reading refused it for. Copy the
+request as "cURL (bash)". Text holding
 several commands, one per line or after `;` or `&&`, each with `curl`, makes
 a stage of each. A line that is not one (`which curl`, `apt-get install -y
 curl`: a `curl` with nothing after it names no curl command) is refused by its
@@ -388,14 +444,14 @@ The options that shape the request are mapped as curl would send it:
 
 | curl | Scenario |
 | --- | --- |
-| URL (or `--url`), `-X`/`--request`, `-I`/`--head`, `-G`/`--get` | `url` and `method`, as curl picks it: `POST` with a body, `GET` with `-G`, which moves the data to the query (the `Content-Type` and `Accept` a `--json` gives stay on the request, as curl sends them). A word curl takes for a URL whose host has no dot or port (and is not `localhost`) is named in a warning: it is most likely no URL |
+| URL (or `--url`), `-X`/`--request`, `-I`/`--head`, `-G`/`--get` | `url` and `method`, as curl picks it: `POST` with a body, `GET` with `-G`, which moves the data to the query (the `Content-Type` and `Accept` a `--json` gives stay on the request, as curl sends them). A word curl takes for a URL whose host has no dot or port (and is not `localhost`) is named in a warning: it is most likely no URL. The scheme is read as curl reads it, one to three slashes after it alike (`https:/host` is `https://host`). A URL curl refuses as malformed is refused: one holding a space or a control character (a line break inside a quoted URL), one with more than three slashes after its scheme, and a `^` or a `` ` `` alone, which is the line continuation of cmd.exe or PowerShell. A space after a `$(`, a `${` or a backtick is no reason to refuse one: it can be the shell's, as in `$(date +%s)`, and the URL is imported with the expansion left in it (text in single quotes that looks like one too) |
 | URL globbing, `-g`/`--globoff` | a stage per URL curl makes of one with sets and ranges (`{a,b}`, `[1-3]`, `[01-10:2]`, `[a-z]`), with a warning; a URL curl refuses (`{}`, `[x]`) or one making more than 100 requests is refused. `-g` sends the URL as written, and so do an IPv6 address's brackets and `[]` |
 | `-:`/`--next` | the requests after it, with options of their own, as curl sends them; a `-:` in a cluster (`-L:`) ends the request there too, and the rest of that word, which curl does not read, is ignored with a warning |
 | `-H`/`--header` | `headers`; `Name;` sends it empty, and `Name:` removes one curl would send itself, such as its default `Content-Type` |
 | `-d`/`--data`, `--data-ascii`, `--data-raw`, `--data-binary`, `--data-urlencode`, `--json` | the body, joined and encoded as curl does (a `&` before each piece but the first, none before a `--json` one), with the type curl gives it: `application/x-www-form-urlencoded` unless `-H` says otherwise, `application/json` (and an `Accept` of it) when a `--json` gives any of it, also where the import leaves that data out. The file `--data-binary @file` and `--json @file` send as it is is a `binary` body, read when the stage runs. From `-d @file` and `--data-ascii @file` curl strips the line breaks (and NUL bytes), so the import reads that file now, from the directory it runs in, and writes its content as any other data; one it cannot read is a `binary` body, sent as it is, with a warning. `@-` reads standard input, where the text gives it (see above) |
 | `-F`/`--form`, `--form-string` | a `multipart` body: `name=value` a field, `name=@path` a file (the path as written, with its `;type=` and `;filename=`), `name=<path` a part holding the file's content |
 | `--url-query` | `params` |
-| `-u`/`--user` (`--basic`, `--digest`), `--oauth2-bearer` | `auth` (see [Secrets](#secrets)) |
+| `-u`/`--user` (`--basic`, `--digest`), `--oauth2-bearer` | `auth` (see [Secrets](#secrets)); beside `--ntlm`, `--negotiate`, `--anyauth` or `--aws-sigv4`, with which curl does not send `-u`'s credentials (or the URL's) as Basic up front (it sends them by that scheme or by the one the server asks for, which may be Basic, or signs the request with them), they are left out with a warning: add the `auth` the server takes |
 | `-A`/`--user-agent`, `-e`/`--referer`, `-b`/`--cookie` | the `User-Agent`, `Referer` and `Cookie` headers; `-A ''`, which removes curl's `User-Agent`, writes none (httpx sends its own); a `Cookie` header given with `-H` replaces `-b`'s cookies, as curl sends it, with a warning |
 | `-L`/`--location` | redirects followed; without it, as with curl, they are not (`client.follow_redirects: false`, and `allow_redirects: true` on the requests that had `-L`) |
 | `-k`/`--insecure` | `ssl.verify: false`, which is the scenario's: for every request, with a note when only some had `-k` |

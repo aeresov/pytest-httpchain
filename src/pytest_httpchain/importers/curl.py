@@ -33,14 +33,16 @@ starting the next request. The options that shape the request are mapped
 (`_IGNORED`; ``-o``, which may be meant as the import's own, with a warning),
 and any other is ignored with a warning naming it: a curl option the importer
 does not map (its value skipped, as curl would read it), or one curl does not
-have. A URL is globbed as curl globs it (`_globbed`), unless ``-g``.
+have. A URL is globbed as curl globs it (`_globbed`), unless ``-g``, its
+scheme is found as curl finds it, and one curl refuses as malformed is
+refused (`_requests`).
 """
 
 import itertools
 import math
 import re
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
@@ -158,6 +160,12 @@ _OTHER_BOOLEAN = frozenset(
         "tftp-no-options", "tlsv1", "tlsv1.0", "tlsv1.1", "tlsv1.2", "tlsv1.3", "tr-encoding", "use-ascii", "version", "xattr",
     }
 )  # fmt: skip
+
+# The options among those that say how curl authenticates: with one, it sends
+# `-u`'s credentials by that scheme, by the one the server asks for
+# (`--anyauth`), or signs the request with them (`--aws-sigv4`), and never as
+# Basic up front, `--basic` given or not.
+_OTHER_AUTH = frozenset({"anyauth", "aws-sigv4", "negotiate", "ntlm", "ntlm-wb"})
 
 # The short letters of the options the importer does not map, and the long
 # name each stands for.
@@ -498,8 +506,8 @@ def split_commands(text: str, *, hash_prompts: bool = False) -> tuple[list[list[
     pipelines = reader.read()
     warnings = []
     if reader.expansions:
-        names = ", ".join(dict.fromkeys(reader.expansions))
-        warnings.append(f"The curl command uses shell expansions, which are not expanded: {names} is imported as written")
+        names = dict.fromkeys(reader.expansions)
+        warnings.append(f"The curl command uses shell expansions, which are not expanded: {', '.join(names)} {'is' if len(names) == 1 else 'are'} imported as written")
     return pipelines, warnings
 
 
@@ -519,6 +527,8 @@ class _Options:
     query: list[str] = field(default_factory=list)
     user: str | None = None
     digest: bool = False
+    # The authentication options the importer does not map (`_OTHER_AUTH`), as written.
+    schemes: list[str] = field(default_factory=list)
     bearer: str | None = None
     agent: str | None = None
     referer: str | None = None
@@ -627,14 +637,15 @@ def _form_part(argument: str, literal: bool, options: _Options, warnings: list[s
 
 def _read_options(words: list[str], warnings: list[str]) -> tuple[_Options, list[str] | None]:
     """One request's options (see the module docstring), and the words after
-    a ``-:`` in a cluster (``-L:``), or None where none came.
+    its ``--next`` or ``-:``, in a cluster too (``-L:``), or None where none
+    came.
 
-    That ``-:`` is curl's ``--next`` as a letter, which ends the request: the
-    words after it are the next request's, for the caller to read as such.
-    curl reads no more of the cluster after it (``-:k`` sets ``-k`` for
-    neither request), and neither does this, with a warning naming what is
-    left out. A ``--next`` or ``-:`` that is a word of its own is split on
-    before the options are read (`_arguments_requests`).
+    That ends the request: the words after it are the next request's, for
+    the caller to read as such. It does so where an option may stand: the
+    word after an option taking a value is that value, as curl reads it
+    (``--data-raw -:``). ``-:`` is ``--next`` as a letter, and curl reads no
+    more of a cluster after it (``-:k`` sets ``-k`` for neither request);
+    neither does this, with a warning naming what is left out.
     """
     options = _Options()
     unmapped: list[str] = []
@@ -661,6 +672,8 @@ def _read_options(words: list[str], warnings: list[str]) -> tuple[_Options, list
             _apply(options, name, value, warnings)
         elif name not in _IGNORED:
             unmapped.append(written)
+            if name in _OTHER_AUTH:
+                options.schemes.append(written)
         elif value is not None:
             _ignore(written, value, warnings)
 
@@ -669,7 +682,9 @@ def _read_options(words: list[str], warnings: list[str]) -> tuple[_Options, list
         i += 1
         if word.startswith("--") and len(word) > 2:
             name = word[2:]
-            if name in _TAKES_VALUE:
+            if name == "next":
+                following = words[i:]
+            elif name in _TAKES_VALUE:
                 take(name, word, "")
             elif name.startswith("no-"):
                 unmapped.append(word)
@@ -1040,15 +1055,19 @@ def parse_curl_words(words: list[str], *, data_dir: Path | None = None) -> tuple
     ``data_dir`` is where ``-d @file`` reads its file (see `_body`).
 
     Raises `ImportSourceError` for a command that is no curl command or
-    sends no request: no URL, a URL that is not http(s), an option missing
-    its value.
+    sends no request: no URL, a URL that is not http(s) or that curl
+    refuses, an option missing its value; where the words look like another
+    copy of the request (`_OTHER_COPIES`), the error says which.
     """
-    found = _curl_words(words, nameless=True)
-    if found is None:
-        raise ImportSourceError(f"The command is not a curl command: {shlex.join(words)[:60]!r}")
-    arguments, before = found
-    warnings = [f"Ignored what comes before curl: {' '.join(before)}"] if before else []
-    requests, more = _arguments_requests(arguments, data_dir, None)
+    try:
+        found = _curl_words(words, nameless=True)
+        if found is None:
+            raise ImportSourceError(f"The command is not a curl command: {shlex.join(words)[:60]!r}")
+        arguments, before = found
+        warnings = [f"Ignored what comes before curl: {' '.join(before)}"] if before else []
+        requests, more = _arguments_requests(arguments, data_dir, None)
+    except ImportSourceError as e:
+        raise _refusal(e, "The command", " ".join(words), words) from None
     return requests, warnings + more
 
 
@@ -1057,21 +1076,67 @@ def _arguments_requests(arguments: list[str], data_dir: Path | None, stdin: Stdi
     warnings: list[str] = []
     source = _Input(stdin)
     requests: list[RecordedRequest] = []
-    groups: list[list[str]] = [[]]
-    for word in arguments:
-        if word in ("--next", "-:"):
-            groups.append([])
-        else:
-            groups[-1].append(word)
-    for group in groups:
-        # A -: in a cluster ends a request within the group (`_read_options`).
-        words: list[str] | None = group
-        while words is not None:
-            options, words = _read_options(words, warnings)
-            requests += _requests(options, warnings, data_dir, source)
+    # A --next or -: ends a request, the words after it the next one's (`_read_options`).
+    words: list[str] | None = arguments
+    while words is not None:
+        options, words = _read_options(words, warnings)
+        requests += _requests(options, warnings, data_dir, source)
     if stdin is not None and not source.used:
         warnings.append(f"Ignored {stdin.what}: the curl command reads no data from standard input (@-)")
     return requests, warnings
+
+
+class _UnquotedError(ImportSourceError):
+    """A URL refused without quoting it, for the password and the keys it
+    can hold: its command is not quoted either (`_pipeline_requests`).
+    ``continuation`` is the URL where it is another shell's line
+    continuation alone, which the message does name."""
+
+    def __init__(self, message: str, continuation: str = "") -> None:
+        super().__init__(message)
+        self.continuation = continuation
+
+
+# What curl refuses a URL for holding, anywhere in it: a control character,
+# a space. `urlsplit` drops a tab and a line break wherever they are, and
+# any of these before the URL: read on, a word holding one has its scheme
+# and its credentials elsewhere than it shows them.
+_URL_JUNK = re.compile(r"[\x00-\x20\x7f]")
+# What starts a shell expansion that can hold blanks: a command substitution
+# or arithmetic, a parameter's `${NAME:-a b}`, a substitution in backticks.
+_MAY_HOLD_BLANKS = re.compile(r"\$[({]|`")
+# A URL's scheme as curl finds one: a name, a colon and slashes, of which
+# it takes one to three alike.
+_URL_SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*):(/+)")
+# A word that starts with no such scheme and a :// all the same, before any
+# path, query or fragment: some text around a URL (a cmd copy's
+# ^https://...^), not a host, which curl refuses too.
+_TEXT_AROUND_A_URL = re.compile(r"[^/?#]*://")
+# A URL whose scheme is not written name://: http: or https: with another
+# number of slashes after it, or another name with one, which can be a
+# user's before a password (alice:/pw@host). Its refusal does not quote it,
+# as any other URL's does.
+_UNQUOTED_URL = re.compile(r"https?:(?!//[^/])|[a-z][a-z0-9+.-]*:/(?!/)", re.IGNORECASE)
+
+
+def _url_word(word: str) -> str:
+    """``word``, which curl takes for a URL, unless curl refuses it for what
+    it holds. Blanks are the URL's own up to a shell expansion that can hold
+    some (`_MAY_HOLD_BLANKS`). From there on they can be the shell's, which
+    puts the expansion's value there, so that curl sees none of them: where
+    it ends is not looked for, as its quotes and what is nested in it would
+    have to be read as the shell does. A line break or a tab there is given
+    as a space, which `urlsplit` keeps. Nor is it known here whether the
+    shell expanded it at all: one in single quotes is taken for one too."""
+    expansion = _MAY_HOLD_BLANKS.search(word)
+    start = len(word) if expansion is None else expansion.start()
+    word = word[:start] + re.sub(r"[\t\r\n]", " ", word[start:])
+    junk = _URL_JUNK.search(word[:start]) or _URL_JUNK.search(word[start:].replace(" ", ""))
+    if junk is None:
+        return word
+    if junk[0] == " ":
+        raise _UnquotedError("The curl command's URL holds a space, which curl refuses: write it as %20")
+    raise _UnquotedError(f"The curl command's URL holds a control character ({junk[0]!r}), which curl refuses")
 
 
 def _requests(options: _Options, warnings: list[str], data_dir: Path | None, source: _Input) -> list[RecordedRequest]:
@@ -1120,29 +1185,60 @@ def _requests(options: _Options, warnings: list[str], data_dir: Path | None, sou
         cookies = []
 
     user = None
-    if options.user is not None:
+    # The credentials curl does not send as Basic up front (see `_OTHER_AUTH`),
+    # which is what a scenario would make of them: left out, with a warning.
+    left_out = None
+    if options.user is not None and options.schemes:
+        left_out = "the -u credentials"
+    elif options.user is not None:
         name, colon, password = options.user.partition(":")
         user = (name, password if colon else None)
 
     # The -G data and the --url-query, which curl adds to every URL's query.
     extra = "&".join(piece for piece in [query, *options.query] if piece)
-    urls = [url for word in options.urls for url in ([word] if options.globoff else _globbed(word, warnings))]
+    words = map(_url_word, options.urls)
+    urls = [url for word in words for url in ([word] if options.globoff else _globbed(word, warnings))]
     requests = []
     for written in urls:
-        # curl's default scheme.
-        schemeless = "://" not in written
-        url = f"http://{written}" if schemeless else written
+        if written in ("^", "`"):
+            # The line continuation of cmd.exe, and of PowerShell, a word in
+            # any other shell: curl refuses it, and no URL a scenario takes
+            # is made of it.
+            raise _UnquotedError(f"The curl command's URL {written!r} is no URL", written)
+        scheme = _URL_SCHEME.match(written)
+        # No scheme is put before some text around a URL. A :// further on
+        # is a host's path's, its query's (?next=https://...) or its
+        # fragment's, as curl has it.
+        schemeless = scheme is None and _TEXT_AROUND_A_URL.match(written) is None
+        if schemeless:
+            # curl's default scheme.
+            url = f"http://{written}"
+        elif scheme is None or scheme[1].lower() not in ("http", "https"):
+            if _UNQUOTED_URL.match(written):
+                raise _UnquotedError("The curl command's URL is not http or https: what comes before its :/ is neither")
+            raise ImportSourceError(f"The curl command's URL {written!r} is not http or https")
+        elif len(scheme[2]) > 3:
+            raise _UnquotedError("The curl command's URL has more than three slashes after its scheme, which curl refuses")
+        else:
+            url = f"{scheme[1]}://{written[scheme.end() :]}"
         try:
             split = urlsplit(url)
         except ValueError as e:
+            if _UNQUOTED_URL.match(written):
+                # Without the parser's words, which can quote what it refuses.
+                raise _UnquotedError("The curl command's URL is no URL: its host, or the credentials before it, are malformed") from None
             raise ImportSourceError(f"The curl command's URL {written!r} is no URL: {e}") from None
-        if split.scheme.lower() not in ("http", "https"):
-            raise ImportSourceError(f"The curl command's URL {url!r} is not http or https")
-        host = split.netloc.rpartition("@")[2]
+        userinfo, at, host = split.netloc.rpartition("@")
         if schemeless and "." not in host and ":" not in host and host.lower() != "localhost":
             # A word taken for a URL that most likely is none: a value of an
             # option curl does not have, a command's word.
             warnings.append(f"Imported {written!r} as the URL {url!r}, as curl reads a word that is no option: if it is no URL, remove it")
+        if at and options.schemes:
+            # The URL's credentials, which curl sends as it does -u's: they
+            # follow the scheme's slashes as `urlsplit` read them, since it
+            # dropped nothing (see `_url_word`).
+            url = url.replace(f"//{userinfo}@", "//", 1)
+            left_out = left_out or "the URL's credentials"
         # curl sends no fragment, and adds -G data and --url-query to the query.
         url = url.partition("#")[0]
         if extra:
@@ -1162,7 +1258,67 @@ def _requests(options: _Options, warnings: list[str], data_dir: Path | None, sou
                 timeout=options.timeout,
             )
         )
+    if left_out is not None:
+        schemes = ", ".join(dict.fromkeys(options.schemes))
+        warnings.append(
+            f"Left out {left_out}, which curl does not send as Basic authentication up front with {schemes}: "
+            "add the auth the server takes to the scenario, a user function for a scheme other than basic and digest"
+        )
     return requests
+
+
+# What a browser's developer tools copy a request as beside a curl command
+# for a POSIX shell, each with what shows it in the text. PowerShell: a line
+# starting with its command, or with the alias iwr a command written by hand
+# has, and its ` continuing a line before a line of options, as around a
+# curl.exe (a POSIX shell's ` ending a line closes a command's text, or
+# opens one for the command on the next). fetch(): the call the text starts
+# with, awaited or its answer given a name. cmd.exe: its ^ ending a line
+# (its continuation) or before a word's quote (its escape). None is read
+# (see `_refusal`).
+_CMD_COPY = """a curl command for Windows' cmd.exe (a browser's "Copy as cURL (cmd)")"""
+_POWERSHELL_COPY = """a PowerShell command (a browser's "Copy as PowerShell")"""
+_OTHER_COPIES: list[tuple[str, re.Pattern[str]]] = [
+    (_POWERSHELL_COPY, re.compile(r"^[ \t]*(?:Invoke-(?:WebRequest|RestMethod)|iwr)\b|[ \t]`[ \t]*\r?\n[ \t]*-", re.MULTILINE | re.IGNORECASE)),
+    ("""a JavaScript fetch() call (a browser's "Copy as fetch")""", re.compile(r"\A\s*(?:(?:const|let|var)\s+[\w$]+\s*=\s*)?(?:await\s+)?fetch\(")),
+    (_CMD_COPY, re.compile(r'(?:^|[ \t])\^(?:"|[ \t]*\r?$)', re.MULTILINE)),
+]
+# PowerShell's ` ending the text as a word after others on its line, which
+# is the first line alone of a curl.exe command written for it. It shows
+# one only in a command refused for a ` where curl takes a URL: the ` that
+# ends any other text closes a POSIX shell's command substitution, or ends
+# a comment or a value.
+_ENDING_BACKTICK = re.compile(r"\S[ \t]+`\s*\Z")
+
+
+def _refusal(error: ImportSourceError, subject: str, text: str, words: Sequence[str] = ()) -> ImportSourceError:
+    """The error for a command the reading refused with ``error``: one
+    saying which of `_OTHER_COPIES` its ``text`` looks like, or ``error``
+    itself where it looks like none. ``words`` are the command's where a
+    shell split it: one that is not cmd.exe takes a cmd copy's quotes and
+    leaves the ``^`` before each, so a word has one at both ends, and the
+    one that ended its line, the last word, which the text ends with, as
+    it does with the backtick that ended a line of PowerShell, which is
+    that only where ``error`` refused a backtick (`_ENDING_BACKTICK`). A
+    word that only starts with a ``^`` is a value of a command for a POSIX
+    shell, a regular expression say.
+
+    The error keeps the reading's own: text for a POSIX shell that is
+    refused for its own reason can hold what shows another copy (a ``^"``
+    in a value, a line of another command), and its reason is then the
+    one to read.
+    """
+    what = next((what for what, shown in _OTHER_COPIES if shown.search(text)), None)
+    if what is None and isinstance(error, _UnquotedError) and error.continuation == "`" and _ENDING_BACKTICK.search(text):
+        what = _POWERSHELL_COPY
+    if what is None and any(len(word) > 1 and word[0] == word[-1] == "^" for word in words):
+        what = _CMD_COPY
+    if what is None:
+        return error
+    return ImportSourceError(
+        f"{subject} looks like {what}, not a curl command for a POSIX shell such as bash, which is what the import reads: "
+        f'copy the request as "cURL (bash)" (read as one for a POSIX shell: {error})'
+    )
 
 
 def parse_curl(text: str, *, data_dir: Path | None = None) -> tuple[list[RecordedRequest], list[str]]:
@@ -1177,7 +1333,21 @@ def parse_curl(text: str, *, data_dir: Path | None = None) -> tuple[list[Recorde
     read as a URL. Text with no command naming curl but a comment that is
     one (``# curl ...``) is a root shell's prompt before a command, read so,
     with a warning.
+
+    Raises `ImportSourceError` for text that does not read as that; where it
+    looks like what a browser copies a request as for another shell or
+    language (`_OTHER_COPIES`), none of which is read, the error says which.
     """
+    try:
+        return _text_requests(text, data_dir)
+    except ImportSourceError as e:
+        # Looked for once the text did not read, no sooner: in a command
+        # that reads, what looks like one of them is a value's text.
+        raise _refusal(e, "The text", text) from None
+
+
+def _text_requests(text: str, data_dir: Path | None) -> tuple[list[RecordedRequest], list[str]]:
+    """`parse_curl` for text read as a POSIX shell reads it."""
     pipelines, warnings = split_commands(text)
     commands = _words(pipelines)
     if not _names_curl(commands):
@@ -1223,9 +1393,13 @@ def _pipeline_requests(pipeline: list[tuple[ShellCommand, list[str]]], number: i
             try:
                 return _curl_in_pipeline(pipeline, index, *found, data_dir)
             except ImportSourceError as e:
-                # Among several commands, name the one that is refused.
+                # Among several commands, name the one that is refused: by
+                # its number alone where the refusal does not quote its URL,
+                # which is in the command.
                 if number is None:
                     raise
+                if isinstance(e, _UnquotedError):
+                    raise _UnquotedError(f"Command {number}: {e}", e.continuation) from None
                 raise ImportSourceError(f"Command {number} ({written[:60]!r}): {e}") from None
     raise ImportSourceError(f"{'The command' if number is None else f'Command {number}'} is not a curl command: {written[:60]!r}")
 

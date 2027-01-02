@@ -18,6 +18,7 @@ Key models:
 
 from pytest_httpchain.models.entities import (
     RETRY_ON,
+    TOLD_BY_A_KEY,
     Auth,
     AuthCredentials,
     Base64Body,
@@ -39,6 +40,7 @@ from pytest_httpchain.models.entities import (
     FunctionsDict,
     FunctionsList,
     FunctionsSubstitution,
+    GraphQL,
     GraphQLBody,
     HeaderMatcher,
     IndividualParameter,
@@ -93,6 +95,7 @@ from pytest_httpchain.models.entities import (
 from pytest_httpchain.models.types import (
     JSON_TYPE_NAMES,
     SchemaFileRef,
+    UnquotedRefusal,
     VarsNamespace,
     check_json_schema,
     is_relative_url,
@@ -101,7 +104,7 @@ from pytest_httpchain.models.types import (
     parse_schema_file_ref,
     regex_group,
 )
-from pytest_httpchain.models.validation_errors import reported, validation_error, without_template_hints
+from pytest_httpchain.models.validation_errors import model_at, reported, validation_error, without_template_hints
 
 __all__ = [
     "Scenario",
@@ -117,6 +120,7 @@ __all__ = [
     "ParallelRepeatConfig",
     "ParallelThresholds",
     "RETRY_ON",
+    "TOLD_BY_A_KEY",
     "RetryConfig",
     "RetryOn",
     "Parameters",
@@ -157,6 +161,7 @@ __all__ = [
     "FileSpec",
     "MultipartBody",
     "Multipart",
+    "GraphQL",
     "GraphQLBody",
     "FunctionsDict",
     "FunctionsList",
@@ -172,6 +177,7 @@ __all__ = [
     "ClientConfig",
     "JSON_TYPE_NAMES",
     "SchemaFileRef",
+    "UnquotedRefusal",
     "VarsNamespace",
     "check_json_schema",
     "is_relative_url",
@@ -185,6 +191,7 @@ __all__ = [
     "validate_rendered_scenario_auth",
     "validate_rendered_expectations",
     "validate_rendered_verify",
+    "model_at",
     "reported",
     "validation_error",
     "without_template_hints",

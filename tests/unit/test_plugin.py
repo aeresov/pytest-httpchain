@@ -2,8 +2,10 @@
 scenario (`scenario_hooks`)."""
 
 import inspect
+import json
 import logging
 import sys
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -158,7 +160,7 @@ def test_a_run_with_scenarios_has_its_hooks_called(pytester, hook, called):
     config = pytester.parseconfigure()
     function = getattr(scenario_hooks, called)
     config.stash[_SCENARIO_HOOKS] = MagicMock(**{called: wrapper if inspect.isgeneratorfunction(function) else lambda *_: calls.append(called)})
-    known = {"config": config, "session": SimpleNamespace(config=config), "item": SimpleNamespace(config=config)}
+    known = {"config": config, "session": SimpleNamespace(config=config), "item": SimpleNamespace(config=config, getparent=lambda _: None)}
     ours = [plugin for plugin in config.pluginmanager.get_plugins() if getattr(plugin, "__module__", getattr(plugin, "__name__", "")) == "pytest_httpchain.plugin"]
     others = [plugin for plugin in config.pluginmanager.get_plugins() if plugin not in ours]
     caller = config.pluginmanager.subset_hook_caller(hook, others)
@@ -168,6 +170,46 @@ def test_a_run_with_scenarios_has_its_hooks_called(pytester, hook, called):
 
 def test_a_failed_report_in_a_run_without_scenarios(pytester):
     _LoggedAborts(pytester.parseconfig()).pytest_runtest_logreport(SimpleNamespace(nodeid="t", failed=True))
+
+
+@pytest.mark.parametrize("beside", [None, "test_a.http.json"], ids=["alone", "beside-a-scenario"])
+@pytest.mark.parametrize(
+    ("fixture", "phase", "passed"),
+    [("raise RuntimeError('no database')", "setup", 0), ("yield\n    raise RuntimeError('no database')", "teardown", 1)],
+    ids=["setup", "teardown"],
+)
+def test_a_python_tests_fixture_error_shows_nothing_of_the_plugin(pytester, fixture, phase, passed, beside):
+    """pytest prints the functions between it and a fixture that is not in
+    the test's own file, and the plugin's hooks wrap every test's setup and
+    teardown, where they do nothing for one that is no stage: the report of
+    a conftest fixture's error began with the plugin's hook in every project
+    that has the plugin installed. In a run that has scenarios too: one test
+    read differently in a full run and under ``--lf``, which left them out."""
+    pytester.makeconftest(f"import pytest\n\n@pytest.fixture\ndef database():\n    {fixture}\n")
+    pytester.makepyfile("def test_plain(database): pass")
+    if beside is not None:
+        (pytester.path / beside).write_text(json.dumps({"stages": [{"name": "s", "marks": ["skip"], "request": {"url": "http://localhost/"}}]}))
+    result = pytester.runpytest("--tb=short")
+    result.assert_outcomes(errors=1, passed=passed, skipped=int(beside is not None))
+    result.stdout.fnmatch_lines([f"*ERROR at {phase} of test_plain*", "conftest.py:*: in database"], consecutive=True)
+    result.stdout.no_fnmatch_line("*pytest_httpchain*")
+
+
+@pytest.mark.parametrize("style", ["short", "native"])
+@pytest.mark.parametrize("scenario", [None, {"stages": [{"name": "s", "request": {"url": "https://x.test"}}]}], ids=["without-scenarios", "beside-a-scenario"])
+def test_a_generate_tests_error_shows_nothing_of_the_plugin(pytester, scenario, style):
+    """The plugin's hook is none of those a Python test is parametrized by
+    (`scenario_hooks._CallPositions`), in a run without scenarios and in one
+    that has collected some: another hook's error is reported as without the
+    plugin, also where pytest prints every function (``--tb=native``)."""
+    pytester.makeconftest("def pytest_generate_tests(metafunc):\n    if metafunc.function.__name__ == 'test_plain':\n        raise RuntimeError('no values')\n")
+    pytester.makepyfile(test_z="def test_plain(): pass")
+    if scenario is not None:
+        pytester.path.joinpath("test_a.http.json").write_text(json.dumps(scenario))
+    result = pytester.runpytest(f"--tb={style}", "--collect-only", "-q")
+    result.stdout.fnmatch_lines(["*ERROR collecting test_z.py*", "*conftest.py*3*in pytest_generate_tests", "*RuntimeError: no values"])
+    result.stdout.no_fnmatch_line("*pytest_httpchain*")
+    assert ("test_a.http.json::a::test 0 - s" in result.stdout.str()) == (scenario is not None)
 
 
 class TestPytestConfigure:
@@ -406,3 +448,31 @@ def test_collect_file_matches(suffix, filename, expected_name):
 )
 def test_collect_file_ignores(suffix, filename):
     assert pytest_collect_file(Path("/some/path") / filename, _collect_parent(suffix)) is None
+
+
+def test_a_warning_on_a_scenario_s_file_is_in_the_scenario_file(pytester):
+    """A module-scoped fixture's ``request.node.warn`` is raised on the
+    scenario's file (`JsonModule.warn`). pytest raises it where the node's
+    Python object is, and the file's is a stand-in module, in no file, so
+    the warnings summary listed it under ``:0``. It is raised in the
+    scenario file, by its whole path as for a Python test's module, on no
+    line of it; and with a filter that makes it an error, the report ends on
+    the line that raised it. What is no warning, pytest still refuses. The
+    scenario's class does the same (`scenario_hooks.JsonClass.warn`, pinned
+    in test_scenario_hooks.py)."""
+    path = pytester.path / "test_orders.http.json"
+    path.write_text(json.dumps({"stages": [{"name": "login", "request": {"url": "https://x.test/login"}, "response": [{"verify": {"status": 200}}]}]}))
+    items, _ = pytester.inline_genitems()
+    node = items[0].getparent(pytest.Module)
+    assert node is not None
+    with pytest.warns(UserWarning, match="recorded twice") as caught:
+        node.warn(UserWarning("recorded twice"))
+    assert [(warning.filename, warning.lineno) for warning in caught] == [(str(path), 0)]
+    with pytest.raises(ValueError, match="warning must be an instance of Warning"):
+        node.warn("recorded twice")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(UserWarning, match="recorded twice") as raised:
+            node.warn(UserWarning("recorded twice"))
+    assert [entry.name for entry in raised.traceback.filter(raised)] == ["test_a_warning_on_a_scenario_s_file_is_in_the_scenario_file"]

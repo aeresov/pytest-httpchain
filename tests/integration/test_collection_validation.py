@@ -4,8 +4,11 @@ so a plain `pytest` run (even `--collect-only`) is the canonical validation gate
 """
 
 import json
+from xml.etree import ElementTree
 
 import pytest
+
+from tests.integration.helpers import stage
 
 
 def _write(pytester, name: str, data: dict) -> None:
@@ -59,6 +62,23 @@ def test_undefined_variable_warns_at_collection(pytester):
     result = pytester.runpytest("--collect-only")
     assert result.ret == 0
     result.stdout.fnmatch_lines(["*ghost*"])
+
+
+def test_a_warning_is_attributed_to_its_scenario_file(pytester):
+    """pytest's warnings summary says where each warning was raised: in the
+    scenario file, not on the line of pytest's own code that collects it. On
+    no line of the file, which pytest would quote: here that is all of it."""
+    _write(
+        pytester,
+        "test_undef.http.json",
+        {"stages": [{"name": "s", "request": {"url": "https://x.test/{{ ghost }}"}, "response": [{"verify": {"status": 200}}]}]},
+    )
+    result = pytester.runpytest("--collect-only")
+    assert result.ret == 0
+    path = pytester.path / "test_undef.http.json"
+    result.stdout.fnmatch_lines(["test_undef.http.json:0", f"  {path}:0: ScenarioValidationWarning: {path}: [[]HTTPCHAIN003[]] Stage 's': *ghost*", ""], consecutive=True)
+    result.stdout.no_fnmatch_line("*runner.py*")
+    result.stdout.no_fnmatch_line('*"stages"*')
 
 
 def test_toplevel_schema_key_collects_clean(pytester):
@@ -189,7 +209,7 @@ def test_unknown_key_fails_collection_with_code(pytester):
     result = pytester.runpytest("--collect-only")
 
     assert result.ret != 0
-    result.stdout.fnmatch_lines(["*HTTPCHAIN000*headerz*Extra inputs are not permitted*"])
+    result.stdout.fnmatch_lines(["*HTTPCHAIN000*headerz*Extra inputs are not permitted; did you mean 'headers'[?]*"])
 
 
 @pytest.mark.parametrize(
@@ -224,3 +244,36 @@ def test_stages_collected_under_narrowed_python_functions(pytester, run_scenario
 
     result.stdout.fnmatch_lines(["*test_save_jmespath*"])
     assert "no tests ran" not in result.stdout.str()
+
+
+def test_a_stage_is_located_in_its_scenario_file(pytester, run_scenario):
+    """Where pytest says a test is: after ``<-`` on a ``-vv`` line, when that
+    is not the file its node id names, and in a JUnit testcase's ``file`` and
+    ``line`` (``junit_family=xunit1``). A stage is in its scenario file, on no
+    line of it that is known, not in the plugin's source."""
+    result = run_scenario({"stages": [stage("a"), stage("b")]}, args=("-vv", "--junitxml=report.xml", "-o", "junit_family=xunit1"))
+    result.assert_outcomes(passed=2)
+    result.stdout.fnmatch_lines(["test_inline.http.json::inline::test 0 - a PASSED*", "test_inline.http.json::inline::test 1 - b PASSED*"])
+    testcases = ElementTree.parse(pytester.path / "report.xml").iter("testcase")
+    assert [(case.get("name"), case.get("file"), case.get("line")) for case in testcases] == [(name, "test_inline.http.json", "0") for name in ("test 0 - a", "test 1 - b")]
+
+
+def test_a_warning_on_a_stage_quotes_no_line_of_its_scenario(run_scenario):
+    """A warning pytest raises on a test, as its ``record_property`` does under
+    ``--junitxml`` with the default ``junit_family``, is shown with the line of
+    the file it says the test is on. A stage is on no line of its scenario
+    file, so none is quoted: the first may be all of it, as it is here, with
+    the credential that the report of the same run hides."""
+    recorded = stage(
+        "recorded",
+        fixtures=["server", "record_property"],
+        request={"headers": {"Authorization": "Bearer s3cret-token"}},
+        response=[{"verify": {"status": 200, "expressions": ["{{ record_property('order', 7) is None }}"]}}],
+    )
+    # -W: this suite's own runs make a warning an error, the run under test too.
+    result = run_scenario({"stages": [recorded]}, args=("-rA", "--junitxml=report.xml", "-W", "default"))
+    result.assert_outcomes(passed=1, warnings=1)
+    warning = "PytestWarning: record_property is incompatible with junit_family 'xunit2' (use 'legacy' or 'xunit1')"
+    result.stdout.fnmatch_lines(["test_inline.http.json::inline::test 0 - recorded", f"  test_inline.http.json:0: {warning}", ""], consecutive=True)
+    result.stdout.fnmatch_lines(["authorization: [[]REDACTED[]]"])
+    assert "s3cret" not in result.stdout.str()

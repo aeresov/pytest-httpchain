@@ -69,6 +69,7 @@ classifiers = [
 
 [project.urls]
 Repository = "https://github.com/aeresov/pytest-httpchain"
+Issues = "https://github.com/aeresov/pytest-httpchain/issues"
 Documentation = "https://aeresov.github.io/pytest-httpchain/"
 Changelog = "https://github.com/aeresov/pytest-httpchain/blob/main/CHANGELOG.md"
 
@@ -223,8 +224,9 @@ norecursedirs = ["examples"]
 pytester_example_dir = "tests/integration/examples"
 # `--dist=worksteal` is for the runs with `-n`. xdist's default hands each worker
 # a large first batch, by count, and never takes any of it back: one worker was
-# left with the integration tests, which take a second each, while the others
-# ran out of work. Here an idle worker takes over tests waiting at another.
+# left with the integration tests, each many times as long as a unit test, while
+# the others ran out of work. Here an idle worker takes over tests waiting at
+# another.
 addopts = ["--log-disable=werkzeug", "--import-mode=importlib", "--dist=worksteal"]
 pythonpath = [
     ".",
@@ -258,7 +260,7 @@ precision = 2
 show_missing = true
 skip_covered = false
 # Regression floor for the CI `coverage report` step (full suite under
-# `coverage run -m pytest`, ~98%). Kept a few points below the real number to
+# `coverage run -m pytest`, ~99%). Kept a few points below the real number to
 # tolerate platform/Python-version branch differences; ratchet upward as
 # coverage improves rather than letting it silently erode.
 fail_under = 96

@@ -1,6 +1,8 @@
+from xml.etree import ElementTree
+
 import pytest
 
-from tests.integration.helpers import HAR_ARGS, named, stage
+from tests.integration.helpers import HAR_ARGS, named, stage, write_scenario
 
 
 @pytest.mark.parametrize(
@@ -58,7 +60,35 @@ def test_skip_if_reports_its_template_and_records_nothing(run_scenario, har_dir)
 
 def test_skip_if_after_an_abort_says_which_gate_skipped(run_scenario):
     result = run_scenario("marks/test_skip_if_after_abort.http.json", args=("-rs",))
-    result.stdout.fnmatch_lines(["SKIPPED [[]1[]] *: Flow aborted", "SKIPPED [[]1[]] *: skip_if: {{ not exists('resource_id') }}"])
+    result.stdout.fnmatch_lines(["SKIPPED [[]1[]] *: Flow aborted: the earlier stage 'create' failed", "SKIPPED [[]1[]] *: skip_if: {{ not exists('resource_id') }}"])
+
+
+def test_skips_are_reported_in_their_scenario_file(pytester, run_scenario):
+    """``-rs`` folds the skipped tests by where each was skipped and why, and
+    a JUnit report says the same of each: the stages a failure stopped are
+    skipped in their scenario, not all on one line of the plugin's own code."""
+    broken = {"stages": [stage("fails", "/bad"), stage("second"), stage("third")]}
+    other = write_scenario(pytester.path, broken, "test_other.http.json")
+    result = run_scenario(broken, args=("-rs", "--junitxml=report.xml"))
+    result.assert_outcomes(failed=2, skipped=4)
+    reason = "Flow aborted: the earlier stage 'fails' failed"
+    result.stdout.fnmatch_lines([f"SKIPPED [[]2[]] test_inline.http.json:1: {reason}", f"SKIPPED [[]2[]] test_other.http.json:1: {reason}"])
+    skipped = [skip.text for skip in ElementTree.parse(pytester.path / "report.xml").iter("skipped")]
+    assert skipped == [f"{path}:1: {reason}" for path in (other.with_name("test_inline.http.json"), other) for _ in range(2)]
+
+
+def test_a_parametrized_stage_stops_its_later_instances_in_its_own_name(run_scenario):
+    """The instances after the one that failed are stopped by their own
+    stage: no earlier one failed for them, as one did for the stage after."""
+    create = stage("create", "/{{ path }}", parametrize=[{"individual": {"path": ["bad", "ok", "headers"]}}])
+    result = run_scenario({"stages": [create, stage("read")]}, args=("-rs",))
+    result.assert_outcomes(failed=1, skipped=3)
+    result.stdout.fnmatch_lines(
+        [
+            "SKIPPED [[]2[]] test_inline.http.json:1: Flow aborted: an earlier instance of stage 'create' failed",
+            "SKIPPED [[]1[]] test_inline.http.json:1: Flow aborted: the earlier stage 'create' failed",
+        ]
+    )
 
 
 def test_always_run_template_error(run_scenario):
@@ -104,3 +134,15 @@ def test_active_xfail_does_not_abort(run_scenario, marks):
     """An active xfail's failure is expected and must not abort the chain
     (matching test_xfail_continues for the plain form)."""
     _run_with_marks(run_scenario, marks).assert_outcomes(passed=1, xfailed=1)
+
+
+def test_xfail_tb_formats_the_expected_failure_alone(run_scenario, pytester):
+    """--xfail-tb has pytest print the sections of the stages that failed as
+    expected, and of no stage that passed: only the former's exchange is
+    formatted, which for every passing stage of a suite took its time."""
+    pytester.syspathinsert()
+    exchange = "sum(title.startswith('HTTP') for title, _ in report.sections)"
+    pytester.makepyfile(report_sections=f"def pytest_runtest_logreport(report):\n    if report.when == 'call':\n        print('SECTIONS', report.outcome, {exchange})\n")
+    result = run_scenario({"stages": [stage("known_bug", "/bad", marks=["xfail"]), stage("healthy")]}, args=("-s", "--xfail-tb", "-p", "report_sections"))
+    result.assert_outcomes(xfailed=1, passed=1)
+    result.stdout.fnmatch_lines(["*SECTIONS skipped 3", "*SECTIONS passed 0", "*= XFAILURES =*", "*- HTTP Request -*", "*- HTTP Request (curl) -*", "*- HTTP Response -*"])

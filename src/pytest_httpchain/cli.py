@@ -3,11 +3,14 @@
 ``import``, which writes one from recorded traffic."""
 
 import importlib.metadata
+import io
 import json
+import os
 import re
 import sys
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, NoReturn, override
@@ -16,13 +19,24 @@ import typer
 import typer.core
 from pydantic import ValidationError
 
-from pytest_httpchain.constants import check_suffix
+from pytest_httpchain.constants import SCENARIO_FILE_EXTENSIONS, check_suffix, scenario_file_pattern
 from pytest_httpchain.dataflow import DataFlow, analyze_dataflow
 from pytest_httpchain.importers import ImportResult, ImportSourceError, build_scenario, parse_curl, parse_curl_words, read_har, scenario_text, validate_text
 from pytest_httpchain.jsonref import ReferenceResolverError
 from pytest_httpchain.models import Scenario
 from pytest_httpchain.schema import build_schema
-from pytest_httpchain.validation import Diagnostic, DiagnosticCode, DiscoveryError, ValidateResult, configured_depth, load_scenario, load_scenario_json, validate_paths
+from pytest_httpchain.validation import (
+    Diagnostic,
+    DiagnosticCode,
+    DiscoveryError,
+    ValidateResult,
+    configured_depth,
+    configured_suffix,
+    load_scenario,
+    load_scenario_json,
+    validate_paths,
+)
+from pytest_httpchain.validation.discovery import absolute, pytest_rootdir
 
 
 def _hide_flag_value_types(command: typer.core.TyperCommand | typer.core.TyperGroup, ctx: typer.Context) -> None:
@@ -124,6 +138,44 @@ def _fail(message: str) -> NoReturn:
     raise typer.Exit(1)
 
 
+@contextmanager
+def _reading_the_current_directory() -> Generator[None]:
+    """Around what reads the current directory: a relative path, the root
+    and the configuration pytest would look for from it, the `--deep` import
+    path, a file a curl command names. Deleted under the command (a build
+    directory cleaned in another terminal), it is what could not be read,
+    whatever the OSError names: the command ends saying so, where it ended
+    in that error's traceback, or blamed the file it was to read. Any other
+    OSError is raised as it was."""
+    try:
+        yield
+    except OSError:
+        try:
+            os.getcwd()
+        except OSError as e:
+            _fail(f"cannot read the current directory: {e.strerror}")
+        raise
+
+
+def _reconfigure(stream: object, *, encoding: str | None = None, errors: str) -> None:
+    """Have a standard stream encode, or decode, as told: in ``encoding``
+    when given, else in its own, which is the platform's for a pipe or a
+    file (on Windows a code page, up to Python 3.14). One replaced by what
+    is no `io.TextIOWrapper` (an embedding host's) is left as it is."""
+    if isinstance(stream, io.TextIOWrapper):
+        stream.reconfigure(encoding=encoding, errors=errors)
+
+
+def _echo_file(text: str, nl: bool = True) -> None:
+    """Print what is a file in waiting, one redirection away: a scenario,
+    JSON, a flowchart. As UTF-8 whatever the stream's encoding, since that
+    is how the plugin, and most of what reads the others, reads a file:
+    written in a code page, an imported scenario is one `validate` refuses
+    as not UTF-8."""
+    _reconfigure(sys.stdout, encoding="utf-8", errors="backslashreplace")
+    typer.echo(text, nl=nl)
+
+
 class OutputFormat(StrEnum):
     text = "text"
     json = "json"
@@ -189,6 +241,13 @@ def main(
     ] = False,
 ) -> None:
     """pytest-httpchain command-line tools."""
+    # A report names what a scenario holds (a stage, a URL, a file) in any
+    # script, and is written in the stream's encoding, for whoever reads it
+    # there: a character that encoding lacks is written as an escape, not
+    # raised as a UnicodeEncodeError that ends the command, a valid file
+    # failing the gate.
+    for stream in (sys.stdout, sys.stderr):
+        _reconfigure(stream, errors="backslashreplace")
 
 
 def _suffix_option(value: str | None) -> str | None:
@@ -246,6 +305,47 @@ def _diagnostic_line(diagnostic: Diagnostic) -> str:
     return f"{diagnostic.severity} [{diagnostic.code}]: {diagnostic.message}{at}"
 
 
+def _not_collected(paths: list[Path], suffix: str | None, root_path: Path | None) -> Callable[[Path, ValidateResult], str | None]:
+    """What to say of a file checked that pytest would not collect, its name
+    not a scenario's (`scenario_file_pattern`), else None: a file named is
+    validated whatever its name, so one that passes may still be one pytest
+    never runs. By ``--suffix`` when given, else by the suffix pytest's
+    configuration sets for the paths, as a directory is searched, whose
+    files are collected by construction. A file the run's root does not
+    hold (files of two projects side by side in one run) is judged by the
+    suffix its own project's configuration sets, as it is held to that
+    project's root and depth (`validate_paths`): the run's is the first
+    project's, by which a file its own project's run collects would be said
+    not to be. A project inside the run's root is judged by the run's, as
+    one pytest run on the paths collects. Nothing is said where the suffix
+    cannot be read: a run over files needs none, and does not stop on it."""
+
+    def configured(of: list[Path]) -> str | None:
+        try:
+            return configured_suffix(of)
+        # An OSError where the current directory, from which the
+        # configuration is looked for last, was deleted under the command.
+        except (DiscoveryError, OSError):
+            return None
+
+    run_suffix = suffix if suffix is not None else configured(paths)
+    # The root pytest determines, which some file may lie outside: an option
+    # that sets the suffix, or the root, holds for every file.
+    run_root = pytest_rootdir(paths) if suffix is None and root_path is None else None
+
+    def note(path: Path, result: ValidateResult) -> str | None:
+        if any(d.code in _NOTHING_CHECKED for d in result.diagnostics):
+            return None
+        own = run_root is not None and not absolute(path).is_relative_to(run_root)
+        by = configured([path]) if own else run_suffix
+        if by is None or scenario_file_pattern(by).fullmatch(path.name):
+            return None
+        names = " or ".join(f"test_<name>.{by}{extension}" for extension in SCENARIO_FILE_EXTENSIONS)
+        return f"pytest would not collect this file: it is not named {names}"
+
+    return note
+
+
 @app.command()
 def validate(
     paths: Annotated[list[Path], typer.Argument(help="Scenario files to validate, or directories to search for them.")],
@@ -274,7 +374,11 @@ def validate(
     directory holds no scenario file.
     """
     try:
-        results = validate_paths(paths, suffix=suffix, ref_parent_traversal_depth=ref_parent_traversal_depth, root_path=root_path, deep=deep, syspaths=list(syspath or []))
+        # What is checked is what a pytest run from the current directory
+        # would collect: a relative path, the root where no configuration
+        # file sets it and the --deep import path are read from it.
+        with _reading_the_current_directory():
+            results = validate_paths(paths, suffix=suffix, ref_parent_traversal_depth=ref_parent_traversal_depth, root_path=root_path, deep=deep, syspaths=list(syspath or []))
     except DiscoveryError as e:
         _fail(str(e))
 
@@ -291,8 +395,9 @@ def validate(
             "strict": strict,
             "files": [{"path": str(path), "result": result.model_dump()} for path, result in results],
         }
-        typer.echo(json.dumps(payload, indent=2, default=str))
+        _echo_file(json.dumps(payload, indent=2, default=str))
     else:
+        not_collected = _not_collected(paths, suffix, root_path)
         for path, result in results:
             if not result.valid:
                 status = "INVALID"
@@ -303,6 +408,8 @@ def validate(
             typer.echo(f"{path}: {status}")
             for diagnostic in result.diagnostics:
                 typer.echo(f"  {_diagnostic_line(diagnostic)}")
+            if note := not_collected(path, result):
+                typer.echo(f"  note: {note}")
         if summary := _summary(results):
             typer.echo(summary)
 
@@ -315,7 +422,7 @@ def schema() -> None:
 
     Writes to stdout; redirect to a file (``pytest-httpchain schema > scenario.schema.json``).
     """
-    typer.echo(json.dumps(build_schema(), indent=2, default=str))
+    _echo_file(json.dumps(build_schema(), indent=2, default=str))
 
 
 def _configured_depth(depth: int | None, path: Path) -> int:
@@ -325,7 +432,8 @@ def _configured_depth(depth: int | None, path: Path) -> int:
     if depth is not None:
         return depth
     try:
-        return configured_depth([path])
+        with _reading_the_current_directory():
+            return configured_depth([path])
     except DiscoveryError as e:
         _fail(str(e))
 
@@ -351,11 +459,12 @@ def resolve(
     try:
         # The loader load_scenario uses, so the printed document is what
         # collection sees.
-        data = load_scenario_json(scenario, root_path=root_path, ref_parent_traversal_depth=depth)
+        with _reading_the_current_directory():
+            data = load_scenario_json(scenario, root_path=root_path, ref_parent_traversal_depth=depth)
     except _LOAD_ERRORS as e:
         _fail(str(e))
 
-    typer.echo(json.dumps(data, indent=2, default=str))
+    _echo_file(json.dumps(data, indent=2, default=str))
 
 
 def _load_for_inspection(path: Path, depth: int | None, root_path: Path | None = None) -> tuple[Scenario, dict]:
@@ -363,7 +472,8 @@ def _load_for_inspection(path: Path, depth: int | None, root_path: Path | None =
     ``depth`` None is the configured depth (`_configured_depth`)."""
     depth = _configured_depth(depth, path)
     try:
-        return load_scenario(path, root_path=root_path, ref_parent_traversal_depth=depth)
+        with _reading_the_current_directory():
+            return load_scenario(path, root_path=root_path, ref_parent_traversal_depth=depth)
     except _LOAD_ERRORS as e:
         _fail(f"cannot load {path}: {e}")
     except ValidationError:
@@ -424,7 +534,7 @@ def show(
     if output_format is OutputFormat.json:
         payload = flow.model_dump()
         payload["description"] = sc.description or None
-        typer.echo(json.dumps(payload, indent=2, default=str))
+        _echo_file(json.dumps(payload, indent=2, default=str))
     else:
         for line in _render_show_text(scenario, sc, flow):
             typer.echo(line)
@@ -464,7 +574,7 @@ def graph(
     """Emit a Mermaid flowchart of the stage data-flow."""
     sc, test_data = _load_for_inspection(scenario, ref_parent_traversal_depth, root_path)
     flow = analyze_dataflow(sc, test_data)
-    typer.echo(_to_mermaid(flow, direction.value))
+    _echo_file(_to_mermaid(flow, direction.value))
 
 
 import_app = _Typer(no_args_is_help=True, help="Write a starter scenario from recorded traffic: a HAR file or curl commands.")
@@ -542,7 +652,15 @@ def _read_text(source: str, read: Callable[[], str]) -> str:
 
 def _read_stdin() -> str:
     """The text standard input holds, less a byte-order mark: one is
-    allowed there, as in a file."""
+    allowed there, as in a file. Read as UTF-8 whatever the stream's
+    encoding, as a file is: it is a file's bytes, or another command's,
+    and read in a code page, `José` comes out `JosÃ©` with no error.
+
+    An OSError where there is none to read: a process started with its
+    standard input closed (``<&-``) has no ``sys.stdin``."""
+    if sys.stdin is None:
+        raise OSError("it is closed")
+    _reconfigure(sys.stdin, encoding="utf-8", errors="strict")
     return sys.stdin.read().removeprefix("\ufeff")
 
 
@@ -578,7 +696,7 @@ def _emit(result: ImportResult, warnings: list[str], output: Path | None) -> Non
     if result.files:
         typer.echo(f"note: the scenario reads these files, a relative path from the scenario's own directory: {', '.join(result.files)}", err=True)
     if output is None:
-        typer.echo(text, nl=False)
+        _echo_file(text, nl=False)
         return
     try:
         output.write_text(text, encoding="utf-8")
@@ -653,13 +771,15 @@ def import_curl(
         # may hold a space: -H"X-A: 1".)
         raise typer.BadParameter(f"the first argument holds a whole command, so nothing may follow it; give {' '.join(command[1:])!r} before it, or the command as its words")
     _refuse_existing(output, force)
+    # curl reads a -d @file from the directory it runs in.
+    with _reading_the_current_directory():
+        data_dir = Path.cwd()
     try:
-        # curl reads a -d @file from the directory it runs in.
         if len(command) == 1:
             text = _read_text("stdin", _read_stdin) if command[0] == "-" else command[0]
-            requests, warnings = parse_curl(text, data_dir=Path.cwd())
+            requests, warnings = parse_curl(text, data_dir=data_dir)
         else:
-            requests, warnings = parse_curl_words(command, data_dir=Path.cwd())
+            requests, warnings = parse_curl_words(command, data_dir=data_dir)
     except ImportSourceError as e:
         _fail(str(e))
     count = len(requests)

@@ -258,6 +258,9 @@ DEBUG - local context on start: {"endpoint": "/users", "base_url": "..."}
 DEBUG - updates for global context: {"user_ids": [1, 2, 3]}
 ```
 
+[Debugging a Scenario](../debugging.md#logs) has what each log level prints,
+and the other ways to look into a run.
+
 ## Secrets and sensitive output
 
 pytest-httpchain is built for **full visibility while debugging**, and part of that visibility extends to secrets:

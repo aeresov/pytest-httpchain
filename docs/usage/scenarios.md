@@ -30,9 +30,9 @@ A scenario is a JSON file that defines a complete test case. The basic structure
 | `substitutions` | array/object | Variables and functions for the context |
 | `stages` | array/object | The test stages to execute |
 
-Field names are validated strictly at every level: an unknown or misspelled key (`"headerz"`, `"alwaysrun"`) fails validation at collection time, naming the key and its location. The only exceptions are the `$schema` editor key (discarded during validation) and the `$ref`/`$include`/`$merge` reference directives (resolved before validation).
+Field names are validated strictly at every level: an unknown or misspelled key (`"headerz"`, `"alwaysrun"`) fails validation at collection time, naming the key and its location and, where a field of that object is close to it, that field (`did you mean 'headers'?`). A wrong letter in a name of three or four letters (`"uri"`, `"bady"`) is not close enough for that. The only exceptions are the `$schema` editor key (discarded during validation) and the `$ref`/`$include`/`$merge` reference directives (resolved before validation).
 
-Scenario files, and every file they pull in (`$include`/`$merge`/`$ref` targets, `verify.body.schema` files), are read as UTF-8. A leading byte-order mark, which some editors on Windows write, is accepted. A scenario, or a file it `$include`s, `$merge`s or `$ref`s, in another encoding such as Latin-1 fails to load with `HTTPCHAIN014`, naming the file that is not UTF-8. A `verify.body.schema` file in another encoding is read only when its stage runs, and fails that stage; `validate --deep` reports it ahead of time as `HTTPCHAIN021`.
+Scenario files, and every file they pull in (`$include`/`$merge`/`$ref` targets, `verify.body.schema` files), are read as UTF-8. A leading byte-order mark, which some editors on Windows write, is accepted. A scenario, or a file it `$include`s, `$merge`s or `$ref`s, in another encoding such as Latin-1 fails to load with `HTTPCHAIN014`, naming the file that is not UTF-8, and saying so of one that starts with a UTF-16 byte-order mark, as a file Windows PowerShell's `>` wrote does. A `verify.body.schema` file in another encoding is read only when its stage runs, and fails that stage; `validate --deep` reports it ahead of time as `HTTPCHAIN021`.
 
 ## Comments and trailing commas
 
@@ -233,7 +233,7 @@ A `skip` mark decides at collection, and `always_run` only counts once a stage h
 
 `confirm_mfa` runs only when the login asked for it, and `reset_data` never against production.
 
--   **When**: `skip_if` is evaluated when the stage is about to run, after the stage's own `substitutions` and before its `parallel` config and any request. In a chain a failure aborted, a stage without `always_run` skips as ever ("Flow aborted") and its `skip_if` is not evaluated; one that `always_run` lets through still skips when its `skip_if` holds.
+-   **When**: `skip_if` is evaluated when the stage is about to run, after the stage's own `substitutions` and before its `parallel` config and any request. In a chain a failure aborted, a stage without `always_run` skips as ever (`Flow aborted: the earlier stage 'login' failed`, naming the stage that failed) and its `skip_if` is not evaluated; one that `always_run` lets through still skips when its `skip_if` holds.
 -   **Scope**: what the stage's request sees but the iteration parameters: fixtures, parametrize parameters, scenario-level substitutions, variables saved by earlier stages, and the stage's own substitutions. Not the `parallel.foreach` parameters, since the stage decides once for all its iterations, and not `response`, since nothing has been sent yet. A parametrized stage decides for each of its parameters.
 -   **The result must be a boolean**, as a verify expression's must: a template that evaluates to anything else fails the stage, `skip_if must evaluate to bool, got str from '{{ flag }}'`, rather than skip it, or run it, by truthiness, which would silently read a saved string `"false"` as true or a `null` from a missing key as false. The message names the value's type, not the value, which may be a credential (`{{ token }}`). Compare explicitly (`{{ flag == 'yes' }}`) or convert (`{{ bool(count) }}`). `true` and `false` can be written as they are: `"skip_if": true` skips the stage without even running its substitutions.
 -   **A skip is no failure**: the stage is reported skipped with the reason `skip_if: <the template>`, sends nothing, saves nothing, and the stages after it run. A context manager a factory fixture returned for its `substitutions` or `skip_if` is exited as the stage ends, as for any stage.
@@ -336,6 +336,8 @@ A stage that reads a value only stages left out save stays out too. The scenario
 
 If a stage before your pick stays out, pytest-httpchain warns and says which option did it: your pick runs without what that stage would have saved. If it then fails, the failure names the missing stage too.
 
+**A node id holds the stage's index.** A stage's test is named `test <index> - <name>`, counted from 0: with the scenario above in `test_orders.http.json`, `test_orders.http.json::orders::test 2 - read order`. A stage added or removed before it renames it (`test 3 - read order`), and so does the scenario's eleventh stage, from which every index has two digits (`test 02 - read order`). What holds the old id no longer finds the stage: a `--deselect` with it matches nothing and says nothing, so the stage runs again, and given as the test to run it is pytest's `ERROR: not found: ...`. A JUnit XML report names the test the same way (`name="test 2 - read order"`), so a tool that keeps a test's history by its name starts a new one. To switch a stage off, give it a `skip` mark in its own `marks` instead (see [Stages a mark may skip](#stages-a-mark-may-skip)), which stays with the stage wherever it moves. On the command line, `-k` goes by the stage's name.
+
 **When an added stage fails.** A stage you picked that cannot run because of it is reported as failed, not skipped, so that `--lf` picks it again: `Not run: the earlier stage 'login', run for this one, failed`. The same goes for a stage `--lf` runs because it failed last time. With `--sw`, which keeps its own record of where to go on, it is skipped, and `--sw-skip` ignores the failures of the stages added as well as that of the stage it goes on from. Any other stage the failure stops is skipped, as in a full run. So is an added cleanup stage that reads a value the failed stage did not get to save.
 
 What to keep in mind:
@@ -355,7 +357,8 @@ stage that runs and closed when the scenario finishes. Three consequences worth
 knowing:
 
 -   **Cookies persist across stages.** A `Set-Cookie` from one stage is sent by
-    every later stage automatically — no `save` step needed. This also holds
+    every later stage automatically — no `save` step needed (a stage's own
+    `Cookie` header is sent [in their place](requests.md#headers)). This also holds
     across the runs of a stage's `parametrize`, so a stage that depends on
     starting cookie-free should not rely on stage parametrization to isolate
     it. A scenario that runs once per param of a
@@ -451,9 +454,11 @@ after them: default query parameters belong in `params`.
     `accept` replaces the client's `Accept`, and the stage's spelling is sent.
 -   A `Content-Type` in `headers` labels every request body, JSON included,
     except those whose encoding fixes their type: a `form` body keeps
-    `application/x-www-form-urlencoded`, and a `multipart` or `files` body
+    `application/x-www-form-urlencoded`, a `msgpack` body
+    `application/msgpack`, and a `multipart` or `files` body
     `multipart/form-data` with the boundary between its parts, which the
-    client's could not name.
+    client's could not name (each kind of body is listed under
+    [Request Body Types](requests.md#request-body-types)).
     A stage's own `Content-Type` wins over any of them, and a multipart one
     that names no boundary gets the body's (see
     [File Uploads](requests.md#file-uploads-multipart)).
@@ -473,7 +478,9 @@ names, so a fixture that starts the server can give the
 [base URL](shared-login.md). Such a fixture needs `class` scope or wider, and
 one that only stages request is refused (`HTTPCHAIN016`). Saved values are
 not available there (`HTTPCHAIN017`). A value from the environment comes through
-`env()`, as in the example. A template on `base_url`, `proxy`, `max_connections` or
+`env()`, as in the example; for a set of values per environment, see
+[Values per environment](substitutions.md#values-per-environment). A template
+on `base_url`, `proxy`, `max_connections` or
 `max_keepalive_connections` that renders to `null` fails the scenario's
 initialization instead of dropping the setting (see
 [Templates that render to `null`](substitutions.md#templates-that-render-to-null));
@@ -500,6 +507,11 @@ later stage gives the same reason for not running.
 is 100 connections, which the plugin used to keep, so a stage with a higher
 `max_concurrency` had the rest of its requests wait for a connection. Set
 `max_connections` to cap the connections a server sees from the scenario.
+With more than `max_keepalive_connections` open, a connection that falls idle
+is closed, so a `parallel` stage above 20 iterations at a time opens many of
+its connections anew. Raising the setting is no remedy to rely on: see what
+was counted and measured under
+[The Parallel Summary](../advanced/parallel.md#the-parallel-summary).
 
 Over HTTP/2, which an HTTPS server may negotiate, the pool does not come into
 it: the requests to that server share a single connection, which httpx holds
@@ -682,3 +694,6 @@ Once set, they apply to the TLS connection to an `https://`
     }
 }
 ```
+
+The key must not be encrypted: `ssl` has no setting for a pass phrase, and the scenario fails
+naming the key's file (`ssl.cert's private key in 'client.key' is encrypted, ...`).

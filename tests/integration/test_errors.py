@@ -13,7 +13,7 @@ from tests.integration.helpers import named, stage
         # exception mapping undone (see test_har_output), so only the cause is
         # stable here; the mapping itself is pinned in test_carrier.
         ("timeout_error", "*timed out*"),
-        ("expression_failure", "*Expression*failed*"),
+        ("expression_failure", "*Expression 0 failed: '{{ item_id == 999 }}' evaluated to False*"),
         ("header_failure", "*Header*doesn't match*"),
         ("malformed_json_save", "*Cannot extract variables, response is not valid JSON*"),
         ("malformed_json_schema", "*Cannot validate schema, response is not valid JSON*"),

@@ -39,6 +39,18 @@ def raises_given(response, **given):
     raise ValueError("boom")
 
 
+def raises_its_own_cause(response):
+    """What a re-raise written ``raise error from error`` raises."""
+    error = RuntimeError("upstream said no")
+    raise error from error
+
+
+def raises_two_causing_each_other(response):
+    first, second = ValueError("first"), RuntimeError("second")
+    first.__cause__ = second
+    raise second from first
+
+
 def not_done_yet(response):
     raise VerificationError("job still pending")
 

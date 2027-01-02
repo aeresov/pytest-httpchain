@@ -5,6 +5,7 @@ tests/integration/test_body_types.py; this pins the mapping details and the
 error paths a server round trip cannot reach.
 """
 
+import decimal
 import inspect
 import json
 import re
@@ -13,6 +14,7 @@ import sys
 import threading
 import time
 import types
+import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -22,6 +24,7 @@ import httpx
 import msgpack
 import pytest
 import trustme
+from cryptography.hazmat.primitives import serialization
 
 from pytest_httpchain.errors import RequestError, StageExecutionError
 from pytest_httpchain.models import (
@@ -39,7 +42,7 @@ from pytest_httpchain.models import (
     UserFunctionName,
 )
 from pytest_httpchain.models.types import _PROXY_SCHEMES
-from pytest_httpchain.redaction import Redaction
+from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, Redaction
 from pytest_httpchain.request_builder import build_auth, build_client_kwargs, build_request_kwargs
 from pytest_httpchain.userfunc import UserFunctionError
 from pytest_httpchain.validation import load_scenario
@@ -242,6 +245,73 @@ def test_param_without_text_form_is_a_request_error(value, message):
         build_request_kwargs(Request(url="http://t/items?page=2", params={"n": value}))
 
 
+def _with_value(where: str, value: object) -> tuple[Request, ClientConfig]:
+    """A request sending ``value`` under the name ``filter`` in ``where``."""
+    match where:
+        case "params":
+            return Request(url="http://t/", params={"filter": value}), ClientConfig()
+        case "client.params":
+            return Request(url="http://t/"), ClientConfig(params={"filter": value})
+        case _:
+            return Request(url="http://t/", method="POST", body={"form": {"filter": value}}), ClientConfig()
+
+
+_WHERE = pytest.mark.parametrize(
+    ("where", "what"), [("params", "Query parameter"), ("client.params", "Query parameter"), ("form", "Form field")], ids=["params", "client-params", "form"]
+)
+_AS_JSON = ". To send its JSON text, write {{ json_dumps(value) }}"
+
+
+@pytest.mark.parametrize(
+    ("value", "held", "advice"),
+    [
+        # httpx sends str() of whatever it is given: `{'status': 'open'}` for a
+        # literal object, `namespace(status='open')` for a `vars` object a
+        # whole-string template rendered, `[1, 2]` for a list in a list.
+        pytest.param({"status": "open"}, "an object", _AS_JSON, id="object"),
+        pytest.param(types.SimpleNamespace(status="open"), "an object", _AS_JSON, id="vars-object"),
+        pytest.param(["ok", {"status": "open"}], "an object", _AS_JSON, id="object-in-a-list"),
+        pytest.param([[1, 2], [3]], "a list inside its list", _AS_JSON, id="list-in-a-list"),
+        # Its order is arbitrary, and JSON has no set either.
+        pytest.param({1, 2}, "a set", "", id="set"),
+    ],
+)
+@_WHERE
+def test_value_that_is_no_scalar_is_refused_by_name(where, what, value, held, advice):
+    request, client = _with_value(where, value)
+    message = f"{what} 'filter' holds {held}: a {what.lower()} takes text, a number, a boolean or null, or a list of them{advice}"
+    with pytest.raises(RequestError, match=f"^{re.escape(message)}$"):
+        build_request_kwargs(request, client=client)
+
+
+@_WHERE
+def test_method_read_without_its_parentheses_is_refused_by_name(where, what):
+    """Sent, it read `<built-in method items of dict object at 0x...>`."""
+    request, client = _with_value(where, {}.items)
+    with pytest.raises(RequestError, match=f"^{what} 'filter' holds a function, not a value: call it for its value$"):
+        build_request_kwargs(request, client=client)
+
+
+@pytest.mark.parametrize(
+    ("value", "sent_as"),
+    [
+        # What `str()` renders as the value itself: a fixture's UUID or Decimal.
+        pytest.param([uuid.UUID(int=1), decimal.Decimal("1.50")], b"filter=00000000-0000-0000-0000-000000000001&filter=1.50", id="scalar-like-objects"),
+        # The empty value, as documented, alone and among a list's items.
+        pytest.param(None, b"filter=", id="null"),
+        pytest.param([None, "a"], b"filter=&filter=a", id="null-in-a-list"),
+        # A fixture's pair: each under the one name, as a list's items are.
+        pytest.param((1, 2), b"filter=1&filter=2", id="tuple"),
+    ],
+)
+@pytest.mark.parametrize("where", ["params", "client.params", "form"])
+def test_value_with_a_text_form_is_sent(where, value, sent_as):
+    """The refusal of what has none (`_require_scalars`) takes nothing that
+    httpx sent correctly."""
+    sent = _sent(*_with_value(where, value))
+    assert (sent.content if where == "form" else sent.url.query) == sent_as
+
+
 def _redirect_to_end(request: httpx.Request) -> httpx.Response:
     return httpx.Response(302, headers={"Location": "/end"}) if request.url.path == "/start" else httpx.Response(200)
 
@@ -317,6 +387,60 @@ def test_client_headers_are_sent_and_stage_headers_override_by_name():
     """Case-insensitively, as httpx merges them: the stage's spelling is the one sent."""
     sent = _sent(Request(url="http://t/", headers={"accept": "text/plain"}), ClientConfig(headers={"X-Api-Key": "k", "Accept": "application/json"}))
     assert (sent.headers.get_list("x-api-key"), sent.headers.get_list("accept")) == (["k"], ["text/plain"])
+
+
+_AS_ASCII = "and httpx sends a header as ASCII"
+_ENCODED = ". Encode it as the server reads it, as in {{ quote(value) }}"
+_NOT_SHOWN = "a character outside ASCII (not shown, as the report hides this header's value)"
+
+
+@pytest.mark.parametrize(
+    ("headers", "redaction", "refusal"),
+    [
+        pytest.param(
+            {"Accept": "*/*", "X-User-Name": "Zoë"},
+            DEFAULT_REDACTION,
+            f"Header 'X-User-Name' in {{where}} cannot be sent: its value holds 'ë' at position 2, {_AS_ASCII}{_ENCODED}",
+            id="value",
+        ),
+        pytest.param({"X-Ünicode": "1"}, DEFAULT_REDACTION, f"Header 'X-Ünicode' in {{where}} cannot be sent: its name holds 'Ü' at position 2, {_AS_ASCII}", id="name"),
+        # A lone surrogate, one JSON \u escape away, is written as that escape.
+        pytest.param(
+            {"X-Trace": "a\ud800"},
+            DEFAULT_REDACTION,
+            f"Header 'X-Trace' in {{where}} cannot be sent: its value holds '\\ud800' at position 1, {_AS_ASCII}{_ENCODED}",
+            id="lone-surrogate",
+        ),
+        # The character is part of a value the report hides.
+        pytest.param(
+            {"Authorization": "Bearer clé"},
+            DEFAULT_REDACTION,
+            f"Header 'Authorization' in {{where}} cannot be sent: its value holds {_NOT_SHOWN} at position 9, {_AS_ASCII}{_ENCODED}",
+            id="hidden-value",
+        ),
+        pytest.param(
+            {"Authorization": "Bearer clé"},
+            NO_REDACTION,
+            f"Header 'Authorization' in {{where}} cannot be sent: its value holds 'é' at position 9, {_AS_ASCII}{_ENCODED}",
+            id="redaction-off",
+        ),
+    ],
+)
+@pytest.mark.parametrize("where", ["request.headers", "client.headers"])
+def test_header_that_is_not_ascii_is_refused_by_name(where, headers, redaction, refusal):
+    """httpx encodes a header's name and value as ASCII, and failed text
+    holding anything else from inside the client, with the codec's error:
+    "Unexpected error during HTTP request: 'ascii' codec can't encode
+    character ...", or the same as the scenario's initialization failure for
+    a client header, naming neither the header nor the rule."""
+
+    def build() -> object:
+        if where == "request.headers":
+            return build_request_kwargs(Request(url="http://t/", headers=headers), redaction=redaction)
+        return build_client_kwargs(ClientConfig(headers=headers), SSLConfig(), None, None, redaction)
+
+    with pytest.raises(RequestError, match=f"^{re.escape(refusal.replace('{where}', where))}$"):
+        build()
 
 
 @pytest.mark.parametrize(
@@ -722,6 +846,25 @@ class TestClientKwargs:
         # And httpx takes them: the proxy is mounted for every URL.
         with httpx.Client(**kwargs) as http:
             assert (str(http.base_url), http.max_redirects) == ("https://api.test/v1/", 3)
+
+    @pytest.mark.parametrize("key_format", [serialization.PrivateFormat.PKCS8, serialization.PrivateFormat.TraditionalOpenSSL], ids=["pkcs8", "traditional"])
+    @pytest.mark.parametrize("cert", [("client.crt", "client.key"), "client.key"], ids=["pair", "one-file"])
+    def test_encrypted_client_key_is_refused_by_name(self, tmp_path, capfd, cert, key_format):
+        """OpenSSL asks for an encrypted key's pass phrase on the terminal,
+        where neither Ctrl-C nor a SIGTERM ends the wait, and fails without
+        one as `[Errno 22] Invalid argument`: neither names the file or
+        ``ssl.cert``, and a scenario has nowhere to give the pass phrase."""
+        issued = trustme.CA().issue_cert("client@example.com")
+        key = serialization.load_pem_private_key(issued.private_key_pem.bytes(), None)
+        encrypted = key.private_bytes(serialization.Encoding.PEM, key_format, serialization.BestAvailableEncryption(b"s3cret"))
+        chain = issued.cert_chain_pems[0].bytes()
+        (tmp_path / "client.crt").write_bytes(chain)
+        (tmp_path / "client.key").write_bytes(encrypted if isinstance(cert, tuple) else encrypted + chain)
+        message = "ssl.cert's private key in 'client.key' is encrypted, and a scenario has no setting for its pass phrase: use a key without one"
+        with pytest.raises(StageExecutionError, match=f"^{re.escape(message)}$"):
+            build_client_kwargs(ClientConfig(), SSLConfig(cert=cert), None, tmp_path)
+        # OpenSSL's "Enter PEM pass phrase:".
+        assert capfd.readouterr().err == ""
 
     @pytest.mark.parametrize("verify", [True, False], ids=["default-ssl", "verify-off"])
     @pytest.mark.parametrize("scheme", _PROXY_SCHEMES)

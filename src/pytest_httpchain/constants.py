@@ -30,7 +30,10 @@ def parse_user_function_name(name: str, kind: str = "function") -> tuple[str, st
     # The most common mistake deserves an actionable hint.
     if _BARE_NAME_PATTERN.fullmatch(name):
         raise ValueError(f"Module path is required: use 'module:{name}' format instead of '{name}'")
-    raise ValueError(f"Invalid {kind} name format: {name}")
+    # A lone surrogate escaped: pydantic, which reports the message, cannot
+    # encode one.
+    shown = name.encode("utf-8", "backslashreplace").decode("utf-8")
+    raise ValueError(f"Invalid {kind} name format: {shown}")
 
 
 # What a scenario file's name ends with, after ``test_<name>.<suffix>``: pytest

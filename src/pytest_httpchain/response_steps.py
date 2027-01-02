@@ -19,7 +19,7 @@ import functools
 import operator
 import re
 from collections import ChainMap
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, NoReturn
@@ -34,7 +34,18 @@ import referencing.exceptions
 
 from pytest_httpchain.body_schema import UNBOUNDED, InvalidReferencedSchema, ReferenceBounds, SchemaFile, file_body_schema, inline_body_schema, schema_error_text
 from pytest_httpchain.errors import SaveError, SchemaFileError, SchemaPointerError, StageExecutionError, VerificationError
-from pytest_httpchain.failure_text import _JMESPATH_EVALUATION_ERRORS, BodyView, _shown, json_type
+from pytest_httpchain.failure_text import (
+    _A_TYPE,
+    _JMESPATH_EVALUATION_ERRORS,
+    _SHOWN_MAX,
+    BodyView,
+    _shown,
+    _shown_found,
+    element_written_as,
+    first_difference,
+    json_type,
+    jsonschema_words,
+)
 from pytest_httpchain.jsonref import json_equal
 from pytest_httpchain.models import (
     JSON_TYPE_NAMES,
@@ -51,11 +62,11 @@ from pytest_httpchain.models import (
     is_status_class,
     regex_group,
 )
-from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, REDACTED, Redaction, is_jwt
+from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, REDACTED, Redaction, base_len, cut, is_jwt
 from pytest_httpchain.templates import TemplatesError, contains_template
 from pytest_httpchain.userfunc import UserFunctionError, call_target, call_user_function
 from pytest_httpchain.utils import optional_as_list, path_segment, process_substitutions
-from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, ResponseCodec, selected_codec, unpack_msgpack
+from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, NonTextKeys, ResponseCodec, selected_codec, unpack_msgpack
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +126,8 @@ def _parse_structured(response: httpx.Response, codec: ResponseCodec) -> Any:
 def _parse_failure(error: Exception, codec: Literal["json", "msgpack"], purpose: str) -> str:
     if isinstance(error, RecursionError) and codec == "json":
         return f"Cannot {purpose}, response JSON is nested too deeply to parse: {error}"
+    if isinstance(error, NonTextKeys):
+        return f"Cannot {purpose}, response is MessagePack with {error}: JMESPath and JSON Schema address text keys only"
     label = "JSON" if codec == "json" else "MessagePack"
     return f"Cannot {purpose}, response is not valid {label}: {str(error) or type(error).__name__}"
 
@@ -428,7 +441,11 @@ def process_verify(
             # the report redacts in the headers but this line would print.
             failures.add(f"Verify expression {i} must evaluate to bool, got {type(expression).__name__}, a value written where a condition belongs")
         elif not expression:
-            failures.add(f"Expression {i} failed: evaluated to {expression}")
+            # Which condition it was, by its template as written, as skip_if's
+            # failure names its own: never by what the template read.
+            declared = verify_model.expressions[i]
+            written = f"{cut(repr(declared.strip()), _SHOWN_MAX)} " if isinstance(declared, str) else ""
+            failures.add(f"Expression {i} failed: {written}evaluated to {expression}")
 
     for i in range(len(verify_model.user_functions)):
         func_item = rendered("user_functions", i)
@@ -471,7 +488,9 @@ def process_verify(
         for field in ResponseBody.TEXT_CHECKS:
             if getattr(verify_model.body, field):
                 failures.add(_http_only(f"verify.body.{field}"))
-    else:
+    elif any(getattr(verify_model.body, field) for field in ResponseBody.TEXT_CHECKS):
+        # Only for a check that reads it: httpx keeps the decoded text on the
+        # response, a second copy of the body for as long as that is held.
         failures.extend(
             text_matcher_failures(
                 "Body",
@@ -719,7 +738,9 @@ class _StructuredBody:
         return self._value
 
 
-# A view of a body all of which may be shown.
+# A view of a body all of which may be shown: `message_matches`' view of a
+# message, whose line is searched, once it is written, for what the report
+# hides (`Redaction.message_text`).
 _AS_IS = BodyView.of_message(None, NO_REDACTION)
 
 
@@ -742,8 +763,24 @@ def _verify_jmespath(expression: str, expected: Any, body: Any, failures: _Failu
     if isinstance(expected, JMESPathMatcher):
         failures.extend(_jmespath_matcher_failures(expression, expected, actual, view))
     elif not json_equal(actual, expected):
-        found = view.found(expression, actual)
-        failures.add(f"JMESPath {expression!r} doesn't match: expected {_shown(view.expected(expression, expected, actual, found))}, got {_shown(found.value)}")
+        failures.add(f"JMESPath {expression!r} doesn't match: expected {_unequal(expression, expected, actual, view)}")
+
+
+def _unequal(expression: str, expected: Any, actual: Any, view: BodyView) -> str:
+    """What a mismatch says of ``expected`` and of ``actual``, the value
+    ``expression`` found, which is not equal to it: the two as ``view`` lets
+    them show, a MessagePack timestamp or extension value found named for
+    what it is (`_shown_found`), then where two objects or arrays first
+    differ (`first_difference`).
+
+    No place for `_AS_IS`, which shows a message as it is: the place would be
+    a path into that, at any depth, naming the keys of an object under a
+    listed key, and true or false there, where the search that line goes
+    through looks for strings, bytes and numbers."""
+    found = view.found(expression, actual)
+    wanted = view.expected(expression, expected, actual, found)
+    place = "" if view is _AS_IS else first_difference(expected, actual, wanted, found.value)
+    return f"{_shown(wanted)}, got {_shown_found(found.value)}{place}"
 
 
 # JMESPath's names for its types, which its type error gives for an argument
@@ -752,21 +789,31 @@ def _verify_jmespath(expression: str, expected: Any, body: Any, failures: _Failu
 # instead: none of these.
 _JMESPATH_TYPE_NAMES = frozenset(jmespath.functions.TYPES_MAP.values())
 
+# What jmespath calls the type of an argument, or of what a ``*_by()``
+# function's expression gave, that it has no name for. It knows a type by
+# the name of the value's class, so that is a MessagePack body's binary,
+# timestamp or extension value, and any value of a connection's message
+# whose class is a subclass of a JSON type's, an enum's member for one
+# (`_unread_class`). It is no Python type's name, which is what an element
+# of an array argument is named by.
+_JMESPATH_UNNAMED = "unknown"
+
 # The functions that sort or pick an array's elements by what an expression
 # reference gives for each one.
 _BY_FUNCTIONS = frozenset({"sort_by", "min_by", "max_by"})
 
-# A value's JSON type (`json_type`), said in place of the value itself.
-_A_TYPE = {
-    "null": "null",
-    "boolean": "a boolean",
-    "number": "a number",
-    "string": "a string",
-    "binary": "binary",
-    "array": "an array",
-    "object": "an object",
-    "expref": "an expression reference",
-}
+
+def _unread_class(value: Any, taken: Collection[str]) -> str:
+    """What a type error goes on with for a value of one of the JSON types
+    the function takes there (``taken``) that jmespath reads as of none, its
+    class being a subclass of the type's, under a name jmespath does not
+    know: ``; JMESPath does not read the class Code as a number``, which says
+    what the adapter that returned it can change. Nothing for any other
+    value: of another type, a plain one is refused the same."""
+    kind, name = json_type(value), type(value).__name__
+    if kind not in taken or name in jmespath.functions.TYPES_MAP:
+        return ""
+    return f"; JMESPath does not read the class {name} as {_A_TYPE[kind]}"
 
 
 def _evaluation_error(error: Exception, hides: bool = False) -> str:
@@ -788,6 +835,20 @@ def _evaluation_error(error: Exception, hides: bool = False) -> str:
     it, when it is the first one): ``max_by() needs its expression to give
     number or string for every element, got null for one``.
 
+    A type jmespath has no name for (`_JMESPATH_UNNAMED`) is an argument's,
+    not an element's: ``abs() needs number, got "2023-11-14T22:13:20Z"
+    (timestamp)``. Given by a ``*_by()`` function's expression it is ``a
+    value of a type JMESPath has no name for``, the error holding nothing
+    that says which.
+
+    A value of a connection's message may be of a JSON type and of a class
+    jmespath does not read as that type (`_unread_class`): the sentence goes
+    on to name the class, where it would else say ``abs() needs number, got
+    200 (number)`` and no more. Such an element is not said to be of mixed
+    types, nor is it where the array has others too: the error holds the
+    element alone. Not for the first element ``sort_by()`` holds, which is
+    not what the expression gave.
+
     ``hides`` says that something in the body is not to be shown. The value
     refused is then named by its type alone (``got a string``): it comes from
     anywhere in the expression, so which of the body's it is, is unknown.
@@ -797,13 +858,20 @@ def _evaluation_error(error: Exception, hides: bool = False) -> str:
     expected = " or ".join(error.expected_types)
     value = error.current_value
     got = _A_TYPE[json_type(value)] if hides else f"{_shown(value)} ({json_type(value)})"
-    if error.actual_type not in _JMESPATH_TYPE_NAMES:
-        element_type = json_type(value)
-        mixed = " of mixed types" if f"array-{element_type}" in error.expected_types else ""
-        return f"{error.function_name}() needs {expected}, got an array{mixed} holding {got}"
+    unnamed = error.actual_type == _JMESPATH_UNNAMED
+    if error.actual_type not in _JMESPATH_TYPE_NAMES and not unnamed:
+        taken = {each.removeprefix("array-") for each in error.expected_types}
+        unread = _unread_class(value, taken)
+        mixed = " of mixed types" if json_type(value) in taken and not unread else ""
+        return f"{error.function_name}() needs {expected}, got an array{mixed} holding {got}{unread}"
+    unread = _unread_class(value, {each.partition("-")[0] for each in error.expected_types})
     if error.function_name in _BY_FUNCTIONS and not {"array", "expref"} & set(error.expected_types):
-        return f"{error.function_name}() needs its expression to give {expected} for every element, got {error.actual_type} for one"
-    return f"{error.function_name}() needs {expected}, got {got}"
+        # `sort_by()` refuses what its expression gave for the first element
+        # with both the types it takes, and holds the element.
+        holds_element = error.function_name == "sort_by" and len(error.expected_types) > 1
+        gave = f"got for one a value of a type JMESPath has no name for{'' if holds_element else unread}" if unnamed else f"got {error.actual_type} for one"
+        return f"{error.function_name}() needs its expression to give {expected} for every element, {gave}"
+    return f"{error.function_name}() needs {expected}, got {got}{unread}"
 
 
 def _cannot_evaluate(expression: str, against: str, error: Exception, hides: bool = False) -> str:
@@ -843,7 +911,10 @@ def _matcher_failure(key: str, operand: Any, actual: Any, expression: str, view:
 
     ``actual`` shows as ``view`` lets it, its type and length being the real
     ones, and so does an operand that is a value or text to look for. A
-    number, a type or a length to compare with is shown as written.
+    number, a type or a length to compare with is shown as written. An ``eq``
+    of two objects or arrays goes on to where they first differ (`_unequal`),
+    a ``contains`` to the element that reads as its operand and is not equal
+    to it (`element_written_as`).
     """
 
     def got() -> str:
@@ -856,8 +927,10 @@ def _matcher_failure(key: str, operand: Any, actual: Any, expression: str, view:
         return f": {key} needs {what}, got {got()} ({json_type(actual)})"
 
     match key:
-        case "eq" | "ne":
-            return None if json_equal(actual, operand) == (key == "eq") else f" doesn't match: expected {key} {_shown(wanted())}, got {got()}"
+        case "eq":
+            return None if json_equal(actual, operand) else f" doesn't match: expected eq {_unequal(expression, operand, actual, view)}"
+        case "ne":
+            return f" doesn't match: expected ne {_shown(wanted())}, got {got()}" if json_equal(actual, operand) else None
         case "gt" | "ge" | "lt" | "le":
             if not is_json_type(operand, "number"):
                 return _Unusable(f": {key} must resolve to a number, got {operand!r}")
@@ -874,7 +947,15 @@ def _matcher_failure(key: str, operand: Any, actual: Any, expression: str, view:
                 return f": {key} {looked_for} to look for, got {_shown(wanted())} ({json_type(operand)})"
             else:
                 found = operand in actual
-            return None if found == (key == "contains") else f" doesn't match: expected {key} {_shown(wanted())}, got {got()}"
+            if found == (key == "contains"):
+                return None
+            shown, looked_for = view.found(expression, actual).value, wanted()
+            # An element may read as the operand does, and be none. Not said
+            # of a message shown as it is, as no first difference is
+            # (`_unequal`): the line is searched for what the report hides,
+            # and would then tell that a hidden element is the operand's text.
+            alike = element_written_as(shown, looked_for) if key == "contains" and view is not _AS_IS else ""
+            return f" doesn't match: expected {key} {_shown(looked_for)}, got {_shown(shown)}{alike}"
         case "matches" | "not_matches":
             if not isinstance(actual, str):
                 return cannot_judge("a string")
@@ -895,7 +976,8 @@ def _matcher_failure(key: str, operand: Any, actual: Any, expression: str, view:
                 return _Unusable(f": length must resolve to a non-negative integer, got {operand!r}")
             if not isinstance(actual, str | list | dict):
                 return cannot_judge("a string, array or object")
-            return None if len(actual) == operand else f" doesn't match: expected length {operand}, got {got()} (length {len(actual)})"
+            size = base_len(actual)
+            return None if size == operand else f" doesn't match: expected length {operand}, got {got()} (length {size})"
         case _:
             raise RuntimeError(f"Unhandled JMESPath matcher key: {key}")
 
@@ -975,6 +1057,16 @@ def _verify_body_schema(schema: Any, body: _StructuredBody, scenario_dir: Path |
         # target is meta-checked then, and named, as `validate --deep` names it.
         failures.add(f"Cannot validate against {body_schema.where}: {e}", cause=e, retryable=False)
     except Exception as e:
+        if _pattern_met_binary_key(e, response_json):
+            # The body's, not the schema's: another response may have no
+            # such key, so it is retryable, as a key of another kind is
+            # (`_parse_failure`). Nothing of the body is said.
+            failures.add(
+                "Cannot validate schema, response is MessagePack with map keys that are not text (binary), "
+                "which a patternProperties of the schema cannot read: JSON Schema addresses text keys only",
+                cause=e,
+            )
+            return
         # Whatever else validating raises. It gets here three ways: a
         # reference's target whose meta-check ran out of the stack a deep
         # validation left it (`body_schema._raise_if_invalid`), so what its
@@ -985,6 +1077,37 @@ def _verify_body_schema(schema: Any, body: _StructuredBody, scenario_dir: Path |
         # plugin's own, in the reference handling validation goes through. The
         # message speaks to the first.
         failures.add(f"Cannot validate against {body_schema.where}, a schema it references is not valid: {schema_error_text(e)}", cause=e, retryable=False)
+
+
+def _pattern_met_binary_key(error: Exception, body: Any) -> bool:
+    """Whether validating ``body`` raised ``error`` for a regular expression
+    of the schema held to a binary key: a TypeError that ``re`` raised, over
+    a body that has such a key, which a MessagePack map may (`unpack_msgpack`
+    reads one; no JSON has it, and a connection's message is keyed by text).
+
+    jsonschema matches each ``patternProperties`` pattern against every key
+    of an object, as it is, and looks for those keys again for an
+    ``additionalProperties`` or ``unevaluatedProperties`` beside them. It
+    holds a regular expression to nothing else that may be bytes: ``pattern``
+    and ``format`` are for what it takes for a string, which bytes are not.
+    """
+    if not isinstance(error, TypeError):
+        return False
+    traceback = error.__traceback__
+    while traceback is not None and traceback.tb_next is not None:
+        traceback = traceback.tb_next
+    if traceback is None or traceback.tb_frame.f_globals.get("__name__") != "re":
+        return False
+    pending = [body]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if any(isinstance(key, bytes) for key in value):
+                return True
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    return False
 
 
 def _response_data(response: Subject, error: type[StageExecutionError], purpose: str, codec: ResponseCodec) -> Any:
@@ -1003,18 +1126,13 @@ def _response_data(response: Subject, error: type[StageExecutionError], purpose:
 def _schema_violation(error: jsonschema.ValidationError, view: BodyView) -> str:
     """A schema violation as jsonschema words it: its message, then the
     schema and the value that failed, pretty-printed. Where that would say a
-    secret, in the plugin's words (`BodyView.schema_violation`).
-
-    Pretty-printing recurses, and stops short of a value nested some hundreds
-    of levels deep, which json parses: then the message is given with where
-    the value is, but not the value pretty-printed.
+    secret, or is too long to print (`jsonschema_words`), in the plugin's
+    words (`BodyView.schema_violation`).
     """
-    if (safe := view.schema_violation(error)) is not None:
-        return f"Body schema validation failed: {safe}"
-    try:
-        return f"Body schema validation failed: {error}"
-    except RecursionError:
-        return f"Body schema validation failed: {error.message}\n\nFailed validating {error.validator!r} at {error.json_path}: the value is nested too deeply to show"
+    words = jsonschema_words(error)
+    if (short := view.schema_violation(error, fits=words is not None)) is not None:
+        return f"Body schema validation failed: {short}"
+    return f"Body schema validation failed: {words}"
 
 
 def text_matcher_failures(
@@ -1113,7 +1231,7 @@ MATCH = Match()
 def _jmespath_false(value: Any) -> bool:
     """JMESPath's own falsiness: false, null, and an empty string, array or
     object. Not 0, which JMESPath holds true, unlike Python."""
-    return value is None or value is False or (isinstance(value, str | list | dict) and not value)
+    return value is None or value is False or (isinstance(value, str | list | dict) and base_len(value) == 0)
 
 
 def message_matches(match: str | Mapping[str, Any] | None, rendered_match: Mapping[str, Any] | None, message: Any) -> Match | NoMatch:

@@ -14,6 +14,23 @@ import pytest
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_core import PydanticCustomError
 
+from pytest_httpchain.models.entities import (
+    AuthCredentials,
+    ClientConfig,
+    ConnectionConfig,
+    FileSpec,
+    HeaderMatcher,
+    JsonBody,
+    ParallelRepeatConfig,
+    RegexCapture,
+    Request,
+    RetryConfig,
+    Scenario,
+    Stage,
+    StrictModel,
+    UserFunctionKwargs,
+    Verify,
+)
 from pytest_httpchain.models.types import (
     BaseUrlStr,
     GraphQLName,
@@ -25,7 +42,7 @@ from pytest_httpchain.models.types import (
     VariableName,
     XMLString,
 )
-from pytest_httpchain.models.validation_errors import reported, validation_error, without_template_hints
+from pytest_httpchain.models.validation_errors import model_at, reported, validation_error, without_template_hints
 from tests.unit.models.helpers import GRAPHQL_NAME_TAG, GRAPHQL_QUERY_TAG, OBJECT_TAG, TEMPLATE_TAG, XML_TAG
 
 
@@ -202,3 +219,79 @@ class TestReported:
         error = _refusal(ProxyUrlStr | UnquotedPartialTemplateStr, "ftp://user:secret@proxy.test")
         assert "secret" not in str(reported(error, hide_input=True))
         assert _where(reported(error, hide_input=True).errors()) == [("function-wrap[validate_proxy_url()]", "value_error")]
+
+
+def _scenario(*, request: dict[str, Any] | None = None, **stage: Any) -> dict[str, Any]:
+    return {"stages": [{"name": "s", "request": {"url": "https://x.test/a", **(request or {})}, **stage}]}
+
+
+class _Left(StrictModel):
+    left: int = 0
+
+
+class _Right(StrictModel):
+    right: int = 0
+
+
+class _Either(StrictModel):
+    either: _Left | _Right | None = None
+    text: str = ""
+
+
+class TestModelAt:
+    """The model an error's location leads to, so that an unknown key's error
+    can be read against the fields of the model that refused it. Located in
+    real errors: the location is pydantic's, union member tags and all."""
+
+    @pytest.mark.parametrize(
+        ("scenario", "model"),
+        [
+            pytest.param({"stagez": []}, Scenario, id="scenario"),
+            pytest.param(_scenario(reponse=[]), Stage, id="stage"),
+            pytest.param(_scenario(request={"methd": "GET"}), Request, id="request"),
+            pytest.param({"stages": {"s": {"request": {"url": "https://x.test/a", "methd": "GET"}}}}, Request, id="stages-keyed-by-name"),
+            pytest.param({"client": {"allow_redirects": True}}, ClientConfig, id="client"),
+            # An optional field's model, and one a dict holds by name.
+            pytest.param(_scenario(retry={"dely": 1}), RetryConfig, id="optional-field"),
+            pytest.param({"connections": {"dev": {"adapter": "m:A", "parms": {}}}}, ConnectionConfig, id="dict-value"),
+            # Through a union told by key: the tag, then the field of that name.
+            pytest.param(_scenario(response=[{"verify": {"staus": 200}}]), Verify, id="tagged-union"),
+            pytest.param(_scenario(response={"check": {"verify": {"staus": 200}}}), Verify, id="steps-keyed-by-name"),
+            pytest.param(_scenario(parallel={"repeat": 2, "max_concurency": 1}), ParallelRepeatConfig, id="tagged-union-member"),
+            pytest.param(_scenario(request={"body": {"json": {}, "xml": "<a/>"}}), JsonBody, id="second-body-kind"),
+            pytest.param(_scenario(request={"body": {"files": {"f": {"path": "a.txt", "content_typ": "text/plain"}}}}), FileSpec, id="tag-that-is-no-key"),
+            pytest.param(_scenario(response=[{"save": {"regex": {"v": {"pattern": "a", "grp": 1}}}}]), RegexCapture, id="regex-capture"),
+            pytest.param({"auth": {"basic": {"username": "u", "password": "p", "pasword": "p"}}}, AuthCredentials, id="auth-credentials"),
+            # Through a union pydantic tries member by member: the member's
+            # tag is the model's name, or its validator's around it.
+            pytest.param({"substitutions": [{"functions": {"f": {"name": "m:f", "kwarg": {}}}}]}, UserFunctionKwargs, id="union-beside-a-root-model"),
+            pytest.param(_scenario(response=[{"verify": {"headers": {"X": {"contain": "a"}}}}]), HeaderMatcher, id="union-member-with-a-validator"),
+        ],
+    )
+    def test_unknown_key_leads_to_the_model_that_refused_it(self, scenario, model):
+        with pytest.raises(ValidationError) as excinfo:
+            Scenario.model_validate(scenario)
+        [loc] = [error["loc"] for error in excinfo.value.errors() if error["type"] == "extra_forbidden"]
+        assert model_at(Scenario, loc[:-1]) is model
+
+    def test_none_where_a_union_leaves_several(self):
+        """Two members' errors differ in the member's tag alone, which the
+        walk does not read: it names no model where either could be meant."""
+        errors = _refusal(_Either, {"either": {"lft": 1}}).errors()
+        assert {error["loc"][-1] for error in errors} == {"lft"}
+        assert [model_at(_Either, error["loc"][:-1]) for error in errors] == [None, None]
+
+    @pytest.mark.parametrize(
+        "loc",
+        [
+            pytest.param(("text",), id="no-model-there"),
+            pytest.param(("text", "deeper"), id="past-a-string"),
+            pytest.param(("nowhere",), id="no-such-field"),
+            pytest.param(("either", "_Left", 0), id="index-into-a-model"),
+        ],
+    )
+    def test_none_where_the_location_leads_to_no_model(self, loc):
+        assert model_at(_Either, loc) is None
+
+    def test_the_model_itself_at_its_root(self):
+        assert model_at(_Either, ()) is _Either

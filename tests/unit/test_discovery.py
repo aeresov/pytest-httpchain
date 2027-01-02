@@ -1,9 +1,11 @@
 """Unit tests for validation/discovery.py: the suffix scenario files are named
-by when `validate` gets no `--suffix` (`configured_suffix`), and the depth
+by when `validate` gets no `--suffix` (`configured_suffix`), the depth
 references are held to when it gets no `--ref-parent-traversal-depth`
-(`configured_depth`), both read from the configuration files the installed
-pytest reads, as it reads them. That they agree with a real pytest run is
-pinned in tests/integration/test_validate_directories.py."""
+(`configured_depth`), and the directories `validate --deep` imports from
+beside its `--syspath` ones (`configured_pythonpath`), all read from the
+configuration files the installed pytest reads, as it reads them. That they
+agree with a real pytest run is pinned in
+tests/integration/test_validate_directories.py."""
 
 import itertools
 import json
@@ -14,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from pytest_httpchain.validation import DiscoveryError, configured_depth, configured_suffix, discovery
-from pytest_httpchain.validation.discovery import pytest_rootdir
+from pytest_httpchain.validation.discovery import configured_pythonpath, pytest_rootdir
 
 symlinks = pytest.mark.skipif(sys.platform == "win32", reason="creating a symlink takes a privilege a Windows runner may not have")
 
@@ -383,6 +385,94 @@ def test_a_configuration_that_cannot_be_read_sets_the_default(tmp_path, filename
 def test_a_configuration_that_cannot_be_read_alone_sets_the_default(tmp_path, clean_ancestors):
     (tmp_path / "pytest.toml").write_bytes(f"[pytest]\n{DEPTH} = 1\n[pytest\n".encode())
     assert configured_depth([tmp_path]) == 3
+
+
+# --- configured_pythonpath ---
+
+
+@pytest.mark.parametrize(
+    ("filename", "content"),
+    [
+        # Text, split as a shell splits words.
+        pytest.param("pytest.ini", "[pytest]\npythonpath = helpers 'my lib'\n", id="pytest.ini"),
+        pytest.param("tox.ini", "[pytest]\npythonpath =\n    helpers\n    my\\ lib\n", id="tox.ini-lines"),
+        pytest.param("setup.cfg", '[tool:pytest]\npythonpath = helpers "my lib"\n', id="setup.cfg"),
+        # A list, in the tables that keep TOML's types and in the string-based one.
+        pytest.param("pytest.toml", '[pytest]\npythonpath = ["helpers", "my lib"]\n', id="pytest.toml"),
+        pytest.param("pyproject.toml", '[tool.pytest]\npythonpath = ["helpers", "my lib"]\n', id="pyproject.toml"),
+        pytest.param("pyproject.toml", '[tool.pytest.ini_options]\npythonpath = ["helpers", "my lib"]\n', id="pyproject.toml-ini_options-list"),
+        # The string-based table takes text too, and splits it.
+        pytest.param("pyproject.toml", "[tool.pytest.ini_options]\npythonpath = \"helpers 'my lib'\"\n", id="pyproject.toml-ini_options-text"),
+    ],
+)
+def test_reads_the_pythonpath_from_each_file_pytest_reads(tmp_path, monkeypatch, filename, content):
+    """In the order listed, each entry from the configuration file's
+    directory, pytest's rootdir: not from the current directory, nor from
+    the path given."""
+    (tmp_path / filename).write_text(content)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path / "elsewhere")
+    assert configured_pythonpath([tmp_path / "tests"]) == [tmp_path / "helpers", tmp_path / "my lib"]
+
+
+def test_an_absolute_pythonpath_entry_is_kept(tmp_path):
+    (tmp_path / "pytest.toml").write_text(f"[pytest]\npythonpath = [{json.dumps(str(tmp_path / 'lib'))}, '.', '../shared']\n")
+    assert configured_pythonpath([tmp_path]) == [tmp_path / "lib", tmp_path, tmp_path / ".." / "shared"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param("[pytest]\ntestpaths = tests\n", id="not-set"),
+        pytest.param("[pytest]\npythonpath =\n", id="empty"),
+    ],
+)
+def test_a_configuration_without_a_pythonpath_names_no_directory(tmp_path, content):
+    (tmp_path / "pytest.ini").write_text(content)
+    assert configured_pythonpath([tmp_path]) == []
+
+
+def test_without_a_configuration_file_there_is_no_pythonpath(tmp_path, clean_ancestors):
+    assert configured_pythonpath([tmp_path]) == []
+
+
+def test_a_pythonpath_past_the_configuration_is_not_read(tmp_path):
+    """Only the file pytest reads sets it, as for the depth."""
+    (tmp_path / "pytest.ini").write_text("[pytest]\npythonpath = outer\n")
+    (tmp_path / "suite").mkdir()
+    (tmp_path / "suite" / "pytest.toml").write_text("[pytest]\n")
+    assert configured_pythonpath([tmp_path / "suite"]) == []
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "message"),
+    [
+        # A table that keeps TOML's types takes a list of strings, and nothing else.
+        pytest.param("pytest.toml", '[pytest]\npythonpath = "helpers"\n', "must be a list of strings, not str: 'helpers'", id="native-text"),
+        pytest.param("pyproject.toml", '[tool.pytest]\npythonpath = ["helpers", 1]\n', "must be a list of strings, but item 1 is int: 1", id="native-item"),
+        # The string-based table hands a list over as it is.
+        pytest.param("pyproject.toml", "[tool.pytest.ini_options]\npythonpath = [1]\n", "must be a list of strings, but item 0 is int: 1", id="ini_options-item"),
+        # Text the shell's rules cannot split.
+        pytest.param("pytest.ini", "[pytest]\npythonpath = 'helpers\n", "cannot be split into paths: No closing quotation", id="ini-open-quote"),
+    ],
+)
+def test_a_pythonpath_pytest_refuses_is_an_error(tmp_path, filename, content, message):
+    """pytest refuses to run on each of these, so no directory can be taken from it."""
+    file = tmp_path / filename
+    file.write_text(content)
+    with pytest.raises(DiscoveryError) as raised:
+        configured_pythonpath([tmp_path])
+    assert str(raised.value) == f"{file}: pythonpath {message}"
+
+
+def test_a_configuration_that_cannot_be_read_names_no_pythonpath(tmp_path):
+    """As it sets no depth: pytest stops on the file before it applies any
+    value, from it or from the file past it."""
+    (tmp_path / "pytest.ini").write_text("[pytest]\npythonpath = outer\n")
+    (tmp_path / "suite").mkdir()
+    (tmp_path / "suite" / "pyproject.toml").write_text('[tool.pytest]\npythonpath = ["helpers"]\n[tool.pytest\n')
+    assert configured_pythonpath([tmp_path / "suite"]) == []
 
 
 # --- the files pytest reads beside its configuration file ---

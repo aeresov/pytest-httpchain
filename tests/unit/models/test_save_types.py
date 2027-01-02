@@ -116,6 +116,8 @@ class TestRegexSave:
             pytest.param("(a)(b)", 3, "regex '(a)(b)' has no group 3 (it has 2 groups; 0 is the whole match)", id="number-past-several"),
             pytest.param("(?P<a>x)(?P<b>y)", "c", "regex '(?P<a>x)(?P<b>y)' has no group named 'c' (its named groups: 'a', 'b')", id="name"),
             pytest.param("(x)", "id", "regex '(x)' has no group named 'id' (it has no named groups)", id="name-without-named-groups"),
+            # A lone surrogate, which pydantic cannot encode in a message.
+            pytest.param("(x)\ud800", "id", r"regex '(x)\ud800' has no group named 'id' (it has no named groups)", id="name-of-a-pattern-with-a-surrogate"),
         ],
     )
     def test_group_a_literal_pattern_lacks_fails_at_load(self, pattern, group, message):

@@ -6,17 +6,26 @@ diagnostic list — code, location and message — rather than the presence of
 one code: a check that starts firing on a neighbour's fixture fails here too.
 """
 
+import builtins
+import errno
+import importlib
+import importlib.machinery
+import importlib.util
 import json
 import re
 import sys
+import sysconfig
+import types
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
+import pytest_httpchain.validation.deep as validation_deep
 import pytest_httpchain.validation.discovery as discovery
 import pytest_httpchain.validation.validate as validation_validate
 from pytest_httpchain.body_schema import BodySchema
-from pytest_httpchain.models import JMESPathMatcher
+from pytest_httpchain.models import JMESPathMatcher, Scenario
 from pytest_httpchain.validation import SEVERITY, DiagnosticCode, DiscoveryError, load_scenario, resolve_root_path, validate_paths, validate_scenario
 from pytest_httpchain.validation.deep import _method_problem
 from tests.unit.helpers import LOADABLE_BUT_DEEP, TOO_DEEP_TO_PARSE, TOO_DEEP_TO_WALK, nested, on_bounded_stack
@@ -52,6 +61,12 @@ def _connection_stage(name="c", response=None, **step):
 
 
 _DEV = {"connections": {"dev": {"adapter": "userfuncs:GoodAdapter"}}}
+
+
+def _merge_conflict(where, reference):
+    """The HTTPCHAIN012 message of a sibling that differs from what
+    ``reference`` brings at ``where``, a position in the document."""
+    return f"JSON reference resolution error: Merge conflict at {where} between {reference} and the keys beside it: a reference adds and never overrides"
 
 
 def _write(directory, stages, **top):
@@ -237,6 +252,12 @@ def test_clean_fixture_has_no_diagnostics(datadir, fixture):
 # (`tests.unit.models.helpers`).
 _GRAPHQL = "stages -> 0 -> request -> body -> graphql -> graphql"
 
+# What HTTPCHAIN000 says of an object told by its key, a body or a response
+# step, that holds none of the keys: the kinds, and for a step how `response`
+# holds its steps.
+_BODY_KINDS = "json, xml, form, text, base64, binary, bytes, msgpack, files, multipart, graphql"
+_STEPS_HINT = """"response" is a list of steps ([{"verify": {...}}]), and written as an object its keys are the steps' names ({"check": {"verify": {...}}})"""
+
 DIAGNOSED = [
     ("does_not_exist.json", [(C.FILE_NOT_FOUND, None, "File not found")]),
     # A directory holding no file pytest would collect: its one scenario is
@@ -259,9 +280,52 @@ DIAGNOSED = [
     ("jsonc_double_comma.json", [(C.INVALID_JSON, None, r"^Invalid JSON syntax: Expecting value: line 5 column 113 \(char \d+\)$")]),
     # A stage with neither a request nor a connection fails on the rule itself.
     ("schema_error.json", [(C.SCHEMA, "stages -> 0", "A stage sets exactly one of: request, connection")]),
-    # Models forbid extra keys: a typo fails naming the key and its location.
-    ("request_field_typo.json", [(C.SCHEMA, "stages -> 0 -> request -> headerz", "Extra inputs are not permitted")]),
-    ("toplevel_vars_unknown_key.json", [(C.SCHEMA, "vars", "Extra inputs are not permitted")]),
+    # Models forbid extra keys: a typo fails naming the key and its location,
+    # and the field of the model refusing it that the key is close to.
+    ("request_field_typo.json", [(C.SCHEMA, "stages -> 0 -> request -> headerz", r": Extra inputs are not permitted; did you mean 'headers'\?$")]),
+    # A stage's `request` misspelled is the unknown key alone: the rule that a
+    # stage sets one is not checked once a key is refused.
+    ("stage_request_typo.json", [(C.SCHEMA, "stages -> 0 -> requests", r": Extra inputs are not permitted; did you mean 'request'\?$")]),
+    # A key other HTTP clients take, close to no field of a request: where
+    # its value goes.
+    ("request_json_key.json", [(C.SCHEMA, "stages -> 0 -> request -> json", r': Extra inputs are not permitted; did you mean "body": \{"json": \.\.\.\}\?$')]),
+    # Close to no field: nothing is suggested ('marks' shares three letters).
+    ("toplevel_vars_unknown_key.json", [(C.SCHEMA, "vars", r": Extra inputs are not permitted$")]),
+    # A step written where the list of steps goes is read as steps by name,
+    # and its content as a step: the error says what a step is and how
+    # `response` holds them, not pydantic's "Input tag ... found using
+    # discriminator()".
+    (
+        "response_steps_as_object.json",
+        [
+            (
+                C.SCHEMA,
+                "stages -> 0 -> response -> 0",
+                rf": A response step is an object whose key names its kind \(save, verify\), and 'status' is not one: {re.escape(_STEPS_HINT)}$",
+            )
+        ],
+    ),
+    (
+        "body_kind_unknown.json",
+        [
+            (
+                C.SCHEMA,
+                "stages -> 0 -> request -> body",
+                rf": A body is an object whose key names its kind \({_BODY_KINDS}\), and 'jsn' is not one$",
+            )
+        ],
+    ),
+    # A JMESPath expression's refusal carries the parser's reason, its column.
+    (
+        "jmespath_syntax_error.json",
+        [
+            (
+                C.SCHEMA,
+                "stages -> 0 -> response -> 0 -> save -> save -> jmespath -> jmespath -> first -> function-after[validate_jmespath_expression(), str]",
+                r': Value error, Invalid JMESPath expression: invalid token: Parse error at column 11, token "1" \(NUMBER\)$',
+            )
+        ],
+    ),
     ("duplicate_stage_names.json", [(C.DUPLICATE_STAGE, "stages", r"\['dup'\]")]),
     ("fixture_var_conflict.json", [(C.FIXTURE_CONFLICT, None, r"\['token'\]")]),
     # M6: a malformed marker crashes collection, so the pre-flight gate errors too.
@@ -841,6 +905,11 @@ DIAGNOSED = [
     ("deep_multipart_file_missing.json", [(C.REFERENCED_FILE_NOT_FOUND, "stages[0].request.body.multipart.files.images[1].path", "definitely_missing_image")]),
     ("deep_ssl_cert_pair_missing.json", [(C.REFERENCED_FILE_NOT_FOUND, "ssl.cert[0]", r"\.crt"), (C.REFERENCED_FILE_NOT_FOUND, "ssl.cert[1]", r"\.key")]),
     ("deep_ssl_verify_missing.json", [(C.REFERENCED_FILE_NOT_FOUND, "ssl.verify", "ca-bundel.pem")]),
+    # A name longer than the OS takes names no file: up to Python 3.13
+    # Path.exists() raises for it, which ended the whole `validate --deep` run
+    # with a traceback.
+    ("deep_binary_name_too_long.json", [(C.REFERENCED_FILE_NOT_FOUND, "stages[0].request.body.binary", r"^Referenced file not found: x{300}\.bin")]),
+    ("deep_schema_name_too_long.json", [(C.REFERENCED_FILE_NOT_FOUND, "stages[0].response[0].verify.body.schema", r"^Schema file not found: .*x{300}\.json")]),
     # Three schema-file outcomes: missing, unparseable, parseable but not a schema.
     ("deep_schema_file_missing.json", [(C.REFERENCED_FILE_NOT_FOUND, "stages[0].response[0].verify.body.schema", "Schema file not found")]),
     ("deep_schema_invalid.json", [(C.SCHEMA_FILE_INVALID, "stages[0].response[0].verify.body.schema", "is not valid JSON")]),
@@ -980,6 +1049,141 @@ def test_fixture_diagnostics(datadir, fixture, expected):
     assert result.valid is not any(SEVERITY[code] == "error" for code, _, _ in expected)
 
 
+def _schema_errors(tmp_path, scenario):
+    """The HTTPCHAIN000 findings of ``scenario``, each ``(location, message)``
+    less the words every one starts with."""
+    path = tmp_path / "test_x.http.json"
+    path.write_text(json.dumps(scenario))
+    result = validate_scenario(path)
+    assert _codes(result) == [C.SCHEMA] * len(result.diagnostics)
+    return [(d.location, d.message.removeprefix(f"Schema validation failed: {d.location}: ")) for d in result.diagnostics]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "where", "meant"),
+    [
+        pytest.param({"stages": [_stage(reponse=[])]}, "stages -> 0 -> reponse", "'response'", id="stage"),
+        pytest.param({"stages": [_stage(request={"url": "http://server/x", "methd": "GET"})]}, "stages -> 0 -> request -> methd", "'method'", id="request"),
+        pytest.param({"stages": {"s": _stage(request={"url": "http://server/x", "methd": "GET"})}}, "stages -> 0 -> request -> methd", "'method'", id="stages-keyed-by-name"),
+        # The two levels spell one setting differently: each names its own.
+        pytest.param(
+            {"stages": [_stage(request={"url": "http://server/x", "follow_redirects": False})]},
+            "stages -> 0 -> request -> follow_redirects",
+            "'allow_redirects'",
+            id="request-redirects",
+        ),
+        pytest.param({"client": {"allow_redirects": False}, "stages": [_stage()]}, "client -> allow_redirects", "'follow_redirects'", id="client-redirects"),
+        # Through a union's member tags, which are no keys of the document.
+        pytest.param({"stages": [_stage(response=[{"verify": {"staus": 200}}])]}, "stages -> 0 -> response -> 0 -> verify -> verify -> staus", "'status'", id="verify"),
+        pytest.param(
+            {"substitutions": [{"functions": {"f": {"name": "m:f", "kwarg": {}}}}], "stages": [_stage()]},
+            "substitutions -> 0 -> functions -> functions -> f -> UserFunctionKwargs -> kwarg",
+            "'kwargs'",
+            id="user-function",
+        ),
+        pytest.param({"stages": [_stage(request={"url": "http://server/x", "data": {"a": 1}})]}, "stages -> 0 -> request -> data", "'body'", id="data-key-of-another-client"),
+        # Field names are lower case: another case is the field all the same.
+        pytest.param({"stages": [_stage(request={"URL": "http://server/x"})]}, "stages -> 0 -> request -> URL", "'url'", id="another-case"),
+        # And another client's key in another case is that key.
+        pytest.param(
+            {"stages": [_stage(request={"url": "http://server/x", "JSON": {"a": 1}})]},
+            "stages -> 0 -> request -> JSON",
+            '"body": {"json": ...}',
+            id="json-key-of-another-client-in-capitals",
+        ),
+        pytest.param(
+            {"stages": [_stage(request={"url": "http://server/x", "Json": {"a": 1}})]}, "stages -> 0 -> request -> Json", '"body": {"json": ...}', id="json-key-capitalized"
+        ),
+        pytest.param({"stages": [_stage(request={"url": "http://server/x", "Data": {"a": 1}})]}, "stages -> 0 -> request -> Data", "'body'", id="data-key-capitalized"),
+    ],
+)
+def test_unknown_key_names_the_field_meant(tmp_path, scenario, where, meant):
+    found = [error for error in _schema_errors(tmp_path, scenario) if error[0] == where]
+    assert found == [(where, f"Extra inputs are not permitted; did you mean {meant}?")]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "where"),
+    [
+        pytest.param({"stages": [_stage(notes="x")]}, "stages -> 0 -> notes", id="close-to-no-field"),
+        # Three letters of four in common is no misspelling: not 'auth'.
+        pytest.param({"stages": [_stage(request={"url": "http://server/x", "path": "/x"})]}, "stages -> 0 -> request -> path", id="short-key-alike-by-chance"),
+        # `json` goes in a request's body, and means nothing to a client.
+        pytest.param({"client": {"json": {}}, "stages": [_stage()]}, "client -> json", id="alias-of-another-model"),
+        # A built-in auth beside a user function's name: `basic` is the one key.
+        pytest.param({"auth": {"basic": {"username": "u", "password": "p"}, "name": "m:f"}, "stages": [_stage()]}, "auth -> basic -> name", id="one-field-model"),
+    ],
+)
+def test_unknown_key_close_to_no_field_suggests_none(tmp_path, scenario, where):
+    assert _schema_errors(tmp_path, scenario) == [(where, "Extra inputs are not permitted")]
+
+
+@pytest.mark.parametrize(
+    ("stage", "where", "message"),
+    [
+        pytest.param(
+            _stage(response={"verify": {"status": 200}, "save": {"jmespath": {"id": "id"}}}),
+            ["stages -> 0 -> response -> 0", "stages -> 0 -> response -> 1"],
+            [
+                f"A response step is an object whose key names its kind (save, verify), and 'status' is not one: {_STEPS_HINT}",
+                f"A response step is an object whose key names its kind (save, verify), and 'jmespath' is not one: {_STEPS_HINT}",
+            ],
+            id="steps-written-as-the-response",
+        ),
+        pytest.param(
+            _stage(response=[{"verfy": {"status": 200}}]),
+            ["stages -> 0 -> response -> 0"],
+            [f"A response step is an object whose key names its kind (save, verify), and 'verfy' is not one: {_STEPS_HINT}"],
+            id="step-kind-typo",
+        ),
+        pytest.param(
+            _stage(response=[{}]),
+            ["stages -> 0 -> response -> 0"],
+            [f"A response step is an object whose key names its kind (save, verify), and this one is empty: {_STEPS_HINT}"],
+            id="empty-step",
+        ),
+        # Not an object: how `response` holds its steps is not what went wrong.
+        pytest.param(
+            _stage(response=["verify"]),
+            ["stages -> 0 -> response -> 0"],
+            ["A response step is an object whose key names its kind (save, verify), got str"],
+            id="step-not-an-object",
+        ),
+        pytest.param(
+            _stage(response=[None]),
+            ["stages -> 0 -> response -> 0"],
+            ["A response step is an object whose key names its kind (save, verify), got null"],
+            id="null-step",
+        ),
+        pytest.param(
+            _stage(request={"url": "http://server/x", "body": {}}),
+            ["stages -> 0 -> request -> body"],
+            [f"A body is an object whose key names its kind ({_BODY_KINDS}), and this one is empty"],
+            id="empty-body",
+        ),
+        pytest.param(
+            _stage(request={"url": "http://server/x", "body": "text"}),
+            ["stages -> 0 -> request -> body"],
+            [f"A body is an object whose key names its kind ({_BODY_KINDS}), got str"],
+            id="body-not-an-object",
+        ),
+    ],
+)
+def test_step_and_body_told_by_their_key_say_so(tmp_path, stage, where, message):
+    assert _schema_errors(tmp_path, {"stages": [stage]}) == list(zip(where, message, strict=True))
+
+
+def test_other_unions_told_by_key_keep_pydantics_words(tmp_path):
+    """Only a response step's and a body's are reworded: a substitution step
+    written as the ``substitutions`` object reads as pydantic words it."""
+    scenario = {"substitutions": {"vars": {"base": "x"}}, "stages": [_stage()]}
+    with pytest.raises(ValidationError) as excinfo:
+        Scenario.model_validate(scenario)
+    [error] = excinfo.value.errors()
+    assert error["type"] == "union_tag_invalid"
+    assert _schema_errors(tmp_path, scenario) == [("substitutions -> 0", error["msg"])]
+
+
 def test_valid_scenario_info(datadir):
     info = validate_scenario(datadir / "valid_scenario.json").scenario_info
     assert info.num_stages == 2
@@ -1005,6 +1209,30 @@ def test_deep_schema_check_that_crashes_is_one_finding(datadir, monkeypatch):
     [diagnostic] = _validate(datadir, "deep_schema_pointer_ok.json").diagnostics
     assert (diagnostic.code, diagnostic.location) == (C.SCHEMA_FILE_INVALID, "stages[0].response[0].verify.body.schema")
     assert re.search(r"^Body schema file '.*openapi\.json#/components/schemas/User': its references cannot be checked: Cannot mix str and non-str arguments$", diagnostic.message)
+
+
+def test_deep_file_the_os_refuses_to_look_for_is_not_found(tmp_path, monkeypatch):
+    """A directory the user may not search, a name too long: up to Python 3.13
+    Path.exists() raises what the OS answers, which ended the `validate --deep`
+    run with a traceback. The file is not found, for the OS's reason, a path's
+    and a schema file's alike. Staged: Python 3.14's exists() reads any such
+    answer as a file that is not there, and root may search every directory."""
+    exists = Path.exists
+
+    def refused(self, **kwargs):
+        if self.parent.name == "locked":
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return exists(self, **kwargs)
+
+    monkeypatch.setattr(Path, "exists", refused)
+    request = {"url": "http://server/x", "method": "POST", "body": {"binary": "locked/payload.bin"}}
+    stage = _stage(request=request, response=[{"verify": {"status": 200, "body": {"schema": "locked/user.json#/$defs/User"}}}])
+    diagnostics = validate_scenario(_write(tmp_path, [stage]), deep=True).diagnostics
+
+    assert [(d.code, d.location, d.message) for d in diagnostics] == [
+        (C.REFERENCED_FILE_NOT_FOUND, "stages[0].request.body.binary", f"Referenced file not found: {Path('locked', 'payload.bin')}: Permission denied"),
+        (C.REFERENCED_FILE_NOT_FOUND, "stages[0].response[0].verify.body.schema", f"Schema file not found: {tmp_path / 'locked' / 'user.json'}#/$defs/User: Permission denied"),
+    ]
 
 
 def test_deep_disabled_does_not_check_imports(datadir):
@@ -1055,6 +1283,73 @@ def test_deep_lets_a_keyboard_interrupt_through(tmp_path):
         validate_scenario(scenario, deep=True, syspaths=[tmp_path])
 
 
+class TestDeepCheckThatRaises:
+    """Whatever a deep check raises is one finding of the file it checks,
+    under the check's own code, in place of the findings it did not get to:
+    not a traceback that ends the `validate --deep` run, the other checks'
+    findings and every other file's with it."""
+
+    MODULE = "deep_lazy_probe"
+
+    @pytest.fixture(autouse=True)
+    def _fresh_module(self):
+        """The module imports, so each test leaves none behind: one whose
+        every attribute raises, to whatever reads ``sys.modules`` later."""
+        sys.modules.pop(self.MODULE, None)
+        yield
+        sys.modules.pop(self.MODULE, None)
+
+    def test_the_other_checks_still_run(self, tmp_path):
+        """A module that makes its attributes on demand, with code that
+        raises: reading a function or an adapter class from it raises what
+        no import takes for a failure to import."""
+        (tmp_path / f"{self.MODULE}.py").write_text("def __getattr__(name):\n    raise RuntimeError('lazy loader is not configured')\n")
+        request = {"url": "http://server/x", "method": "POST", "body": {"binary": "no_such_file.bin"}}
+        stages = [
+            _stage(request=request, response=[{"verify": {"status": 200, "user_functions": [f"{self.MODULE}:check"]}}]),
+            {"name": "c", "connection": {"name": "dev", "send": {"a": 1}}},
+        ]
+        scenario = _write(tmp_path, stages, connections={"dev": {"adapter": f"{self.MODULE}:Adapter"}})
+        diagnostics = validate_scenario(scenario, deep=True, syspaths=[tmp_path]).diagnostics
+        assert [(d.code, d.location, d.message) for d in diagnostics] == [
+            (C.REFERENCED_FILE_NOT_FOUND, "stages[0].request.body.binary", "Referenced file not found: no_such_file.bin"),
+            (C.IMPORT_FAILED, None, "Cannot finish checking the user functions: RuntimeError: lazy loader is not configured"),
+            (C.ADAPTER_INVALID, None, "Cannot finish checking the connection adapters: RuntimeError: lazy loader is not configured"),
+        ]
+
+    @pytest.mark.parametrize(
+        ("crashing", "finding"),
+        [
+            pytest.param("_check_path_value", (C.REFERENCED_FILE_NOT_FOUND, None, "Cannot finish checking the referenced files: TypeError: boom"), id="files"),
+            # A body schema's, where the schema is.
+            pytest.param(
+                "file_body_schema",
+                (C.SCHEMA_FILE_INVALID, "stages[0].response[0].verify.body.schema", "Cannot finish checking the body schema: TypeError: boom"),
+                id="body-schema",
+            ),
+        ],
+    )
+    def test_a_file_check(self, datadir, monkeypatch, crashing, finding):
+        def crash(*args, **kwargs):
+            raise TypeError("boom")
+
+        monkeypatch.setattr(validation_deep, crashing, crash)
+        diagnostics = _validate(datadir, "deep_schema_pointer_ok.json").diagnostics
+        assert [(d.code, d.location, d.message) for d in diagnostics] == [finding]
+
+    @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit, pytest.exit.Exception], ids=["ctrl-c", "sys-exit", "pytest-exit"])
+    def test_an_interrupt_still_ends_validate(self, datadir, monkeypatch, interrupt):
+        """`errors.INTERRUPTS` are no findings, pytest.exit()'s, which is an
+        Exception, included."""
+
+        def stop(*args, **kwargs):
+            raise interrupt("stop")
+
+        monkeypatch.setattr(validation_deep, "_check_path_value", stop)
+        with pytest.raises(interrupt):
+            _validate(datadir, "deep_schema_pointer_ok.json")
+
+
 class TestDeepSysPath:
     """Where `validate --deep` imports a user module from: the ``--syspath``
     directories in the order given, then the current directory, ahead of the
@@ -1062,14 +1357,30 @@ class TestDeepSysPath:
     order listed ahead of the current directory (`check_scenario_deep`)."""
 
     MODULE = "deep_syspath_probe"
+    # A module the probe imports from a directory of its own. Its name
+    # starts with the probe's, and it is none of its submodules.
+    VENDORED = "deep_syspath_probe_vendored"
+    # What the probe puts in ``sys.modules`` itself.
+    MADE = "deep_syspath_made"
+    # A module that cannot import twice, as one that sets a start method or
+    # registers a metric cannot: it defines ``check``.
+    ONCE = (
+        "from pathlib import Path\n\nmarker = Path(__file__).with_suffix('.imported')\nif marker.exists():\n    raise RuntimeError('imported twice')\n"
+        "marker.touch()\n\n\ndef check(response):\n    return None\n"
+    )
+
+    @classmethod
+    def _forget(cls):
+        for name in [name for name in sys.modules if name.startswith("deep_syspath_")]:
+            del sys.modules[name]
 
     @pytest.fixture(autouse=True)
     def _fresh_module(self):
         """Each test imports the module anew, from whichever directory comes
         first, and leaves none behind."""
-        sys.modules.pop(self.MODULE, None)
+        self._forget()
         yield
-        sys.modules.pop(self.MODULE, None)
+        self._forget()
 
     @classmethod
     def _module_in(cls, directory, function):
@@ -1094,6 +1405,12 @@ class TestDeepSysPath:
     def _not_found(cls, function):
         """The finding for a ``function`` the imported copy does not define."""
         return (C.IMPORT_FAILED, f"Cannot import function '{cls.MODULE}:{function}': Function '{function}' not found in module '{cls.MODULE}'")
+
+    @classmethod
+    def _no_module(cls, function):
+        """The finding for a ``function`` of the module where no directory
+        holds one."""
+        return (C.IMPORT_FAILED, f"Cannot import function '{cls.MODULE}:{function}': Failed to import module '{cls.MODULE}': No module named '{cls.MODULE}'")
 
     def test_directories_in_the_order_given(self, tmp_path):
         """The first directory's module is the one imported: the function only
@@ -1131,6 +1448,723 @@ class TestDeepSysPath:
         before = list(sys.path)
         assert self._deep(tmp_path, [first, held, first], "in_first") == []
         assert sys.modules[self.MODULE].imported_under == [str(first), str(held), str(cwd), *before]
+
+    @classmethod
+    def _deep_paths(cls, paths, *functions, **options):
+        """What `validate_paths`, deep, finds in each of ``paths``, a
+        directory made a project's: its scenario calls ``functions`` from the
+        module."""
+        files = [_write(path, [_stage(response=[{"verify": {"user_functions": [f"{cls.MODULE}:{name}" for name in functions]}}])]) for path in paths]
+        return [[(d.code, d.message) for d in result.diagnostics] for _, result in validate_paths(files, deep=True, **options)]
+
+    def test_the_pythonpath_of_pytests_configuration(self, tmp_path, monkeypatch):
+        """The directories a run finds the module in are read from the
+        configuration file pytest would read, each from its directory: the
+        module is found from any current directory, no ``--syspath`` given."""
+        (tmp_path / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
+        self._module_in(tmp_path / "helpers", "in_helpers")
+        (tmp_path / "elsewhere").mkdir()
+        monkeypatch.chdir(tmp_path / "elsewhere")
+        assert self._deep_paths([tmp_path], "in_helpers") == [[]]
+
+    def test_the_pythonpath_after_the_directories_given_and_before_the_current_directory(self, tmp_path, monkeypatch):
+        """A directory given outranks the configuration's, as an option
+        outranks a setting, and those the current directory, as in a run."""
+        (tmp_path / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
+        given = self._module_in(tmp_path / "given", "in_given")
+        helpers = self._module_in(tmp_path / "helpers", "in_helpers")
+        monkeypatch.chdir(self._module_in(tmp_path / "cwd", "in_cwd"))
+        before = list(sys.path)
+        assert self._deep_paths([tmp_path], "in_given", "in_helpers", syspaths=[given]) == [[self._not_found("in_helpers")]]
+        assert sys.modules[self.MODULE].imported_under == [str(given), str(helpers), str(tmp_path / "cwd"), *before]
+        sys.modules.pop(self.MODULE)
+        assert self._deep_paths([tmp_path], "in_helpers", "in_cwd") == [[self._not_found("in_cwd")]]
+
+    def test_a_file_of_another_project_takes_its_own_pythonpath(self, tmp_path):
+        """As it takes its own root and depth: the run's configuration, the
+        first project's, is not the one a run on it reads."""
+        _skip_if_ancestors_set_a_rootdir(tmp_path)
+        for name in ("a", "b"):
+            (tmp_path / name).mkdir()
+        (tmp_path / "a" / "pytest.ini").write_text("[pytest]\n")
+        (tmp_path / "b" / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
+        self._module_in(tmp_path / "b" / "helpers", "in_helpers")
+        assert self._deep_paths([tmp_path / "a", tmp_path / "b"], "in_helpers") == [[self._no_module("in_helpers")], []]
+
+    @classmethod
+    def _two_projects(cls, tmp_path):
+        """Projects ``a`` and ``b`` side by side, each with a copy of the
+        module in the directory its ``pythonpath`` names, which defines
+        ``in_a`` or ``in_b``."""
+        _skip_if_ancestors_set_a_rootdir(tmp_path)
+        for name in ("a", "b"):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
+            cls._module_in(tmp_path / name / "helpers", f"in_{name}")
+        return [tmp_path / "a", tmp_path / "b"]
+
+    def test_a_file_of_another_project_is_checked_against_its_own_module(self, tmp_path):
+        """Two projects, each with a module of the same name in its own
+        ``pythonpath``: the second one's file was checked against the first
+        one's module, which ``sys.modules`` still held, so it was told its
+        own function is not found, or lost a finding a run on it alone
+        makes."""
+        assert self._deep_paths(self._two_projects(tmp_path), "in_a", "in_b") == [[self._not_found("in_b")], [self._not_found("in_a")]]
+
+    def test_a_third_project_is_held_to_its_own_path_too(self, tmp_path):
+        """Each file is checked against what its own path finds, whatever the
+        files before it imported: a third project, whose path holds no
+        module of the name, is told so, though the second one's is the one
+        imported last."""
+        projects = self._two_projects(tmp_path)
+        (tmp_path / "c").mkdir()
+        (tmp_path / "c" / "pytest.ini").write_text("[pytest]\n")
+        assert self._deep_paths([*projects, tmp_path / "c"], "in_b") == [[self._not_found("in_b")], [], [self._no_module("in_b")]]
+
+    def test_a_pythonpath_above_the_project(self, tmp_path):
+        """``pythonpath = ../lib``: the module one project imported from the
+        directory that names is not the next project's, which has none."""
+        _skip_if_ancestors_set_a_rootdir(tmp_path)
+        for name in ("a", "b"):
+            (tmp_path / name / "proj").mkdir(parents=True)
+            (tmp_path / name / "proj" / "pytest.ini").write_text("[pytest]\npythonpath = ../lib\n")
+        self._module_in(tmp_path / "a" / "lib", "in_a")
+        assert self._deep_paths([tmp_path / "a" / "proj", tmp_path / "b" / "proj"], "in_a") == [[], [self._no_module("in_a")]]
+
+    def test_a_module_the_first_project_found_in_the_current_directory(self, tmp_path, monkeypatch):
+        """The current directory is on every file's path, behind its
+        ``pythonpath``. A module a project without one of its own imported
+        from there stood in for the module the next project's ``pythonpath``
+        holds, which a run on that project alone, and pytest, import."""
+        _skip_if_ancestors_set_a_rootdir(tmp_path)
+        for name in ("a", "b"):
+            (tmp_path / name).mkdir()
+        (tmp_path / "a" / "pytest.ini").write_text("[pytest]\n")
+        (tmp_path / "b" / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
+        self._module_in(tmp_path / "b" / "helpers", "in_b")
+        monkeypatch.chdir(self._module_in(tmp_path / "cwd", "in_cwd"))
+        assert self._deep_paths([tmp_path / "a", tmp_path / "b"], "in_cwd", "in_b") == [[self._not_found("in_b")], [self._not_found("in_cwd")]]
+
+    def test_a_module_both_projects_find_is_imported_once_for_each(self, tmp_path):
+        """Two projects of a monorepo whose ``pythonpath`` both name one
+        shared directory: the module there is imported for the first
+        project's file, and again for the second one's. So one that cannot
+        be imported twice in a process is a finding against the second
+        project, which passes alone (docs/cli.md says so)."""
+        files = self._sharing(tmp_path, {f"{self.MODULE}.py": self.ONCE}, {})
+        assert self._messages(files[1:]) == [[]]
+        self._forget()
+        (tmp_path / "common" / f"{self.MODULE}.imported").unlink()
+        assert self._messages(files) == [[], [self._imported_twice(self.MODULE)]]
+
+    # Modules beside the probe in a directory two projects share: one it
+    # imports from, a package without an ``__init__.py`` and one with.
+    BETWEEN = "deep_syspath_between"
+    PARTS = "deep_syspath_parts"
+    PACKAGE = "deep_syspath_package"
+    CHECK = "def check(response):\n    return None\n"
+    CHECK_WITH_A_LIMIT = "def check(response, limit):\n    return None\n"
+
+    @classmethod
+    def _sharing(cls, tmp_path, shared, own, call=f"{MODULE}:check"):
+        """Projects ``a`` and ``b`` side by side, each one's ``pythonpath``
+        naming its own ``helpers`` and then the directory ``common``, and
+        each one's scenario, which makes ``call``. ``shared`` is what
+        ``common`` holds, ``own`` what each project's ``helpers`` does, a
+        file's text by its path; a project ``own`` does not name has none."""
+        _skip_if_ancestors_set_a_rootdir(tmp_path)
+        directories = {"common": shared, **{f"{name}/helpers": own.get(name, {}) for name in ("a", "b")}}
+        for directory, holds in directories.items():
+            (tmp_path / directory).mkdir(parents=True)
+            for name, text in holds.items():
+                (tmp_path / directory / name).parent.mkdir(parents=True, exist_ok=True)
+                (tmp_path / directory / name).write_text(text)
+        for name in ("a", "b"):
+            (tmp_path / name / "pytest.ini").write_text("[pytest]\npythonpath = helpers ../common\n")
+        return [_write(tmp_path / name, [_stage(response=[{"verify": {"user_functions": [call]}}])]) for name in ("a", "b")]
+
+    @staticmethod
+    def _installed(tmp_path, monkeypatch, holds, where="site-packages"):
+        """A directory ``where`` packages are installed to, on ``sys.path``:
+        ``holds`` is each file's text by its path."""
+        for name, text in holds.items():
+            (tmp_path / where / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / where / name).write_text(text)
+        monkeypatch.syspath_prepend(str(tmp_path / where))
+
+    @staticmethod
+    def _messages(files, **options):
+        return [[d.message for d in result.diagnostics] for _, result in validate_paths(files, deep=True, **options)]
+
+    @staticmethod
+    def _imported_twice(module, function="check"):
+        """The finding for a module that may import once (``ONCE``), imported
+        a second time."""
+        return f"Cannot import function '{module}:{function}': Failed to import module '{module}': imported twice"
+
+    @pytest.mark.parametrize(
+        ("shared", "call"),
+        [
+            pytest.param({f"{MODULE}.py": f"from {VENDORED} import check\n"}, f"{MODULE}:check", id="imported-by-the-module"),
+            pytest.param(
+                {f"{MODULE}.py": f"from {BETWEEN} import check\n", f"{BETWEEN}.py": f"import {VENDORED}\n\ncheck = {VENDORED}.check\n"},
+                f"{MODULE}:check",
+                id="imported-by-a-module-it-imports",
+            ),
+            # A package without an __init__.py: each of its modules is one of
+            # its own, and only the import ties `checks` to `conf`.
+            pytest.param(
+                {f"{PARTS}/inner/checks.py": "from .conf import check\n", f"{PARTS}/inner/conf.py": f"from {VENDORED} import check\n"},
+                f"{PARTS}.inner.checks:check",
+                id="imported-by-a-module-beside-it-in-a-package-without-init",
+            ),
+            pytest.param(
+                {f"{PARTS}/inner/checks.py": "from ..conf import check\n", f"{PARTS}/conf.py": f"from {VENDORED} import check\n"},
+                f"{PARTS}.inner.checks:check",
+                id="imported-by-a-module-above-it-in-a-package-without-init",
+            ),
+            # `from . import conf` takes the attribute `conf` of the package
+            # where there is one, and imports nothing: the module that goes
+            # is no attribute of a package that stays.
+            pytest.param(
+                {f"{PARTS}/checks.py": "from . import conf\n\ncheck = conf.check\n", f"{PARTS}/conf.py": f"from {VENDORED} import check\n"},
+                f"{PARTS}.checks:check",
+                id="imported-from-its-package-without-init",
+            ),
+            # The same of a package with an __init__.py, found in one
+            # directory: what of it imported nothing that went stays.
+            pytest.param(
+                {f"{PACKAGE}/__init__.py": "", f"{PACKAGE}/checks.py": "from . import conf\n\ncheck = conf.check\n", f"{PACKAGE}/conf.py": f"from {VENDORED} import check\n"},
+                f"{PACKAGE}.checks:check",
+                id="imported-by-a-module-of-its-package",
+            ),
+            # By a call, which no `import` statement makes.
+            pytest.param({f"{MODULE}.py": f"import importlib\n\ncheck = importlib.import_module({VENDORED!r}).check\n"}, f"{MODULE}:check", id="by-import-module"),
+            pytest.param({f"{MODULE}.py": f"check = __import__({VENDORED!r}).check\n"}, f"{MODULE}:check", id="by-the-import-function"),
+        ],
+    )
+    def test_a_module_both_projects_find_is_held_to_what_each_has_of_what_it_imports(self, tmp_path, shared, call):
+        """A shared module that imports one each project has its own of
+        (its ``settings``), itself or through another: kept for the second
+        project, it kept the first project's module bound in it, and the
+        second project's file passed against that where a run on it alone,
+        and pytest, fail."""
+        files = self._sharing(tmp_path, shared, {"a": {f"{self.VENDORED}.py": self.CHECK}, "b": {f"{self.VENDORED}.py": self.CHECK_WITH_A_LIMIT}}, call)
+        assert self._messages(files) == [[], [f"Function '{call}': missing required argument 'limit'"]]
+
+    @pytest.mark.parametrize("installed", [False, True], ids=["in-a-directory-both-list", "installed"])
+    def test_a_package_extended_into_each_project(self, tmp_path, monkeypatch, installed):
+        """A package whose ``__init__.py`` looks for more of it along
+        ``sys.path`` (`pkgutil.extend_path`) has a module in each project:
+        where the package stayed, so did the first project's directory in
+        its ``__path__``, and the first project's module, which the second
+        project's file was checked against. An installed package so
+        extended goes as well: not all of it is installed."""
+        extended = {f"{self.PACKAGE}/__init__.py": "from pkgutil import extend_path\n\n__path__ = extend_path(__path__, __name__)\n"}
+        own = {name: {f"{self.PACKAGE}/part.py": check} for name, check in (("a", self.CHECK), ("b", self.CHECK_WITH_A_LIMIT))}
+        files = self._sharing(tmp_path, {} if installed else extended, own, f"{self.PACKAGE}.part:check")
+        if installed:
+            self._installed(tmp_path, monkeypatch, extended)
+        assert self._messages(files) == [[], [f"Function '{self.PACKAGE}.part:check': missing required argument 'limit'"]]
+
+    def test_a_module_both_projects_find_where_the_next_lacks_what_it_imports(self, tmp_path):
+        """The shared module imports one only the first project's
+        ``pythonpath`` reaches: the second project's file is told that the
+        module does not import, as it is alone."""
+        files = self._sharing(tmp_path, {f"{self.MODULE}.py": f"import {self.VENDORED}\n\n\n{self.CHECK}"}, {"a": {f"{self.VENDORED}.py": ""}})
+        assert self._messages(files) == [
+            [],
+            [f"Cannot import function '{self.MODULE}:check': Failed to import module '{self.MODULE}': No module named '{self.VENDORED}'"],
+        ]
+
+    @pytest.mark.parametrize(
+        ("module", "optional"),
+        [
+            pytest.param(MODULE, VENDORED, id="a-module"),
+            # Looked for in the directories of its package, the second
+            # project's part of it among them.
+            pytest.param(f"{PARTS}.checks", f"{PARTS}.optional", id="a-module-of-a-package-without-init"),
+        ],
+    )
+    def test_a_module_both_projects_find_where_the_next_has_what_it_went_without(self, tmp_path, module, optional):
+        """The other way round: an import the shared module made in vain,
+        and did without, finds the second project's module."""
+        does_without = f"try:\n    from {optional} import check\nexcept ImportError:\n\n    {self.CHECK.replace('    return', '        return')}"
+        files = self._sharing(
+            tmp_path, {f"{module.replace('.', '/')}.py": does_without}, {"b": {f"{optional.replace('.', '/')}.py": self.CHECK_WITH_A_LIMIT}}, call=f"{module}:check"
+        )
+        assert self._messages(files) == [[], [f"Function '{module}:check': missing required argument 'limit'"]]
+
+    def test_a_built_in_or_frozen_module_a_project_imported_stays(self, tmp_path, monkeypatch):
+        """A module compiled into the interpreter, as an extension or from
+        its frozen code, is in no file, as a stand-in a project's code makes
+        is, and it stays."""
+        monkeypatch.delitem(sys.modules, "__hello_only__", raising=False)
+        built_in = next((name for name in sys.builtin_module_names if name not in sys.modules), None)
+        if built_in is None:
+            pytest.skip("the process holds every built-in module already")
+        projects = self._two_projects(tmp_path)
+        with (tmp_path / "a" / "helpers" / f"{self.MODULE}.py").open("a") as module:
+            module.write(f"\n\nimport __hello_only__\nimport {built_in}\n")
+        assert self._deep_paths(projects, "in_a") == [[], [self._not_found("in_a")]]
+        assert {built_in, "__hello_only__"} <= set(sys.modules)
+
+    @pytest.mark.parametrize(
+        "linked",
+        [
+            pytest.param(False, id="where-the-interpreter-says"),
+            pytest.param(True, id="by-a-link", marks=pytest.mark.skipif(sys.platform == "win32", reason="making a symbolic link takes a privilege there")),
+        ],
+    )
+    def test_a_standard_library_module_a_project_imported_stays(self, tmp_path, monkeypatch, linked):
+        """Imported again for the next project, it would be a second copy
+        beside the one other modules hold. An interpreter may reach a part
+        of its library by a link (one uv installed, its extension
+        modules)."""
+        if linked:
+            (tmp_path / "link").symlink_to(sysconfig.get_path("stdlib"), target_is_directory=True)
+            monkeypatch.syspath_prepend(str(tmp_path / "link"))
+        monkeypatch.delitem(sys.modules, "tabnanny", raising=False)
+        projects = self._two_projects(tmp_path)
+        with (tmp_path / "a" / "helpers" / f"{self.MODULE}.py").open("a") as module:
+            module.write("\n\nimport tabnanny\n")
+        assert self._deep_paths(projects, "in_a") == [[], [self._not_found("in_a")]]
+        assert (Path(sys.modules["tabnanny"].__file__).parent == tmp_path / "link") is linked
+
+    @pytest.mark.parametrize("projects", [1, 2])
+    def test_the_import_function_is_the_interpreters_own(self, tmp_path, projects):
+        """A module the run imports finds ``builtins.__import__`` as the
+        interpreter has it, whether the run has one import path or two:
+        nothing stands in its place."""
+        paths = self._two_projects(tmp_path)
+        for path in paths:
+            with (path / "helpers" / f"{self.MODULE}.py").open("a") as module:
+                module.write("\n\nimport builtins\n\nimported_by = builtins.__import__\n")
+        before = builtins.__import__
+        self._deep_paths(paths[:projects], "in_a")
+        assert sys.modules[self.MODULE].imported_by is before
+
+    def test_a_module_an_editable_install_finds_is_imported_once_for_each(self, tmp_path, monkeypatch):
+        """A package installed editable is found by a finder its
+        installation put on ``sys.meta_path``, in its project's own
+        directory: it is that project's code, not an installed package's,
+        and imports again for the next project."""
+        _skip_if_ancestors_set_a_rootdir(tmp_path)
+        for name in ("a", "b"):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
+        (tmp_path / "src").mkdir()
+        (installed := tmp_path / "src" / f"{self.MODULE}.py").write_text(self.ONCE)
+
+        class Editable:
+            @staticmethod
+            def find_spec(name, path=None, target=None):
+                return importlib.util.spec_from_file_location(name, installed) if name == self.MODULE else None
+
+        monkeypatch.setattr(sys, "meta_path", [*sys.meta_path, Editable])
+        files = [_write(tmp_path / name, [_stage(response=[{"verify": {"user_functions": [f"{self.MODULE}:check"]}}])]) for name in ("a", "b")]
+        assert self._messages(files) == [[], [self._imported_twice(self.MODULE)]]
+
+    @classmethod
+    def _three_projects(cls, tmp_path):
+        """Projects ``a``, ``b`` and ``c`` side by side: ``a`` and ``c``
+        share a module that may import once, ``b`` between them has one of
+        its name that defines ``in_b``."""
+        _skip_if_ancestors_set_a_rootdir(tmp_path)
+        (tmp_path / "common").mkdir()
+        (tmp_path / "common" / f"{cls.MODULE}.py").write_text(cls.ONCE)
+        for name, pythonpath in (("a", "../common"), ("b", "helpers"), ("c", "../common")):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / "pytest.ini").write_text(f"[pytest]\npythonpath = {pythonpath}\n")
+        cls._module_in(tmp_path / "b" / "helpers", "in_b")
+        return [tmp_path / name for name in ("a", "b", "c")]
+
+    def test_the_files_of_one_import_path_are_checked_together(self, tmp_path):
+        """Checked in the report's order, the third project's file came
+        after the second one's, for which the module the first and the third
+        share was forgotten: imported a second time for the third, a module
+        that may import once was a finding against a file that passes
+        alone. The report is still in the order of the paths."""
+        projects = self._three_projects(tmp_path)
+        files = [_write(path, [_stage(response=[{"verify": {"user_functions": [f"{self.MODULE}:check"]}}])]) for path in projects]
+        results = validate_paths(list(reversed(files)), deep=True)
+        assert [(path, [d.message for d in result.diagnostics]) for path, result in results] == [
+            (files[0], []),
+            (files[1], [f"Cannot import function '{self.MODULE}:check': Function 'check' not found in module '{self.MODULE}'"]),
+            (files[2], []),
+        ]
+
+    def test_the_files_of_the_next_import_path_share_their_modules(self, tmp_path):
+        """What goes before the first file of a path stays from there on:
+        a second file of the project imports nothing again."""
+        _, b, c = self._three_projects(tmp_path)
+        files = [_write(path, [_stage(response=[{"verify": {"user_functions": [f"{self.MODULE}:check"]}}])]) for path in (b, c)]
+        (c / "test_y.http.json").write_text(files[1].read_text())
+        results = validate_paths([*files, c / "test_y.http.json"], deep=True)
+        assert [len(result.diagnostics) for _, result in results] == [1, 0, 0]
+
+    def test_a_project_named_by_two_paths_is_one_import_path(self, tmp_path, monkeypatch):
+        """One project's files, named by an absolute and by a relative
+        path, sort to either side of another project's."""
+        a, b, _ = self._three_projects(tmp_path)
+        files = [_write(path, [_stage(response=[{"verify": {"user_functions": [f"{self.MODULE}:check"]}}])]) for path in (a, b)]
+        (a / "test_y.http.json").write_text(files[0].read_text())
+        monkeypatch.chdir(tmp_path)
+        results = validate_paths([*files, Path("a", "test_y.http.json")], deep=True)
+        assert [(path, len(result.diagnostics)) for path, result in results] == [(files[0], 0), (files[1], 1), (Path("a", "test_y.http.json"), 0)]
+
+    @classmethod
+    def _packages(cls, tmp_path, a, b, pythonpath="helpers", calls=("checks:in_a",)):
+        """Projects ``a`` and ``b`` side by side, each with ``pythonpath``,
+        and each one's scenario, which ``calls`` functions of a package
+        named alike in both: ``in_a`` from its ``checks`` module. ``a`` and
+        ``b`` say what each project's ``helpers`` directory holds of the
+        package: its ``checks``, which defines ``in_a`` or ``in_b``, in a
+        package with an ``__init__.py`` (True) or without (False), its
+        directory alone ("empty"), or nothing (None)."""
+        _skip_if_ancestors_set_a_rootdir(tmp_path)
+        files = []
+        for name, holds in (("a", a), ("b", b)):
+            (helpers := tmp_path / name / "helpers").mkdir(parents=True)
+            (tmp_path / name / "pytest.ini").write_text(f"[pytest]\npythonpath = {pythonpath}\n")
+            if holds is not None:
+                (helpers / cls.MODULE).mkdir()
+            if holds is True:
+                (helpers / cls.MODULE / "__init__.py").write_text("")
+            if holds in (True, False):
+                (helpers / cls.MODULE / "checks.py").write_text(f"def in_{name}(response):\n    return None\n")
+            files.append(_write(tmp_path / name, [_stage(response=[{"verify": {"user_functions": [f"{cls.MODULE}.{call}" for call in calls]}}])]))
+        return files
+
+    @pytest.mark.parametrize(
+        ("a", "b", "on_sys_path"),
+        [
+            pytest.param(True, True, False, id="package"),
+            pytest.param(False, False, False, id="namespace-package"),
+            # A directory of the package's name on the process's own path (the
+            # current directory's `tests/` under `python -m`, a stray one in
+            # site-packages) is a part of such a package for every project.
+            pytest.param(False, False, True, id="namespace-package-sys-path-holds-a-part-of"),
+            pytest.param(False, True, False, id="namespace-package-then-package"),
+            pytest.param(True, False, False, id="package-then-namespace-package"),
+        ],
+    )
+    def test_a_package_of_another_project_goes_with_its_modules(self, tmp_path, monkeypatch, a, b, on_sys_path):
+        """The same of a package both projects name alike, with an
+        ``__init__.py`` or without: the second one's file is checked against
+        its own package's module."""
+        if on_sys_path:
+            (tmp_path / "elsewhere" / self.MODULE).mkdir(parents=True)
+            monkeypatch.syspath_prepend(str(tmp_path / "elsewhere"))
+        assert [[d.message for d in result.diagnostics] for _, result in validate_paths(self._packages(tmp_path, a, b), deep=True)] == [
+            [],
+            [f"Cannot import function '{self.MODULE}.checks:in_a': Function 'in_a' not found in module '{self.MODULE}.checks'"],
+        ]
+
+    @pytest.mark.parametrize(
+        ("a", "b", "missing"),
+        [
+            pytest.param(True, None, MODULE, id="package"),
+            pytest.param(False, None, MODULE, id="namespace-package"),
+            # The second project has a part of the package, without the module.
+            pytest.param(False, "empty", f"{MODULE}.checks", id="namespace-package-without-the-module"),
+        ],
+    )
+    def test_a_package_the_next_project_lacks_goes_too(self, tmp_path, a, b, missing):
+        """The second project's path holds no package of the name, or none
+        of its module: its file is told so, as it is alone."""
+        assert [[d.message for d in result.diagnostics] for _, result in validate_paths(self._packages(tmp_path, a, b), deep=True)] == [
+            [],
+            [f"Cannot import function '{self.MODULE}.checks:in_a': Failed to import module '{self.MODULE}.checks': No module named '{missing}'"],
+        ]
+
+    @pytest.mark.parametrize("where", ["site-packages", "dist-packages", "a/.venv/lib/python3/site-packages"])
+    def test_an_installed_package_stays(self, tmp_path, monkeypatch, where):
+        """A package in a directory named as installers name theirs is
+        imported once, though a project between the two that use it has a
+        module of its name, and though it lies below a project (its
+        ``.venv``). Imported again for the third project, one whose
+        extension module starts once (PyYAML's) failed there. All of it
+        stays, the submodules it makes itself too, which are in no file.
+
+        The project between them is checked against the package, not its
+        own module, where a run on it alone is not (docs/cli.md says so)."""
+        projects = self._three_projects(tmp_path)
+        (tmp_path / "common" / f"{self.MODULE}.py").write_text(f"from {self.PACKAGE}.part import check\n")
+        (tmp_path / "c" / "pytest.ini").write_text("[pytest]\npythonpath = helpers ../common\n")
+        (tmp_path / "b" / "helpers" / f"{self.PACKAGE}.py").write_text("def in_b(response):\n    return None\n")
+        makes_its_own = "\n\nimport sys\n\nfor name in (__name__ + '.made', __name__ + '.made.inner'):\n    sys.modules[name] = type(sys)(name)\n"
+        self._installed(tmp_path, monkeypatch, {f"{self.PACKAGE}/__init__.py": self.ONCE + makes_its_own, f"{self.PACKAGE}/part.py": self.ONCE}, where)
+        calls = {"a": f"{self.MODULE}:check", "b": f"{self.PACKAGE}:in_b", "c": f"{self.MODULE}:check"}
+        files = [_write(path, [_stage(response=[{"verify": {"user_functions": [calls[path.name]]}}])]) for path in projects]
+        assert self._messages(files[1:2]) == [[]]
+        self._forget()
+        assert self._messages(files) == [[], [f"Cannot import function '{self.PACKAGE}:in_b': Function 'in_b' not found in module '{self.PACKAGE}'"], []]
+        assert {f"{self.PACKAGE}.made", f"{self.PACKAGE}.made.inner"} <= set(sys.modules)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="making a symbolic link takes a privilege there")
+    def test_an_installed_package_that_is_a_link_stays(self, tmp_path, monkeypatch):
+        """A package is installed where the import found it, also where its
+        directory there is a link to one an installer keeps elsewhere."""
+        files = self._sharing(tmp_path, {f"{self.MODULE}.py": f"from {self.PACKAGE} import check\n"}, {})
+        (tmp_path / "store").mkdir()
+        (tmp_path / "store" / "__init__.py").write_text(self.ONCE)
+        self._installed(tmp_path, monkeypatch, {"other.py": ""})
+        (tmp_path / "site-packages" / self.PACKAGE).symlink_to(tmp_path / "store", target_is_directory=True)
+        assert self._messages(files) == [[], []]
+
+    @pytest.mark.parametrize(
+        ("own", "imported_again"),
+        [
+            pytest.param(None, False, id="installed"),
+            # A part of it in each project, of which nothing was imported:
+            # the next project's own part is found where the import path
+            # leads.
+            pytest.param("empty", False, id="installed-beside-a-directory-of-its-name"),
+            pytest.param(False, True, id="partly-in-a-project"),
+        ],
+    )
+    def test_an_installed_package_without_init(self, tmp_path, monkeypatch, own, imported_again):
+        """A package without an ``__init__.py`` may have a part among the
+        installed packages and one in a project, as ``google`` has parts of
+        several distributions: where its modules are says whose it is. One
+        with modules of a project goes whole, and the next project's module
+        is its own."""
+        files = self._packages(tmp_path, own, own, calls=("once:check", *(("checks:in_a",) if own is False else ())))
+        self._installed(tmp_path, monkeypatch, {f"{self.MODULE}/once.py": self.ONCE})
+        own_module = f"Cannot import function '{self.MODULE}.checks:in_a': Function 'in_a' not found in module '{self.MODULE}.checks'"
+        assert self._messages(files) == [[], [self._imported_twice(f"{self.MODULE}.once"), own_module] if imported_again else []]
+
+    def test_a_stand_in_in_an_installed_package_without_init(self, tmp_path, monkeypatch):
+        """A module of such a package that one project's code put in
+        ``sys.modules`` itself (a mock of a client it does not install) is
+        that project's, in no file: the package goes whole, and the next
+        project's file is checked against the module its own run imports."""
+        stands_in = f"import sys\n\nimport {self.PARTS}.other\n\nsys.modules['{self.PARTS}.made'] = type(sys)('{self.PARTS}.made')\n\n\n{self.CHECK}"
+        own = {"a": {f"{self.MODULE}.py": stands_in}, "b": {f"{self.MODULE}.py": f"from {self.PARTS}.made import check\n", f"{self.PARTS}/made.py": self.CHECK_WITH_A_LIMIT}}
+        files = self._sharing(tmp_path, {}, own)
+        self._installed(tmp_path, monkeypatch, {f"{self.PARTS}/other.py": ""})
+        assert self._messages(files) == [[], [f"Function '{self.MODULE}:check': missing required argument 'limit'"]]
+
+    def test_a_package_without_init_of_which_nothing_was_imported(self, tmp_path):
+        """A project's directory of that name without the module asked for
+        leaves the package behind, empty: the next project's own package of
+        the name, which has an ``__init__.py``, is the one imported."""
+        checks = f"{self.MODULE}.checks"
+        assert self._messages(self._packages(tmp_path, "empty", True)) == [
+            [f"Cannot import function '{checks}:in_a': Failed to import module '{checks}': No module named '{checks}'"],
+            [f"Cannot import function '{checks}:in_a': Function 'in_a' not found in module '{checks}'"],
+        ]
+
+    def test_a_package_without_init_the_process_held(self, tmp_path, monkeypatch):
+        """Such a package the process held before the run (a ``.pth`` file
+        of an installed one imports it) has a part in each project all the
+        same: the module the run imported of it goes, and is no attribute of
+        the package any more, where ``from package import module`` would
+        take it from."""
+        files = self._sharing(
+            tmp_path,
+            {f"{self.MODULE}.py": f"from {self.PARTS} import conf\n\ncheck = conf.check\n"},
+            {"a": {f"{self.PARTS}/conf.py": self.CHECK}, "b": {f"{self.PARTS}/conf.py": self.CHECK_WITH_A_LIMIT}},
+        )
+        self._installed(tmp_path, monkeypatch, {f"{self.PARTS}/other.py": ""})
+        held = importlib.import_module(self.PARTS)
+        assert self._messages(files) == [[], [f"Function '{self.MODULE}:check': missing required argument 'limit'"]]
+        assert sys.modules[self.PARTS] is held
+
+    def test_what_a_project_found_by_its_own_means_goes(self, tmp_path):
+        """A module one project's code imported from a directory it put on
+        ``sys.path`` itself, which no file's path names, is that project's
+        as much as one beside it: the next project imports its own."""
+        projects = self._two_projects(tmp_path)
+        (vendor := tmp_path / "vendor").mkdir()
+        (vendor / f"{self.VENDORED}.py").write_text(self.CHECK)
+        with (tmp_path / "a" / "helpers" / f"{self.MODULE}.py").open("a") as module:
+            module.write(f"\n\nsys.path.insert(0, {str(vendor)!r})\nimport {self.VENDORED}\n")
+        (tmp_path / "b" / "helpers" / f"{self.VENDORED}.py").write_text(self.CHECK_WITH_A_LIMIT)
+        calls = {"a": [f"{self.MODULE}:in_a"], "b": [f"{self.MODULE}:in_b", f"{self.VENDORED}:check"]}
+        files = [_write(path, [_stage(response=[{"verify": {"user_functions": calls[path.name]}}])]) for path in projects]
+        assert self._messages(files) == [[], [f"Function '{self.VENDORED}:check': missing required argument 'limit'"]]
+
+    STAND_INS = ("blocked", "mock", "bare", "odd", "misplaced", "unplaced", "virtual", "raising", "refused", "unlisted", "orphan")
+
+    @classmethod
+    def _made_by(cls, module):
+        """The names of what the module at ``module``, added to, leaves in
+        ``sys.modules`` that no file tells of, by their kind: a ``None``,
+        which blocks an import; a mock; a module it made itself, which has
+        no spec, or has something else for one, or for its file, or a spec,
+        a file or a list of directories that cannot be read; a module whose
+        spec names an origin that is no file to load, or none; a module
+        below one that is not there."""
+        made = {kind: f"{cls.MADE}_{kind}" for kind in cls.STAND_INS}
+        with module.open("a") as text:
+            text.write(
+                f"\n\nfrom importlib.machinery import ModuleSpec\nfrom importlib.util import module_from_spec\nfrom unittest.mock import MagicMock\n\n"
+                f"sys.modules[{made['blocked']!r}] = None\n"
+                f"sys.modules[{made['mock']!r}] = MagicMock(spec=type(sys))\n"
+                f"sys.modules[{made['bare']!r}] = type(sys)({made['bare']!r})\n"
+                f"sys.modules[{made['odd']!r}] = type(sys)({made['odd']!r})\n"
+                f"sys.modules[{made['odd']!r}].__spec__ = 'no spec'\n"
+                f"sys.modules[{made['misplaced']!r}] = type(sys)({made['misplaced']!r})\n"
+                f"sys.modules[{made['misplaced']!r}].__file__ = object()\n"
+                f"sys.modules[{made['unplaced']!r}] = module_from_spec(ModuleSpec({made['unplaced']!r}, None, origin=__file__))\n"
+                f"sys.modules[{made['virtual']!r}] = module_from_spec(ModuleSpec({made['virtual']!r}, None))\n"
+                f"sys.modules[{made['raising']!r}] = type(sys)({made['raising']!r})\n"
+                f"sys.modules[{made['raising']!r}].__spec__ = type('Spec', (), {{'origin': property(lambda self: 1 / 0)}})()\n"
+                f"sys.modules[{made['refused']!r}] = type(sys)({made['refused']!r})\n"
+                f"sys.modules[{made['refused']!r}].__file__ = '/a\\0b/c.py'\n"
+                f"sys.modules[{made['unlisted']!r}] = type(sys)({made['unlisted']!r})\n"
+                f"sys.modules[{made['unlisted']!r}].__file__ = __file__\n"
+                f"sys.modules[{made['unlisted']!r}].__path__ = 5\n"
+                f"sys.modules[{made['orphan']!r} + '.part'] = type(sys)({made['orphan']!r} + '.part')\n"
+            )
+        return made
+
+    @pytest.mark.parametrize("kind", STAND_INS)
+    def test_what_is_no_module_found_in_a_file_gives_way_to_the_next_projects_file(self, tmp_path, kind):
+        """A stand-in one project's code put in ``sys.modules`` (for a
+        vendor's SDK it does not ship) stood in for the module of that name
+        the next project does ship: its file passed against the stand-in's
+        function, where a run on it alone imports its own. One whose place
+        cannot be read ended the run in a traceback."""
+        projects = self._two_projects(tmp_path)
+        name = self._made_by(tmp_path / "a" / "helpers" / f"{self.MODULE}.py")[kind]
+        (tmp_path / "b" / "helpers" / f"{name}.py").write_text(self.CHECK_WITH_A_LIMIT)
+        calls = {"a": [f"{self.MODULE}:in_a"], "b": [f"{self.MODULE}:in_b", f"{name}:check"]}
+        files = [_write(path, [_stage(response=[{"verify": {"user_functions": calls[path.name]}}])]) for path in projects]
+        assert self._messages(files) == [[], [f"Function '{name}:check': missing required argument 'limit'"]]
+
+    @staticmethod
+    def _lazy(name, file):
+        """The module ``file`` holds, which loads when an attribute of it
+        is first read: the recipe of the ``importlib`` documentation."""
+        loader = importlib.util.LazyLoader(importlib.machinery.SourceFileLoader(name, str(file)))
+        spec = importlib.util.spec_from_file_location(name, file, loader=loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        return module
+
+    # A module that says so when it is loaded, and fails to.
+    LOADS = "from pathlib import Path\n\nPath(__file__).with_suffix('.loaded').touch()\nraise RuntimeError('needs a GPU')\n"
+
+    def test_a_module_the_process_loads_lazily_is_not_loaded(self, tmp_path, monkeypatch):
+        """An environment may put off a heavy import until the module is
+        first read (`importlib.util.LazyLoader`). Reading where it came
+        from, as ``module.__dict__`` does, loaded it, and where that load
+        fails ended the run in its traceback: the place is read past the
+        module's own attribute access."""
+        projects = self._two_projects(tmp_path)
+        (heavy := tmp_path / f"{self.MADE}.py").write_text(self.LOADS)
+        monkeypatch.setitem(sys.modules, self.MADE, self._lazy(self.MADE, heavy))
+        assert self._deep_paths(projects, "in_a") == [[], [self._not_found("in_a")]]
+        assert not heavy.with_suffix(".loaded").exists()
+
+    def test_a_module_a_project_loads_lazily_is_forgotten_unloaded(self, tmp_path):
+        """The same of one a project's own code set up: it goes as it is."""
+        projects = self._two_projects(tmp_path)
+        (heavy := tmp_path / "a" / "helpers" / f"{self.MADE}.py").write_text(self.LOADS)
+        with (tmp_path / "a" / "helpers" / f"{self.MODULE}.py").open("a") as module:
+            module.write(
+                "\n\nimport importlib.util\n\n"
+                f"spec = importlib.util.spec_from_file_location({self.MADE!r}, {str(heavy)!r})\n"
+                "spec.loader = importlib.util.LazyLoader(spec.loader)\n"
+                f"sys.modules[{self.MADE!r}] = importlib.util.module_from_spec(spec)\n"
+                f"spec.loader.exec_module(sys.modules[{self.MADE!r}])\n"
+            )
+        assert self._deep_paths(projects, "in_a") == [[], [self._not_found("in_a")]]
+        assert self.MADE not in sys.modules
+        assert not heavy.with_suffix(".loaded").exists()
+
+    def test_a_run_of_one_import_path_forgets_nothing(self, tmp_path):
+        """Nothing another project's file imported is there to forget: a
+        module two files of one project call is imported once."""
+        (tmp_path / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
+        (tmp_path / "helpers").mkdir()
+        (tmp_path / "helpers" / f"{self.MODULE}.py").write_text(self.ONCE)
+        for name in ("a", "b"):
+            (tmp_path / name).mkdir()
+        assert self._deep_paths([tmp_path / "a", tmp_path / "b"], "check") == [[], []]
+
+    def test_a_module_that_changes_the_current_directory_changes_no_import_path(self, tmp_path, monkeypatch):
+        """The current directory is on every file's path: one project's
+        files still have one path where a module of theirs changes it, and
+        the module is imported once."""
+        (tmp_path / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
+        for name in ("a", "b", "elsewhere", "helpers"):
+            (tmp_path / name).mkdir()
+        (tmp_path / "helpers" / f"{self.MODULE}.py").write_text(f"import os\n{self.ONCE}\n\nos.chdir({str(tmp_path / 'elsewhere')!r})\n")
+        monkeypatch.chdir(tmp_path)
+        assert self._deep_paths([tmp_path / "a", tmp_path / "b"], "check") == [[], []]
+
+    def test_a_key_of_sys_modules_that_is_no_text_is_passed_over(self, tmp_path, request):
+        """``sys.modules`` is a dict, and code may key it by anything."""
+        projects = self._two_projects(tmp_path)
+        with (tmp_path / "a" / "helpers" / f"{self.MODULE}.py").open("a") as module:
+            module.write("\n\nsys.modules[42] = sys\n")
+        request.addfinalizer(lambda: sys.modules.pop(42, None))
+        assert self._deep_paths(projects, "in_a") == [[], [self._not_found("in_a")]]
+
+    def test_a_module_the_process_held_before_the_run_stays(self, tmp_path, monkeypatch):
+        """A host that imported a project's module before it validates is
+        not made to import it a second time: it keeps the one it has."""
+        projects = self._two_projects(tmp_path)
+        monkeypatch.syspath_prepend(str(tmp_path / "a" / "helpers"))
+        held = importlib.import_module(self.MODULE)
+        self._deep_paths(projects, "in_a")
+        assert sys.modules[self.MODULE] is held
+
+    def test_a_package_the_process_held_keeps_what_the_run_imports_from_it(self, tmp_path, monkeypatch):
+        """A submodule comes from the package held, whatever the path: it
+        stays with it, where forgetting it would import the same file a
+        second time for the next project's file."""
+        files = self._packages(tmp_path, True, True)
+        (tmp_path / "a" / "helpers" / self.MODULE / "checks.py").write_text(self.ONCE.replace("check", "in_a"))
+        monkeypatch.syspath_prepend(str(tmp_path / "a" / "helpers"))
+        importlib.import_module(self.MODULE)
+        assert [result.diagnostics for _, result in validate_paths(files, deep=True)] == [[], []]
+
+    def test_a_submodule_the_process_held_stays_where_its_parent_goes(self, tmp_path, monkeypatch):
+        """Every module the process had before the run stays, one below a
+        module that is forgotten too."""
+        projects = self._two_projects(tmp_path)
+        monkeypatch.setitem(sys.modules, f"{self.MODULE}.held", held := types.ModuleType(f"{self.MODULE}.held"))
+        assert self._deep_paths(projects, "in_a") == [[], [self._not_found("in_a")]]
+        assert sys.modules[f"{self.MODULE}.held"] is held
+
+    def test_a_run_that_imports_nothing_has_no_import_path(self, tmp_path, monkeypatch):
+        """Only a deep run imports, so only it reads the current directory
+        for the path it imports from."""
+        monkeypatch.setattr(validation_validate, "import_path", lambda syspaths: pytest.fail("a run that imports nothing needs no import path"))
+        assert [result.diagnostics for _, result in validate_paths([_write(tmp_path, [_stage()])])] == [[]]
+
+    def test_a_path_without_a_file_among_two_projects(self, tmp_path):
+        """A directory without scenario files, or a path that is not there,
+        imports nothing and comes between no files: each has its own finding
+        in its place in the report."""
+        projects = self._two_projects(tmp_path)
+        (tmp_path / "a_b").mkdir()
+        files = [_write(path, [_stage(response=[{"verify": {"user_functions": [f"{self.MODULE}:in_a"]}}])]) for path in projects]
+        results = validate_paths([tmp_path / "missing.http.json", *files, tmp_path / "a_b"], deep=True)
+        assert [(path, [d.code for d in result.diagnostics]) for path, result in results] == [
+            (files[0], []),
+            (tmp_path / "a_b", [C.NO_SCENARIO_FILES]),
+            (files[1], [C.IMPORT_FAILED]),
+            (tmp_path / "missing.http.json", [C.FILE_NOT_FOUND]),
+        ]
+
+    def test_a_pythonpath_pytest_refuses_stops_a_deep_run_only(self, tmp_path, monkeypatch):
+        """Before any file is validated, as a depth pytest refuses does. A
+        run that imports nothing does not read the setting."""
+        (tmp_path / "pytest.toml").write_text('[pytest]\npythonpath = "helpers"\n')
+        scenario = _write(tmp_path, [_stage()])
+        assert [result.diagnostics for _, result in validate_paths([scenario])] == [[]]
+        validated = []
+        monkeypatch.setattr(validation_validate, "validate_scenario", lambda path, **_: validated.append(path))
+        with pytest.raises(DiscoveryError, match=rf"^{re.escape(str(tmp_path / 'pytest.toml'))}: pythonpath must be a list of strings, not str: 'helpers'$"):
+            validate_paths([scenario], deep=True)
+        assert validated == []
 
 
 @pytest.mark.parametrize(
@@ -1204,6 +2238,14 @@ def test_directory_is_not_a_file(tmp_path):
     assert _codes(validate_scenario(tmp_path)) == [C.NOT_A_FILE]
 
 
+def test_a_path_the_os_refuses_to_look_for_is_not_found(tmp_path):
+    """A name longer than the system takes: up to Python 3.13 Path.exists()
+    raises what the OS answers, and `validate` ended with a traceback. The
+    file is not found, as Python 3.14's exists() reads that answer."""
+    path = tmp_path / ("x" * 300 + ".http.json")
+    assert [(d.code, d.message) for d in validate_scenario(path).diagnostics] == [(C.FILE_NOT_FOUND, f"File not found: {path}")]
+
+
 class TestValidatePaths:
     """`validate_paths`, what `validate` runs on its paths: the files each one
     stands for, in what order, and the finding for a directory without any.
@@ -1237,6 +2279,15 @@ class TestValidatePaths:
         self._scenarios(tmp_path, "scenario.txt")
         results = validate_paths([tmp_path / "scenario.txt", tmp_path / "missing"], suffix="http")
         assert [(path.name, _codes(result)) for path, result in results] == [("missing", [C.FILE_NOT_FOUND]), ("scenario.txt", [C.WRONG_EXTENSION])]
+
+    def test_a_path_the_os_refuses_to_look_for_is_a_file_not_found(self, tmp_path):
+        """Up to Python 3.13 Path.is_dir() raises for a name longer than the
+        system takes, so the run ended there and the other paths were never
+        validated. It is no directory: a file named, and not found."""
+        self._scenarios(tmp_path, "suite/test_a.http.json")
+        refused = tmp_path / ("x" * 300 + ".http.json")
+        results = validate_paths([refused, tmp_path / "suite"], suffix="http")
+        assert [(path.name, _codes(result)) for path, result in results] == [("test_a.http.json", []), (refused.name, [C.FILE_NOT_FOUND])]
 
     def test_a_directory_without_scenario_files_is_one_finding(self, tmp_path):
         """Named by the suffix searched for; once, however often it is given."""
@@ -1386,20 +2437,39 @@ class TestStatusListMerge:
         return lambda stages: _write(tmp_path, stages)
 
     @pytest.mark.parametrize(
-        ("stages", "where"),
+        ("stages", "where", "pointer"),
         [
-            pytest.param([_stage(response=[{"$merge": "common.json#/ok", "verify": {"status": [404]}}])], "verify.status", id="list-form-response"),
-            pytest.param([_stage(response={"checks": {"$merge": "common.json#/ok", "verify": {"status": [404]}}})], "verify.status", id="mapping-form-response"),
-            pytest.param([_stage(response={"checks": [{"$merge": "common.json#/ok", "verify": {"status": [404]}}]})], "verify.status", id="mapping-form-response-list"),
-            pytest.param([_stage(response=[{"verify": {"$merge": "common.json#/ok/verify", "status": [404]}}])], "status", id="merge-into-verify"),
-            pytest.param([{"$merge": "common.json#/stage", "response": {"checks": {"verify": {"status": [404]}}}}], "response.checks.verify.status", id="merge-into-stage"),
-            pytest.param({"s": _stage(response=[{"$merge": "common.json#/ok", "verify": {"status": [404]}}])}, "verify.status", id="mapping-form-stages"),
-            pytest.param([_stage(response=[{"$merge": "common.json#/ok", "verify": {"status": 404}}])], "verify.status", id="scalar-sibling"),
+            pytest.param([_stage(response=[{"$merge": "common.json#/ok", "verify": {"status": [404]}}])], "stages[0].response[0].verify.status", "/ok", id="list-form-response"),
+            pytest.param(
+                [_stage(response={"checks": {"$merge": "common.json#/ok", "verify": {"status": [404]}}})],
+                "stages[0].response.checks.verify.status",
+                "/ok",
+                id="mapping-form-response",
+            ),
+            pytest.param(
+                [_stage(response={"checks": [{"$merge": "common.json#/ok", "verify": {"status": [404]}}]})],
+                "stages[0].response.checks[0].verify.status",
+                "/ok",
+                id="mapping-form-response-list",
+            ),
+            pytest.param(
+                [_stage(response=[{"verify": {"$merge": "common.json#/ok/verify", "status": [404]}}])], "stages[0].response[0].verify.status", "/ok/verify", id="merge-into-verify"
+            ),
+            pytest.param(
+                [{"$merge": "common.json#/stage", "response": {"checks": {"verify": {"status": [404]}}}}],
+                "stages[0].response.checks.verify.status",
+                "/stage",
+                id="merge-into-stage",
+            ),
+            pytest.param(
+                {"s": _stage(response=[{"$merge": "common.json#/ok", "verify": {"status": [404]}}])}, "stages.s.response[0].verify.status", "/ok", id="mapping-form-stages"
+            ),
+            pytest.param([_stage(response=[{"$merge": "common.json#/ok", "verify": {"status": 404}}])], "stages[0].response[0].verify.status", "/ok", id="scalar-sibling"),
         ],
     )
-    def test_different_status_is_a_merge_conflict(self, write, stages, where):
+    def test_different_status_is_a_merge_conflict(self, write, stages, where, pointer):
         result = validate_scenario(write(stages))
-        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, f"JSON reference resolution error: Merge conflict at {where}")]
+        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, _merge_conflict(where, f"$merge 'common.json#{pointer}'"))]
 
     @pytest.mark.parametrize(
         ("step", "expected"),
@@ -1413,6 +2483,26 @@ class TestStatusListMerge:
         scenario, raw = load_scenario(write([_stage(response=[step])]))
         assert raw["stages"][0]["response"][0]["verify"] == expected
         assert scenario.stages[0].response[0].verify.status == ["2xx"]
+
+    def test_a_conflict_is_named_where_a_typo_in_the_same_step_is(self, tmp_path):
+        """A stage written after the stages a `$merge` brings, its step after
+        the steps an `$include` brings: the conflict is at the indices the two
+        have in the scenario, which HTTPCHAIN000 names for a typo in that
+        step. It was at the ones they are written at, another stage's."""
+        (tmp_path / "base.json").write_text(json.dumps({"stages": [_stage(name="one"), _stage(name="two")]}))
+        (tmp_path / "common.json").write_text(json.dumps({"ok": self.OK, "login": {"request": {"url": "http://server/login"}, "response": [{"verify": {"status": 200}}]}}))
+
+        def found(step):
+            path = tmp_path / "test_x.http.json"
+            path.write_text(json.dumps({"$merge": "base.json", "stages": [{"name": "mine", "$include": "common.json#/login", "response": [step]}]}))
+            return [(d.code, d.message) for d in validate_scenario(path).diagnostics]
+
+        assert found({"$merge": "common.json#/ok", "verify": {"status": [404]}}) == [
+            (C.REF_ERROR, _merge_conflict("stages[2].response[1].verify.status", "$merge 'common.json#/ok'")),
+        ]
+        assert found({"verify": {"staus": 404}}) == [
+            (C.SCHEMA, "Schema validation failed: stages -> 2 -> response -> 1 -> verify -> verify -> staus: Extra inputs are not permitted; did you mean 'status'?"),
+        ]
 
 
 class TestRetryOnMerge:
@@ -1429,17 +2519,17 @@ class TestRetryOnMerge:
         return lambda stages: _write(tmp_path, stages)
 
     @pytest.mark.parametrize(
-        ("stages", "where"),
+        ("stages", "where", "pointer"),
         [
-            pytest.param([_stage(retry={"$merge": "common.json#/poll", "on": ["request"]})], "on", id="merge-into-retry"),
-            pytest.param([{"$merge": "common.json#/stage", "retry": {"on": ["request"]}}], "retry.on", id="merge-into-stage"),
-            pytest.param({"s": _stage(retry={"$merge": "common.json#/poll", "on": ["request"]})}, "on", id="mapping-form-stages"),
-            pytest.param([_stage(retry={"$merge": "common.json#/poll", "on": "request"})], "on", id="one-kind-sibling"),
+            pytest.param([_stage(retry={"$merge": "common.json#/poll", "on": ["request"]})], "stages[0].retry.on", "/poll", id="merge-into-retry"),
+            pytest.param([{"$merge": "common.json#/stage", "retry": {"on": ["request"]}}], "stages[0].retry.on", "/stage", id="merge-into-stage"),
+            pytest.param({"s": _stage(retry={"$merge": "common.json#/poll", "on": ["request"]})}, "stages.s.retry.on", "/poll", id="mapping-form-stages"),
+            pytest.param([_stage(retry={"$merge": "common.json#/poll", "on": "request"})], "stages[0].retry.on", "/poll", id="one-kind-sibling"),
         ],
     )
-    def test_different_on_is_a_merge_conflict(self, write, stages, where):
+    def test_different_on_is_a_merge_conflict(self, write, stages, where, pointer):
         result = validate_scenario(write(stages))
-        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, f"JSON reference resolution error: Merge conflict at {where}")]
+        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, _merge_conflict(where, f"$merge 'common.json#{pointer}'"))]
 
     def test_equal_on_keeps_and_other_keys_still_merge(self, write):
         scenario, raw = load_scenario(write([_stage(retry={"$merge": "common.json#/poll", "on": ["verify"], "backoff": 2})]))
@@ -1475,7 +2565,9 @@ class TestJmespathExpectationMerge:
     )
     def test_different_expectation_is_a_merge_conflict(self, write, jmespath, where):
         result = validate_scenario(write({"$merge": "common.json#/checks", "verify": {"jmespath": jmespath}}))
-        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, f"JSON reference resolution error: Merge conflict at verify.jmespath.{where}")]
+        assert [(d.code, d.message) for d in result.diagnostics] == [
+            (C.REF_ERROR, _merge_conflict(f"stages[0].response[0].verify.jmespath.{where}", "$merge 'common.json#/checks'"))
+        ]
 
     @pytest.mark.parametrize(
         ("jmespath", "where"),
@@ -1489,7 +2581,7 @@ class TestJmespathExpectationMerge:
     def test_true_is_not_one_when_merging(self, tmp_path, jmespath, where):
         (tmp_path / "flags.json").write_text(json.dumps({"verify": {"jmespath": {"flags": [True], "meta": {"eq": {"active": True}}}}}))
         result = validate_scenario(_write(tmp_path, [_stage(response=[{"$merge": "flags.json", "verify": {"jmespath": jmespath}}])]))
-        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, f"JSON reference resolution error: Merge conflict at verify.jmespath.{where}")]
+        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, _merge_conflict(f"stages[0].response[0].verify.jmespath.{where}", "$merge 'flags.json'"))]
 
     @pytest.mark.parametrize(
         ("expectation", "merged"),
@@ -1527,7 +2619,7 @@ class TestJmespathExpectationMerge:
         (tmp_path / "matcher.json").write_text(json.dumps(fragment))
         key = next(iter(sibling))
         result = validate_scenario(_write(tmp_path, [_stage(response=[{"verify": {"jmespath": {"x": {"$merge": "matcher.json", **sibling}}}}])]))
-        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, f"JSON reference resolution error: Merge conflict at {key}")]
+        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, _merge_conflict(f"stages[0].response[0].verify.jmespath.x.{key}", "$merge 'matcher.json'"))]
 
     @pytest.mark.parametrize(
         ("operand", "equal"),
@@ -1563,7 +2655,7 @@ class TestJmespathExpectationMerge:
         (tmp_path / "common.json").write_text(json.dumps({"expect": {"match": self.CHECKS["verify"]["jmespath"]}}))
         stage = _connection_stage(expect={"$merge": "common.json#/expect", "match": match})
         result = validate_scenario(_write(tmp_path, [stage], **_DEV))
-        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, f"JSON reference resolution error: Merge conflict at match.{where}")]
+        assert [(d.code, d.message) for d in result.diagnostics] == [(C.REF_ERROR, _merge_conflict(f"stages[0].connection.expect.match.{where}", "$merge 'common.json#/expect'"))]
 
     def test_connection_match_other_expressions_merge(self, tmp_path):
         (tmp_path / "common.json").write_text(json.dumps({"expect": {"match": {"tags": ["a"]}}}))
@@ -1770,6 +2862,12 @@ class TestFileContent:
         ("content", "message"),
         [
             pytest.param('{"name": "café"}'.encode("latin-1"), "is not valid UTF-8", id="not-utf8"),
+            # As Windows PowerShell's `>` writes a file: named for what it is.
+            pytest.param(
+                '{"name": "a"}'.encode("utf-16"),
+                "is not valid UTF-8: it starts with a UTF-16 byte-order mark, so it is UTF-16 text, which Windows PowerShell's '>' writes; save it as UTF-8",
+                id="utf-16",
+            ),
             # Well-formed JSON past CPython's default int-string conversion limit (4300 digits).
             pytest.param(b'{"timeout": ' + b"1" * 5000 + b"}", "cannot be parsed: Exceeds the limit", id="int-too-long"),
         ],
@@ -2026,11 +3124,11 @@ class TestDiagnosticRegistry:
         assert set(SEVERITY) == set(DiagnosticCode)
 
     def test_docs_table_matches_registry(self):
-        documented = dict(re.findall(r"^\| `(HTTPCHAIN\d{3})` \| (\w+) \|", DOCS_PAGE.read_text(), re.MULTILINE))
+        documented = dict(re.findall(r"^\| `(HTTPCHAIN\d{3})` \| (\w+) \|", DOCS_PAGE.read_text(encoding="utf-8"), re.MULTILINE))
         assert documented == {str(code): SEVERITY[code] for code in DiagnosticCode}
 
     def test_docs_mention_only_known_codes(self):
-        assert set(re.findall(r"HTTPCHAIN\d{3}", DOCS_PAGE.read_text())) <= {str(code) for code in DiagnosticCode}
+        assert set(re.findall(r"HTTPCHAIN\d{3}", DOCS_PAGE.read_text(encoding="utf-8"))) <= {str(code) for code in DiagnosticCode}
 
     def test_deep_findings_are_warnings(self):
         """The docs page's promise: deep validation never fails a scenario."""

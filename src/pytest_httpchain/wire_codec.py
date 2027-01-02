@@ -2,6 +2,8 @@
 and which codec reads an HTTP response's body (`selected_codec`), for the
 stage's checks and for the report alike."""
 
+from collections.abc import Callable, Iterable
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Literal
 
@@ -40,9 +42,64 @@ def pack_msgpack(value: Any) -> bytes:
     return msgpack.packb(value, use_bin_type=True, default=_pack_default)
 
 
-def unpack_msgpack(data: bytes) -> Any:
-    """Decode one value; MessagePack bin values stay Python bytes."""
-    return msgpack.unpackb(data, raw=False, strict_map_key=True)
+class NonTextKeys(ValueError):
+    """MessagePack with map keys that are neither text nor binary: valid, and
+    refused all the same, for JMESPath and JSON Schema address text keys."""
+
+
+# MessagePack's name for a map key that is not text, by the type msgpack reads
+# it as.
+_KEY_KINDS = {bool: "bool", int: "int", float: "float", type(None): "nil", list: "array", dict: "map", msgpack.ExtType: "ext", msgpack.Timestamp: "timestamp"}
+
+
+def unpack_msgpack(data: bytes, *, ext_hook: Callable[[int, bytes], Any] = msgpack.ExtType) -> Any:
+    """Decode one value; MessagePack bin values stay Python bytes, and an
+    application's extension value is what ``ext_hook`` makes of its code and
+    data. A map key that is neither text nor binary is refused
+    (`NonTextKeys`)."""
+    try:
+        return msgpack.unpackb(data, raw=False, strict_map_key=True, ext_hook=ext_hook)
+    except ValueError:
+        # Which may be such a key: msgpack refuses it in the words of its own
+        # API (``strict_map_key``), at the first one, the rest unread.
+        pass
+    # Data that is no MessagePack raises here, for what is wrong with it; in
+    # the rest, only such keys can have stopped the reading above.
+    raise NonTextKeys(f"map keys that are not text ({', '.join(_non_text_key_kinds(data))})")
+
+
+def _non_text_key_kinds(data: bytes) -> list[str]:
+    """The kinds of map key in ``data`` that `unpack_msgpack` refuses, each
+    once. Raises as msgpack does for data that is no MessagePack."""
+    kinds: dict[str, None] = {}
+
+    def members_read(members: Iterable[tuple[Any, Any]]) -> dict[Any, Any]:
+        for key, _ in members:
+            if type(key) not in (str, bytes):
+                kinds[_KEY_KINDS.get(type(key), type(key).__name__)] = None
+        # Nothing of the map is kept: one that is a key is known by its type.
+        return {}
+
+    # A hook given the members, for msgpack to build no dict: a key that is an
+    # array or a map is none a dict takes.
+    msgpack.unpackb(data, raw=False, strict_map_key=False, object_pairs_hook=members_read)
+    return list(kinds)
+
+
+# What a MessagePack timestamp counts its seconds from, in UTC.
+_EPOCH = datetime(1970, 1, 1)
+
+
+def timestamp_text(value: msgpack.Timestamp) -> str:
+    """A MessagePack timestamp as the report and a failure's line show one:
+    ISO 8601 text, in UTC and to the nanosecond it holds, or its repr where
+    it is outside the years a date has."""
+    try:
+        moment = _EPOCH + timedelta(seconds=value.seconds)
+    except OverflowError:
+        return repr(value)
+    fraction = f".{value.nanoseconds:09d}".rstrip("0") if value.nanoseconds else ""
+    return f"{moment.isoformat()}{fraction}Z"
 
 
 def is_msgpack_content_type(content_type: str) -> bool:

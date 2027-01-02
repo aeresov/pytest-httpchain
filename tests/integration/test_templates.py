@@ -55,7 +55,8 @@ def test_missing_key_fails_the_stage_naming_it(run_scenario):
 
 def test_a_save_that_found_nothing_is_not_sent_as_text(run_scenario, har_dir):
     """A misspelt JMESPath path saves null, which the next stage's URL would
-    hold as the word None: that stage fails before it sends the request."""
+    hold as the word None: that stage fails before it sends the request, and
+    says which stage saved the null, from which expression."""
     result = run_scenario(
         {
             "stages": [
@@ -66,9 +67,40 @@ def test_a_save_that_found_nothing_is_not_sent_as_text(run_scenario, har_dir):
         args=HAR_ARGS,
     )
     result.assert_outcomes(passed=1, failed=1)
-    result.stdout.fnmatch_lines(["Null value in expression '{{ user_id }}': it rendered to None inside text, *"])
+    result.stdout.fnmatch_lines(
+        [
+            "Null value in expression '{{ user_id }}': it rendered to None inside text, *",
+            "user_id is null: stage 'find' saved it from save.jmespath 'ident', which matched nothing, or a null",
+        ]
+    )
     result.stdout.no_fnmatch_line("*Traceback*")
     assert [path.name.partition("_-_")[2].partition("-")[0] for path in har_dir.glob("*.har")] == ["find"]
+
+
+def test_a_null_token_of_the_scenario_s_auth_names_the_stage_that_saved_it(run_scenario):
+    """The scenario's ``auth`` sends what the login stage saves, and the path
+    found nothing: each stage that sends the login fails before it sends a
+    request, and says which stage saved the null, as it would for a template
+    of its own request."""
+    result = run_scenario(
+        {
+            "auth": {"bearer": "token-{{ token }}"},
+            "stages": [
+                stage("login", "/user/1", request={"auth": False}, response=[{"save": {"jmespath": {"token": "access_token"}}}]),
+                stage("me", "/me"),
+                stage("logout", always_run=True),
+            ],
+        }
+    )
+    result.assert_outcomes(passed=1, failed=2)
+    for name in ("me", "logout"):
+        result.stdout.fnmatch_lines(
+            [
+                f"Stage '{name}': the scenario's auth could not be built: Null value in expression '{{{{ token }}}}': it rendered to None inside text, *",
+                "token is null: stage 'login' saved it from save.jmespath 'access_token', which matched nothing, or a null",
+            ]
+        )
+    result.stdout.no_fnmatch_line("*Traceback*")
 
 
 def test_helper_without_parentheses_fails_the_stage(run_scenario):

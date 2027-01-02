@@ -69,9 +69,13 @@ jobs:
     test:
         name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
         runs-on: ${{ matrix.os }}
-        # Generous enough for the Windows leg, which legitimately runs ~20 min:
-        # pytester spawns a subprocess (and its own HTTP server) per integration
-        # test, and that is far slower on Windows than on Linux (~3 min there).
+        # Generous enough for the Windows leg, by far the slowest: ~20 min to
+        # Linux's ~3 when last measured. Both figures include the half second
+        # every stage's example server then idled as it stopped, the same on
+        # both (tests/integration/examples/conftest.py has it poll for the
+        # shutdown every 10 ms now), so both legs run shorter than that, and
+        # what sets Windows apart is the rest: a pytester session per
+        # integration test, a subprocess for some, and an HTTP server per stage.
         # This is a hang guard, not a performance budget — it only needs to beat
         # GitHub's 360-minute default, so leave real headroom above the observed
         # runtime rather than trimming it close.
@@ -117,9 +121,9 @@ jobs:
             # only propagates the LAST command's exit code from a multi-line block —
             # a failing pytest would be masked by a succeeding `coverage xml`.
             #
-            # `-n auto` distributes the suite over the runner's cores. Almost all of
-            # the wall time is integration tests that each spawn a pytester session
-            # and its own HTTP server, and those are independent; pyproject.toml's
+            # `-n auto` distributes the suite over the runner's cores. Most of the
+            # wall time is integration tests, each running a pytester session and
+            # an HTTP server per stage, and those are independent; pyproject.toml's
             # `--dist=worksteal` keeps every core busy to the end. It does not
             # change what is measured: `parallel = true` already writes pid-suffixed
             # data files for the pytester subprocesses, and the Combine step below
@@ -232,12 +236,19 @@ jobs:
               with:
                   persist-credentials: false
 
+            # The cache is restored here and never saved. Its key names no job,
+            # so this one shares it with the lint job and the docs build, and
+            # the first of them to finish after the key changes, as it does
+            # with uv.lock, saves it for the later runs on main, the build of
+            # the Pages site among them. That must not be the job that has run
+            # pytest from git.
             - name: Install uv
               uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
               with:
                   version: "0.13.9"
                   enable-cache: true
                   cache-dependency-glob: "uv.lock"
+                  save-cache: false
 
             - name: Set up Python
               run: uv python install 3.13

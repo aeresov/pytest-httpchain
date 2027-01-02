@@ -49,6 +49,7 @@ from pytest_httpchain.models import (
     ClientConfig,
     ConnectionConfig,
     ConnectionStep,
+    JMESPathSave,
     ParallelConfig,
     SaveStep,
     Scenario,
@@ -89,6 +90,7 @@ from pytest_httpchain.scoping import (
     response_step_context,
     saved_in_response,
     saved_in_stage,
+    saved_in_step,
     saves_unnamed,
     sends_scenario_auth,
     shared_context,
@@ -107,10 +109,10 @@ from pytest_httpchain.stage_settings import (
     setting_number,
     threshold_limits,
 )
-from pytest_httpchain.templates import TemplatesError, UndefinedNameError, walk
+from pytest_httpchain.templates import NullNameError, TemplatesError, UndefinedNameError, walk
 from pytest_httpchain.utils import INTERRUPTS as _INTERRUPTS
 from pytest_httpchain.utils import describe_exception as _describe_exception
-from pytest_httpchain.utils import process_substitutions
+from pytest_httpchain.utils import process_substitutions, seconds_text
 from pytest_httpchain.warnings import ScenarioValidationWarning
 from pytest_httpchain.wire_codec import RESPONSE_CODEC_EXTENSION, ResponseCodec
 
@@ -134,13 +136,28 @@ def _same_sources(one: Mapping[str, object], other: Mapping[str, object]) -> boo
     return one.keys() == other.keys() and all(one[name] is other[name] for name in one)
 
 
+def _causes(outcome: BaseException | None) -> Generator[BaseException]:
+    """``outcome``, then what each was raised from in turn, every one once:
+    what user code raised may be its own cause (``raise error from error``),
+    or one of two that cause each other, and that chain has no end."""
+    seen: set[int] = set()
+    while outcome is not None and id(outcome) not in seen:
+        seen.add(id(outcome))
+        yield outcome
+        outcome = outcome.__cause__
+
+
 def _undefined_name(outcome: BaseException) -> str | None:
     """The name a stage's failure says is not defined, if that is why it
     failed, and all that did: a context manager may have failed on exit too."""
-    cause: BaseException | None = outcome
-    while cause is not None and not isinstance(cause, UndefinedNameError | _IterationExitError):
-        cause = cause.__cause__
+    cause = next((cause for cause in _causes(outcome) if isinstance(cause, UndefinedNameError | _IterationExitError)), None)
     return cause.name if isinstance(cause, UndefinedNameError) else None
+
+
+def _null_name(outcome: BaseException | None) -> NullNameError | None:
+    """The name a stage's failure says is null inside text, if that is why it
+    failed, with the layer of its context that held it."""
+    return next((cause for cause in _causes(outcome) if isinstance(cause, NullNameError)), None)
 
 
 # Makes _ensure_initialized's check-then-act atomic under thread-based runners.
@@ -278,14 +295,48 @@ def _error_request(e: Exception) -> httpx.Request | None:
 _NETWORK_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
 
 
-def _request_error(what: str, e: Exception, redaction: Redaction) -> RequestError:
+def _request_error(what: str, e: Exception, redaction: Redaction, unsaid: str = "") -> RequestError:
     """``e`` as the stage failure it is, its text shown through ``redaction``:
     the message prints above the request's report section, whose header values
     it may quote (h11 refusing ``b'Bearer <token>\\n'``). Retryable when the
-    network failed it (`_NETWORK_ERRORS`)."""
+    network failed it (`_NETWORK_ERRORS`). ``unsaid`` is the reason to give
+    for an exception that has no text."""
     request = _error_request(e)
     text = str(e) if request is None else redaction.error_text(str(e), request.headers)
-    return RequestError(f"{what}: {text}", request=request, retryable=isinstance(e, _NETWORK_ERRORS))
+    return RequestError(f"{what}: {text or unsaid}", request=request, retryable=isinstance(e, _NETWORK_ERRORS))
+
+
+# The wait each of httpx's timeouts is for: the key the request's ``timeout``
+# extension files its seconds under, how the failure words it, and the reason
+# to give where httpx gives none. A pool timeout has no text, and is the
+# scenario's own doing: without ``client.max_connections`` the pool has no limit.
+_TIMEOUT_WAITS: dict[type[httpx.TimeoutException], tuple[str, str, str]] = {
+    httpx.ConnectTimeout: ("connect", "connecting", ""),
+    httpx.WriteTimeout: ("write", "sending the request", ""),
+    httpx.ReadTimeout: ("read", "waiting for the response", ""),
+    httpx.PoolTimeout: ("pool", "waiting for a free connection", "every connection the scenario's client.max_connections allows stayed in use"),
+}
+
+
+def _timeout_error(e: httpx.TimeoutException, redaction: Redaction) -> RequestError:
+    """A timeout as its stage failure (`_request_error`), saying which wait
+    expired and the seconds it had.
+
+    ``timeout`` bounds each wait on its own, and httpx tells which one ran
+    out by the exception's class alone, its text being the socket's ("timed
+    out"): a server that cannot be reached, one that stopped answering and a
+    pool with no connection free all read the same. The seconds are those of
+    the request the exception names, when it names one, as the scenario
+    writes them (`seconds_text`).
+    """
+    for kind, (key, wait, unsaid) in _TIMEOUT_WAITS.items():
+        if isinstance(e, kind):
+            request = _error_request(e)
+            timeouts = request.extensions.get("timeout") if request is not None else None
+            seconds = timeouts.get(key) if isinstance(timeouts, dict) else None
+            limit = f" (timeout {seconds_text(seconds)} s)" if isinstance(seconds, int | float) else ""
+            return _request_error(f"HTTP request timed out {wait}{limit}", e, redaction, unsaid)
+    return _request_error("HTTP request timed out", e, redaction)
 
 
 def _merged_saves(saved: Sequence[Mapping[str, Any]], collect: bool, declared: Iterable[str] = ()) -> dict[str, Any]:
@@ -320,6 +371,29 @@ def _merged_saves(saved: Sequence[Mapping[str, Any]], collect: bool, declared: I
         return merged
     names = dict.fromkeys([*(name for iteration in saved for name in iteration), *declared])
     return {name: [iteration.get(name) for iteration in saved] for name in names}
+
+
+def _null_paths(stage: Stage, saves: Mapping[str, Any]) -> dict[str, str]:
+    """The names ``stage`` commits as null (``saves``) that a ``save.jmespath``
+    of its own found nothing for, or a null, each with that expression as the
+    scenario writes it: what a later stage's failure over the null names
+    (`Carrier._null_save_note`).
+
+    Read off the stage's steps in the order they ran, the last save of a name
+    being the one committed: a name that a later step saves another way is
+    not the expression's, and none is once a step follows whose names the
+    scenario does not give (`saves_unnamed`). A list that
+    ``parallel.collect_saves`` made of the iterations' is no null.
+    """
+    paths: dict[str, str] = {}
+    for step in stage.response:
+        if saves_unnamed(step):
+            paths.clear()
+        for name in saved_in_step(step):
+            paths.pop(name, None)
+        if isinstance(step, SaveStep) and isinstance(step.save, JMESPathSave):
+            paths.update(step.save.jmespath)
+    return {name: path for name, path in paths.items() if name in saves and saves[name] is None}
 
 
 def _with_stats(saves: dict[str, Any], name: str, stats: ParallelStats, declared: Collection[str] = ()) -> dict[str, Any]:
@@ -503,6 +577,7 @@ def fresh_chain_state() -> dict[str, Any]:
         "aborted": False,
         "stopped_by": None,
         "_passed": frozenset(),
+        "_null_saves": (),
         "active_context_managers": [],
     }
 
@@ -574,6 +649,22 @@ class _SharedAuth:
 
 
 @dataclass(frozen=True, slots=True)
+class _NullSaves:
+    """What a stage that passed saved as null with ``save.jmespath``
+    (`_null_paths`), for a later stage that fails over one of them to say
+    (`Carrier._null_save_note`)."""
+
+    layer: Mapping[str, Any]
+    """The layer of ``global_context`` the stage committed them in. A null
+    read from any other is not one of these: a fixture's, the reading stage's
+    own, a later save's. One that a rerun dropped (`Carrier.restart_item`) is
+    read from no more."""
+    stage: str
+    paths: Mapping[str, str]
+    """Each name's expression, as the scenario writes it."""
+
+
+@dataclass(frozen=True, slots=True)
 class StageEntry:
     """How a stage came into the run, when a selection picked only some of its
     scenario's stages (`selection`). The default is a stage's of a run that
@@ -626,6 +717,7 @@ class ItemStart:
     client_kwargs: dict[str, Any] | None
     client_config: ClientConfig | None
     global_context: ChainMap[str, Any]
+    null_saves: tuple[_NullSaves, ...]
     passed: frozenset[int]
     cookies: httpx.Cookies | None
     connections_opened: frozenset[str]
@@ -659,7 +751,8 @@ class IterationResult:
     its attempts' requests spent in the HTTP client, the iteration's latency
     in a parallel stage's stats (see `parallel_stats`). A connection stage's
     attempt makes no HTTP exchange: its ``request``, ``response`` and
-    ``started`` are None."""
+    ``started`` are None. So are those of a parallel stage's iteration that
+    gave its exchange up as it ended (`_ParallelRun.keep`)."""
 
     saved_context: dict[str, Any]
     request: httpx.Request | None = None
@@ -705,7 +798,8 @@ class _ParallelRun:
 
     Each thread writes its own iteration's entries, and the stage's thread
     reads them only once the pool has shut down, so they need no lock; the
-    stage's thread alone writes the failures tolerated.
+    stage's thread alone writes the failures tolerated. The one result kept
+    whole (`keep`) is any iteration's thread's to replace, under a lock.
     """
 
     def __init__(self, stage: str, total: int, tolerate: bool = False) -> None:
@@ -716,6 +810,9 @@ class _ParallelRun:
         self.tolerated: dict[int, Exception] = {}
         self._began: float | None = None
         self.wall_seconds = 0.0
+        # The passed iteration of the highest index so far, and its result.
+        self._kept: tuple[int, IterationResult] | None = None
+        self._kept_lock = threading.Lock()
 
     @property
     def began(self) -> bool:
@@ -735,6 +832,25 @@ class _ParallelRun:
         self.ends[idx] = _iteration_end(outcome)
         if result is not None:
             self.durations[idx] = result.duration
+
+    def keep(self, idx: int, result: IterationResult) -> IterationResult:
+        """``result``, with which iteration ``idx`` passed, without its
+        exchange: what a stage that keeps one exchange for its report, not
+        each for the HAR file, holds of an iteration. Only the passed
+        iteration of the highest index stays whole, here, for `restore`: it
+        is the one whose exchange the report shows
+        (`Carrier._record_exchanges`), whichever iteration ends last."""
+        with self._kept_lock:
+            if self._kept is None or idx > self._kept[0]:
+                self._kept = (idx, result)
+        return replace(result, request=None, response=None, started=None)
+
+    def restore(self, results: list[IterationResult | None]) -> None:
+        """Put the result kept whole (`keep`) back in its place in
+        ``results``, the iterations' by index, once they have all ended."""
+        if self._kept is not None:
+            idx, result = self._kept
+            results[idx] = result
 
     def tolerates(self, outcome: BaseException) -> TypeGuard[Exception]:
         """Whether ``outcome``, how an iteration ended, is a failure the stage
@@ -922,6 +1038,8 @@ class Carrier:
     stopped_by: ClassVar[tuple[int, bool] | None] = None
     # The chain's stages that passed, and so saved what they save, by id().
     _passed: ClassVar[frozenset[int]] = frozenset()
+    # What those stages saved as null with a save.jmespath, oldest first.
+    _null_saves: ClassVar[tuple[_NullSaves, ...]] = ()
     # Whether the running stage sent a request or a message, or took one.
     _began_exchange: ClassVar[bool] = False
     # The running stage's, set by the plugin as its item is set up.
@@ -1034,6 +1152,7 @@ class Carrier:
             client_kwargs=cls._client_kwargs,
             client_config=cls._client_config,
             global_context=cls.global_context,
+            null_saves=cls._null_saves,
             passed=cls._passed,
             cookies=httpx.Cookies(cls.client.cookies) if cls.client is not None else cls._waiting_cookies,
             connections_opened=cls.connections.opened(),
@@ -1047,10 +1166,11 @@ class Carrier:
 
         What the failed attempt left is undone. On its abort, or the failed
         initialization, the next one would skip, which a rerun plugin takes for
-        the item's final outcome: the failure would be lost. The saves and the
-        client's cookies are those of the stages before it: an attempt that
-        failed after its stage had passed (a fixture's teardown, a strict
-        xfail) has committed its own. An earlier item's abort stands.
+        the item's final outcome: the failure would be lost. The saves, with
+        where their nulls came from (`_NullSaves`), and the client's cookies
+        are those of the stages before it: an attempt that failed after its
+        stage had passed (a fixture's teardown, a strict xfail) has committed
+        its own. An earlier item's abort stands.
 
         The class may have been torn down in between: always by pytest-retry,
         by flaky after the scenario's last item, and by pytest-rerunfailures
@@ -1068,9 +1188,9 @@ class Carrier:
             cls._initialized, cls._parts = True, start.parts
             if not cls._client_reads:
                 cls._client_kwargs, cls._client_config = start.client_kwargs, start.client_config
-            cls.global_context = start.global_context
+            cls.global_context, cls._null_saves = start.global_context, start.null_saves
         else:
-            cls.global_context = base_global_context(cls.global_context.maps[-1])
+            cls.global_context, cls._null_saves = base_global_context(cls.global_context.maps[-1]), ()
         if cls.client is not None:
             cls.client.cookies = start.cookies or httpx.Cookies()
         else:
@@ -1089,13 +1209,24 @@ class Carrier:
             cls.stopped_by = (stage, cls.entry.added)
 
     @classmethod
-    def _stop_stage(cls, detail: str = "") -> NoReturn:
-        """End a stage that the failed initialization, or else the chain's
+    def _stop_stage(cls, stage: Stage, detail: str = "") -> NoReturn:
+        """End ``stage``, which the failed initialization, or else the chain's
         abort, stops before it does anything: skipped, or failed when it was
-        picked (`StageEntry.fails_if_stopped`). ``detail`` ends the reason."""
+        picked (`StageEntry.fails_if_stopped`). After an abort the reason
+        names the stage whose failure it was, either way. ``detail`` ends the
+        reason."""
         initialization = f"initialization failed: {cls._init_failed}" if cls._init_failed is not None else None
         if not cls.entry.fails_if_stopped:
-            pytest.skip(reason=f"Scenario {initialization}" if initialization else f"Flow aborted{detail}")
+            # A report lists the skips apart from the failures, and the stage
+            # is what matches one to the other. None is on record only where
+            # the flag was set without `abort`.
+            failed = ""
+            if cls.scenario is not None and cls.stopped_by is not None:
+                # A parametrized stage stops its own later instances: no
+                # earlier stage failed then.
+                stopped_by = cls.scenario.stages[cls.stopped_by[0]]
+                failed = f": {'an earlier instance of stage' if stopped_by is stage else 'the earlier stage'} '{stopped_by.name}' failed"
+            pytest.skip(reason=f"Scenario {initialization}" if initialization else f"Flow aborted{failed}{detail}")
         if initialization:
             pytest.fail(reason=f"Not run: the scenario's {initialization}", pytrace=False)
         assert cls.scenario is not None, "create_test_class() seeds cls.scenario"
@@ -1112,13 +1243,13 @@ class Carrier:
                 pytest.skip(reason="always_run is false, and stages before this one are not in the run")
             return
         if not cls._resolve_always_run(stage, stage_fixtures):
-            cls._stop_stage()
+            cls._stop_stage(stage)
         # An always_run stage after a failure can still use an open
         # connection (a farewell message), but never connects. One its
         # own failed attempt lost, before a rerun plugin ran it again, is
         # no reason to skip: the failure would be lost with it.
         if stage.connection is not None and not cls.connections.is_open(name := stage.connection.name) and name not in cls._connections_lost:
-            cls._stop_stage(f", and connection '{name}' is not open")
+            cls._stop_stage(stage, f", and connection '{name}' is not open")
 
     @classmethod
     def _ensure_initialized(cls, stage_fixtures: Mapping[str, Any] | None = None) -> None:
@@ -1207,7 +1338,7 @@ class Carrier:
         """Take ``config`` as the resolved ``client``, and return the client
         arguments made of it and the scenario's parts."""
         assert cls._parts is not None, "_initialize_scenario() sets cls._parts"
-        cls._client_kwargs = build_client_kwargs(config, cls._parts.ssl, cls._parts.auth, cls.scenario_dir)
+        cls._client_kwargs = build_client_kwargs(config, cls._parts.ssl, cls._parts.auth, cls.scenario_dir, cls.redaction)
         cls._client_config = config
         return cls._client_kwargs
 
@@ -1273,7 +1404,12 @@ class Carrier:
                     f'A stage that needs no login, such as the one that logs in, sets "auth": false in its request'
                 ) from failure
             case failure:
-                raise StageExecutionError(f"Stage '{stage.name}': the scenario's auth could not be built: {failure}") from failure
+                # The auth read a copy of the saves (`shared_context`): a null
+                # among them is from the layer found above, here or by the
+                # stage that built this login.
+                null = _null_name(failure)
+                note = cls._null_saved_line(null.name, saves.get(null.name)) if null is not None else ""
+                raise StageExecutionError(f"Stage '{stage.name}': the scenario's auth could not be built: {failure}{note}") from failure
 
     @classmethod
     @contextmanager
@@ -1405,7 +1541,7 @@ class Carrier:
         # Ahead of the always_run machinery: a failed initialization leaves no
         # context and no client, so no stage runs.
         if cls._init_failed is not None:
-            cls._stop_stage()
+            cls._stop_stage(stage)
 
         outcome: BaseException | None = None
         saves: dict[str, Any] | None = None
@@ -1500,7 +1636,7 @@ class Carrier:
         # repr_excinfo walks the whole __cause__/__context__ chain even under
         # pytrace=False — printing the one message 2-4 times, since plugin
         # errors and httpx transport errors are themselves chained.
-        note = f"\nThis stage ran without {without}" if without is not None else ""
+        note = cls._null_save_note(outcome) + (f"\nThis stage ran without {without}" if without is not None else "")
         if exit_errors:
             pytest.fail(reason=_exit_failure(outcome, exit_errors) + note, pytrace=False)
         if isinstance(outcome, _STAGE_FAILURE_EXCEPTIONS):
@@ -1520,6 +1656,34 @@ class Carrier:
             logger.debug("updates for global context: %s", _context_dump(saves))
         cls.global_context = with_saves(cls.global_context, saves)
         cls._passed |= {id(stage)}
+        # Where no iteration passed, the nulls are not what an expression
+        # found: the names were committed all the same (`_merged_saves`).
+        if (run is None or "passed" in run.ends) and (paths := _null_paths(stage, saves)):
+            cls._null_saves += (_NullSaves(cls.global_context.maps[0], stage.name, paths),)
+
+    @classmethod
+    def _null_save_note(cls, outcome: BaseException | None) -> str:
+        """What a stage's failure over a name that is null inside text adds,
+        on a line of its own, when the null is one an earlier stage saved
+        with a ``save.jmespath`` that found nothing (`_NullSaves`): that stage
+        and the expression. The message names neither, and the stage to fix
+        is that one, not the one that failed. Empty for any other failure, and
+        for a null read from elsewhere than that stage's saves.
+
+        The scenario's ``auth`` is told the same by the stage that could not
+        build it (`_apply_scenario_auth`), which knows the layer: the context
+        it read held a copy."""
+        error = _null_name(outcome)
+        return cls._null_saved_line(error.name, error.layer) if error is not None else ""
+
+    @classmethod
+    def _null_saved_line(cls, name: str, layer: Mapping[str, Any] | None) -> str:
+        """`_null_save_note`'s line for ``name``, null in ``layer`` of
+        ``global_context``: empty unless a stage on record saved it there."""
+        saved = next((saved for saved in cls._null_saves if saved.layer is layer), None)
+        if saved is None or name not in saved.paths:
+            return ""
+        return f"\n{name} is null: stage '{saved.stage}' saved it from save.jmespath '{saved.paths[name]}', which matched nothing, or a null"
 
     @classmethod
     def _never_saved(cls, stage: Stage, outcome: BaseException) -> str | None:
@@ -1591,6 +1755,10 @@ class Carrier:
         (`_parallel_failure`).
         """
         total = len(plan.iterations)
+        if run is not None:
+            # The passed iteration of the highest index has its exchange
+            # again: the others gave theirs up as they ended (`_ParallelRun.keep`).
+            run.restore(results)
         completed = [iter_result for iter_result in results if iter_result is not None]
 
         if first_error is None:
@@ -1939,7 +2107,7 @@ class Carrier:
             cls._began_exchange = True
             return cls.client.request(**request_kwargs)
         except httpx.TimeoutException as e:
-            raise _request_error("HTTP request timed out", e, cls.redaction) from e
+            raise _timeout_error(e, cls.redaction) from e
         except httpx.ConnectError as e:
             raise _request_error("HTTP connection error", e, cls.redaction) from e
         except httpx.HTTPError as e:
@@ -2011,6 +2179,12 @@ class Carrier:
         during which the queued iterations would go on sending. Where ``run``
         tolerates failures, a failure of its own (`_ParallelRun.tolerates`) does
         not cancel the pool, but a pytest outcome and an exit error still do.
+
+        Where the HAR file does not record every exchange, a parallel stage's
+        iteration that passed returns its result without its exchange
+        (`_ParallelRun.keep`): the stage holds every iteration's result until
+        the last one ends, which must not be a response for each. An exit
+        error is built before that, from the result whole.
         """
         entered = _IterationContextManagers()
         token = _ITERATION_CONTEXT_MANAGERS.set(entered)
@@ -2046,6 +2220,8 @@ class Carrier:
                 raise exit_failure
             if run is not None:
                 run.record(idx, None, result)
+                if not cls.record_all_exchanges:
+                    return run.keep(idx, result)
             return result
         finally:
             _ITERATION_CONTEXT_MANAGERS.reset(token)
@@ -2474,7 +2650,7 @@ class Carrier:
         assert expect is not None, "only a step that expects waits"
         context = connection_step_context(iter_context, connection_bindings(**{name: bound[name] for name in (SENT_NAME,) if name in bound}))
         timeout = setting_number("connection.expect.timeout", walk(expect.timeout, context) if isinstance(expect.timeout, str) else expect.timeout)
-        rendered = rendered_match(expect.match, context, cls.redaction) if isinstance(expect.match, dict) else None
+        rendered = rendered_match(expect.match, context) if isinstance(expect.match, dict) else None
         mode = "closed" if expect.closed else "absent" if expect.absent else "message"
         record.match, record.timeout, record.mode = expect.match, timeout, mode
         predicate = functools.partial(_message_miss, expect.match, rendered, cls.redaction, listed_expectations(rendered, cls.redaction)) if expect.match is not None else None

@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any
 
+import jmespath
 import jsonschema
 import pytest
 from pydantic import AfterValidator, TypeAdapter, ValidationError
@@ -60,6 +61,8 @@ class TestVariableName:
             ("foo-bar", "Invalid Python variable name"),
             ("foo.bar", "Invalid Python variable name"),
             ("with space", "Invalid Python variable name"),
+            # A lone surrogate, which pydantic cannot encode in a message.
+            ("\ud800", r"Invalid Python variable name: '\\ud800'"),
             ("class", "Python keyword is used"),
             ("def", "Python keyword is used"),
             ("return", "Python keyword is used"),
@@ -102,6 +105,101 @@ class TestJMESPathExpression:
     def test_invalid(self, value):
         with pytest.raises(ValidationError, match="Invalid JMESPath expression"):
             validate(JMESPathExpression, value)
+
+    @pytest.mark.parametrize(
+        ("value", "reason"),
+        [
+            pytest.param("items[?id==1", 'invalid token: Parse error at column 11, token "1" (NUMBER)', id="parser"),
+            pytest.param("a b", 'Unexpected token: b: Parse error at column 2, token "b" (UNQUOTED_IDENTIFIER)', id="parser-unexpected-token"),
+            pytest.param("items[", "Incomplete expression", id="incomplete"),
+            pytest.param("'open", "Unclosed ' delimiter", id="lexer"),
+            pytest.param("", "cannot be empty.", id="empty"),
+            # A lone surrogate, which pydantic cannot encode in a message.
+            pytest.param("\ud800", r"Unknown token \ud800", id="surrogate"),
+            pytest.param("a '\ud800'", r'Unexpected token: \ud800: Parse error at column 2, token "\ud800" (LITERAL)', id="surrogate-in-a-token"),
+        ],
+    )
+    def test_refusal_says_why(self, value, reason):
+        """The first line of jmespath's own message, which names the column:
+        the lines after it draw the expression with a caret under it, and
+        what it says before the reason repeats the message's own words."""
+        with pytest.raises(ValidationError) as exc_info:
+            validate(JMESPathExpression, value)
+        assert [error["msg"] for error in exc_info.value.errors()] == [f"Value error, Invalid JMESPath expression: {reason}"]
+
+    @pytest.mark.parametrize(
+        ("value", "reason"),
+        [
+            # What the parser says names the token, and is 200 characters with one of 182.
+            pytest.param("a " + "b" * 182, f'Unexpected token: {"b" * 182}: Parse error at column 2, token "{"b" * 182}" (UNQUOTED_IDENTIFIER)', id="statement-at-the-bound"),
+            pytest.param(
+                "a " + "b" * 183,
+                f'Unexpected token: {"b" * 182}... (201 characters): Parse error at column 2, token "{"b" * 183}" (UNQUOTED_IDENTIFIER)',
+                id="statement-over-the-bound",
+            ),
+            pytest.param(
+                "a " + "b" * 200,
+                f'Unexpected token: {"b" * 182}... (218 characters): Parse error at column 2, token "{"b" * 200}" (UNQUOTED_IDENTIFIER)',
+                id="token-at-the-bound",
+            ),
+            pytest.param(
+                "a " + "b" * 201,
+                f'Unexpected token: {"b" * 182}... (219 characters): Parse error at column 2, token "{"b" * 200}... (201 characters)" (UNQUOTED_IDENTIFIER)',
+                id="token-over-the-bound",
+            ),
+            # A statement that names the token's kind, not the token.
+            pytest.param(
+                f"foo.'{'x' * 3000}' bar",
+                f"Expecting: ['quoted_identifier', 'unquoted_identifier', 'lbracket', 'lbrace'], got: literal: Parse error at column 4, "
+                f'token "{"x" * 200}... (3000 characters)" (LITERAL)',
+                id="long-literal",
+            ),
+            # The lexer's statement is the whole reason, and names what it read.
+            pytest.param(f'`"{"b" * 189}`', f'Bad token "{"b" * 189}', id="lexer-at-the-bound"),
+            pytest.param(f'`"{"b" * 190}`', f'Bad token "{"b" * 189}... (201 characters)', id="lexer-over-the-bound"),
+        ],
+    )
+    def test_refusal_cuts_what_the_parser_quotes(self, value, reason):
+        """The parser's message quotes the token it stopped at, whole, and
+        once more in what it says of it: a literal of 3000 characters made a
+        message of over 6000. Each is cut as a failure's line cuts a value,
+        at 200 characters, saying how many it has; the column stays."""
+        with pytest.raises(ValidationError) as exc_info:
+            validate(JMESPathExpression, value)
+        assert [error["msg"] for error in exc_info.value.errors()] == [f"Value error, Invalid JMESPath expression: {reason}"]
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param("a CANARY", id="unquoted-identifier"),
+            pytest.param('a "CANARY-9f"', id="quoted-identifier"),
+            pytest.param("items[?k==CANARY-9f]", id="a-piece-of-it"),
+            pytest.param("items[", id="incomplete"),
+        ],
+    )
+    def test_a_rendered_expression_is_refused_without_the_reason(self, value):
+        """The parser's reason quotes the token it stopped at. In the
+        scenario's own text that is what the author wrote; in an expression
+        a template rendered (`RENDERED`) it is a value's text, a saved
+        credential's as well, which the message would show from the middle
+        of an expression pydantic's ``input_value`` shortens. So a rendered
+        expression gets the message alone."""
+        with pytest.raises(ValidationError) as exc_info:
+            TypeAdapter(JMESPathExpression).validate_python(value, context=RENDERED)
+        assert [error["msg"] for error in exc_info.value.errors()] == ["Value error, Invalid JMESPath expression"]
+
+    def test_an_exception_that_is_not_the_parsers_gives_no_reason(self, monkeypatch):
+        """Only jmespath's own parse errors are about the expression: its
+        1.0.0 cache raised a TypeError over nothing the expression said, and
+        that text read as the reason would blame the expression for it."""
+
+        def broken(self, expression):
+            raise TypeError("unhashable type: 'list'")
+
+        monkeypatch.setattr(jmespath.parser.Parser, "parse", broken)
+        with pytest.raises(ValidationError) as exc_info:
+            validate(JMESPathExpression, "data.value")
+        assert [error["msg"] for error in exc_info.value.errors()] == ["Value error, Invalid JMESPath expression"]
 
 
 class TestRegexPattern:
@@ -699,6 +797,17 @@ class TestConvertNamespaceToDict:
         cyclic.append(cyclic)
         with pytest.raises(ValueError, match="contains itself"):
             convert_namespace_to_dict(cyclic)
+
+    def test_a_list_is_as_long_as_list_counts_it(self):
+        """A connection's message may hold a subclass whose own length raises,
+        which a save keeps and a template renders into an operand."""
+
+        class _NoLength(list):
+            def __len__(self) -> int:
+                raise RuntimeError("no length")
+
+        converted = convert_namespace_to_dict({"names": _NoLength(["ann", SimpleNamespace(k=1)])})
+        assert converted == {"names": ["ann", {"k": 1}]}
 
 
 class TestVarsNamespace:

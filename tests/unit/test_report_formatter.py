@@ -7,6 +7,7 @@ import httpx
 import msgpack
 import pytest
 
+from pytest_httpchain.body_redaction import copy_body
 from pytest_httpchain.connections import Arrival, ConnectionExchange, Connections, ExchangeRecord, Miss, ReaderEnd
 from pytest_httpchain.models import ConnectionExpect
 from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, Redaction
@@ -35,6 +36,120 @@ def test_messagepack_report_shows_binary_values_readably():
     response.extensions[RESPONSE_CODEC_EXTENSION] = "msgpack"
     assert '"b": "<bytes: 00ff>"' in format_request(request)
     assert '"b": "<bytes: 00ff>"' in format_response(response)
+
+
+def _messagepack_bodies(content: bytes) -> list[str]:
+    """What the report shows of ``content``, sent and answered as MessagePack."""
+    headers = {"content-type": "application/msgpack"}
+    sections = [
+        format_request(httpx.Request("POST", "https://example.com/", content=content, headers=headers)),
+        format_response(httpx.Response(200, content=content, headers=headers)),
+    ]
+    return [section.split("\n\n", 1)[1] for section in sections]
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [
+        # The timestamp extension: ISO 8601, in UTC, to the nanosecond it holds.
+        pytest.param(msgpack.Timestamp(1_700_000_000, 123_456_789), "2023-11-14T22:13:20.123456789Z", id="timestamp"),
+        pytest.param(msgpack.Timestamp(1_700_000_000, 500_000_000), "2023-11-14T22:13:20.5Z", id="timestamp-of-half-a-second"),
+        pytest.param(msgpack.Timestamp(1_700_000_000), "2023-11-14T22:13:20Z", id="timestamp-of-a-whole-second"),
+        pytest.param(msgpack.Timestamp(-1, 1), "1969-12-31T23:59:59.000000001Z", id="timestamp-before-1970"),
+        # Its seconds are 64 bits, more than a date has years for: its repr.
+        pytest.param(msgpack.Timestamp(2**50), "Timestamp(seconds=1125899906842624, nanoseconds=0)", id="timestamp-past-the-year-9999"),
+        pytest.param(msgpack.Timestamp(-(2**62)), "Timestamp(seconds=-4611686018427387904, nanoseconds=0)", id="timestamp-before-the-year-1"),
+        # An application's extension value: its code, then its data as bytes are shown.
+        pytest.param(msgpack.ExtType(5, b"abc"), "<ext 5: 616263>", id="extension"),
+        pytest.param(msgpack.ExtType(127, b"\x01" * 65), f"<ext 127: {'01' * 64}... (65 bytes)>", id="long-extension"),
+    ],
+)
+def test_messagepack_report_shows_a_value_json_has_no_form_for(value, shown):
+    """One timestamp hid the whole body behind ``<Binary content>``, and an
+    extension value showed as a list of its code and its data."""
+    for body in _messagepack_bodies(msgpack.packb({"at": value, "name": "device"})):
+        assert body == f'{{\n  "at": "{shown}",\n  "name": "device"\n}}'
+
+
+def test_messagepack_timestamp_and_extension_under_a_secret_s_name_are_hidden():
+    """What is shown is the redacted copy, packed and read again with them in it."""
+    content = msgpack.packb({"token": msgpack.ExtType(7, b"s3cret"), "password": msgpack.Timestamp(1), "at": msgpack.Timestamp(1), "kind": msgpack.ExtType(5, b"abc")})
+    for body in _messagepack_bodies(content):
+        assert body == '{\n  "token": "[REDACTED]",\n  "password": "[REDACTED]",\n  "at": "1970-01-01T00:00:01Z",\n  "kind": "<ext 5: 616263>"\n}'
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(msgpack.packb({1: "a", "password": "s3cret"}), id="int"),
+        pytest.param(msgpack.packb({b"password": "s3cret"}), id="binary"),
+        pytest.param(b"\x81" + msgpack.packb(msgpack.ExtType(5, b"k")) + msgpack.packb({"password": "s3cret"}), id="extension"),
+    ],
+)
+def test_messagepack_body_with_a_map_key_that_is_not_text_is_shown_by_its_size(content):
+    """None of it, for its copy hides nothing: a name is judged where the keys
+    are text (`copy_body`). So a value JSON has no form for is shown only in a
+    body it could write, and an extension value passes for no key."""
+    for body in _messagepack_bodies(content):
+        assert body == f"<Binary content: {len(content)} bytes>"
+
+
+@pytest.mark.parametrize(
+    "extension",
+    [
+        # MessagePack keeps the types -128 to -2 for itself, and msgpack's own
+        # extension value takes none of them.
+        pytest.param(b"\xc7\x03\xfeabc", id="reserved-type"),
+        pytest.param(b"\xd4\x80a", id="lowest-reserved-type-in-a-fixed-length-form"),
+        # Type -1 is the timestamp, of 4, 8 or 12 bytes: no hook is asked.
+        pytest.param(b"\xc7\x03\xffabc", id="timestamp-of-no-length-one-has"),
+    ],
+)
+@pytest.mark.parametrize("held", ["as-a-member", "in-an-array"])
+def test_messagepack_body_with_an_extension_value_msgpack_refuses_is_shown_by_its_size(extension, held):
+    """None of it: the body's copy is made from a read that refuses it
+    (`copy_body`), and so hides nothing. Read with a hook that took any type,
+    the body was shown whole, the password in it."""
+    value = extension if held == "as-a-member" else b"\x91" + extension
+    content = b"\x82" + msgpack.packb("password") + msgpack.packb("s3cret") + msgpack.packb("kind") + value
+    for body in _messagepack_bodies(content):
+        assert body == f"<Binary content: {len(content)} bytes>"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        # Copied as the JSON it is, the password replaced by a marker of another length.
+        pytest.param(b'{"password": "s3cret-that-is-longer-than-the-marker", "id": 1}', id="json-text-with-a-longer-secret"),
+        pytest.param(b'{"password": "p1", "id": 1}', id="json-text-with-a-shorter-secret"),
+    ],
+)
+def test_messagepack_body_that_does_not_read_is_shown_by_its_own_size(content):
+    """A request's as a response's: the size is the body's, not that of a
+    copy that hides something in it, and the copy is not decoded in its
+    place."""
+    copy = copy_body(content, "application/msgpack", DEFAULT_REDACTION).content
+    assert len(copy) != len(content)
+    assert b"[REDACTED]" in copy
+    for body in _messagepack_bodies(content):
+        assert body == f"<Binary content: {len(content)} bytes>"
+
+
+def test_messagepack_body_that_reads_only_as_its_copy_is_shown_by_its_size():
+    """A body the MessagePack read refuses is copied as the text it may be,
+    where what it quotes of its request's secrets is replaced. That can
+    change a length so that the copy reads, with nothing in it hidden by
+    name: a string said to be of 12 bytes, which 14 follow, and the 12 of
+    ``"[REDACTED]"`` in the copy. Decoded, it was shown whole, the password
+    in it."""
+    content = b"\x82" + msgpack.packb("password") + msgpack.packb("s3cret") + msgpack.packb("echo") + b'\xd9\x0c"tok-ABCDEFGH"'
+    with pytest.raises(msgpack.ExtraData):
+        msgpack.unpackb(content)
+    request = httpx.Request("GET", "https://example.com/", headers={"authorization": "Bearer tok-ABCDEFGH"})
+    response = httpx.Response(200, content=content, headers={"content-type": "application/msgpack"}, request=request)
+    assert format_response(response).split("\n\n", 1)[1] == f"<Binary content: {len(content)} bytes>"
+    # With nothing hidden, the body is its own copy, and as unreadable.
+    assert format_response(response, NO_REDACTION).split("\n\n", 1)[1] == f"<Binary content: {len(content)} bytes>"
 
 
 @pytest.mark.parametrize(
@@ -742,6 +857,15 @@ class TestConnectionExchange:
                 "Not considered: 0 messages queued before the send, 0 dropped by inbox_limit",
             ]
         )
+
+    @pytest.mark.parametrize(
+        ("timeout", "written"), [(5.0, "5"), (0.05, "0.05"), (1000000.0, "1000000"), (0.1234567, "0.1234567")], ids=["whole", "fraction", "a-million", "seven-decimals"]
+    )
+    def test_the_timeout_is_written_as_the_scenario_writes_it(self, timeout, written):
+        """As the stage's failure writes it (`utils.seconds_text`): ``:g``
+        wrote a million as 1e+06, and six digits of any other."""
+        section = format_connection_exchange(self._exchange(timeout=timeout, mode="message", waited=0.5, result="timeout"))
+        assert f"Timeout: {written} s, waited 0.500 s" in section.splitlines()
 
     def test_timeout_lists_what_was_considered_late_and_left_out(self):
         match = ConnectionExpect.model_validate({"match": {"id": 2, "n": {"gt": 1}}}).match

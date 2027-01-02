@@ -80,6 +80,7 @@ from pytest_httpchain.models.types import (
     TemplateExpressionOnly,
     TemplateExpressionSchema,
     UnquotedPartialTemplateStr,
+    UnquotedRefusal,
     VariableName,
     XMLString,
     as_rendered,
@@ -224,7 +225,20 @@ class StrictModel(BaseModel):
         return data
 
 
+# A model the carrier validates again once its templates rendered hides its
+# input: a template renders what an earlier stage saved, the environment holds
+# or a user function returned, a token as readily as an id, and pydantic's
+# `input_value` would print it in the stage's failure, beside a report that
+# hides the same value in the response body. So the request, the client and a
+# connection step do below, and so do these blocks, `ssl`, the response steps
+# and `parallel` and `retry`, whose failure names the template instead
+# (`rendering._refused`).
+_RENDERED_BLOCK = ConfigDict(hide_input_in_errors=True)
+
+
 class SSLConfig(StrictModel):
+    model_config = _RENDERED_BLOCK
+
     verify: Literal[True, False] | SerializablePath | TemplateExpression = Field(
         default=True,
         description="SSL certificate verification. True (verify), False (no verification), or path to CA bundle.",
@@ -414,7 +428,7 @@ def _refuse_auth_string_unquoted(v: Any) -> Any:
             try:
                 validate_function_import_name(v)
             except ValueError:
-                raise ValueError(
+                raise UnquotedRefusal(
                     """Not a user function's 'module:function' name (not shown, as auth can carry a credential); a built-in scheme is an object, such as {"bearer": "<token>"}"""
                 ) from None
     return v
@@ -436,7 +450,7 @@ RequestAuth = Annotated[
 def _refuse_scenario_auth_false(v: Any) -> Any:
     """Name what ``false`` is for, instead of pydantic's list of the union's tags."""
     if v is False:
-        raise ValueError("false turns the scenario's auth off for one stage, so it belongs in a stage's request; to send no auth at all, leave auth out")
+        raise UnquotedRefusal("false turns the scenario's auth off for one stage, so it belongs in a stage's request; to send no auth at all, leave auth out")
     return v
 
 
@@ -540,7 +554,7 @@ class FileSpec(StrictModel):
         sources = [name for name in self.SOURCES if getattr(self, name) is not None]
         if len(sources) != 1:
             got = f", got {' and '.join(sources)}" if sources else ""
-            raise ValueError(f"A file object sets exactly one of: {', '.join(self.SOURCES)}{got}")
+            raise UnquotedRefusal(f"A file object sets exactly one of: {', '.join(self.SOURCES)}{got}")
         return self
 
 
@@ -559,7 +573,7 @@ def _refuse_null_file(v: Any) -> Any:
     would refuse it twice, as a path and as template text, under a location
     spelling out pydantic's union of the two."""
     if v is None:
-        raise ValueError("A file is a path or a file object, got null")
+        raise UnquotedRefusal("A file is a path or a file object, got null")
     return v
 
 
@@ -698,8 +712,7 @@ _RequestSeconds = Annotated[Annotated[float, Field(gt=0, allow_inf_nan=False)] |
 class Request(StrictModel):
     # A request is validated again once rendered, which is when its auth's
     # credentials (and any header's) carry the rendered secret: pydantic's
-    # `input_value` would print it in the stage's failure. The validators'
-    # own messages still say what was refused.
+    # `input_value` would print it in the stage's failure.
     model_config = ConfigDict(hide_input_in_errors=True)
 
     url: HttpUrlReferenceStr | PartialTemplateStr = Field(
@@ -757,6 +770,8 @@ Substitutions = Annotated[
 class JMESPathSave(Descripted):
     """Save data using JMESPath expressions to extract values from response."""
 
+    model_config = _RENDERED_BLOCK
+
     jmespath: dict[VariableName, JMESPathExpression | PartialTemplateStr] = Field(description="JMESPath expressions to extract values from response.")
 
 
@@ -808,6 +823,8 @@ class RegexSave(Descripted):
     """Save what regular expressions find in the response body's text, for
     bodies that are not JSON (HTML, plain text)."""
 
+    model_config = _RENDERED_BLOCK
+
     regex: dict[VariableName, RegexSaveEntry] = Field(
         description=(
             "A pattern per variable, searched for in the response body's text (re.search): the variable is group 1 of the first match "
@@ -827,11 +844,16 @@ class RegexSave(Descripted):
 class SubstitutionsSave(Descripted):
     """Save data using variable substitutions."""
 
+    # Rendered entry by entry and never validated again, so its input is not
+    # hidden (`_RENDERED_BLOCK`).
+
     substitutions: Substitutions = Field(description="Variable substitution configuration.")
 
 
 class UserFunctionsSave(Descripted):
     """Save data using user-defined functions to process response data."""
+
+    model_config = _RENDERED_BLOCK
 
     user_functions: FunctionsList = Field(description="Functions to process response data.")
 
@@ -895,7 +917,7 @@ class HeaderMatcher(StrictModel):
         # Its fields are a body's text checks (`ResponseBody.TEXT_CHECKS`),
         # each one operand: None is a check not set.
         if all(getattr(self, check) is None for check in ResponseBody.TEXT_CHECKS):
-            raise ValueError(f"Header matcher must set at least one of: {', '.join(ResponseBody.TEXT_CHECKS)}")
+            raise UnquotedRefusal(f"Header matcher must set at least one of: {', '.join(ResponseBody.TEXT_CHECKS)}")
         return self
 
 
@@ -1071,6 +1093,8 @@ ExpectedStatus = HTTPStatus | StatusCode | StatusClass | NumberOrTemplate
 
 
 class Verify(Descripted):
+    model_config = _RENDERED_BLOCK
+
     # A list's entries are values, as the `headers` map's exact strings are:
     # one a template rendered to None fails re-validation, not the None guard.
     status: ExpectedStatus | Annotated[list[ExpectedStatus], Field(min_length=1)] | None = Field(
@@ -1199,7 +1223,7 @@ class IndividualParameter(StrictModel):
             if isinstance(values, str):  # template form: count unknown until runtime
                 return self
             if len(self.ids) != len(values):
-                raise ValueError(f"Number of ids ({len(self.ids)}) must match number of values ({len(values)})")
+                raise UnquotedRefusal(f"Number of ids ({len(self.ids)}) must match number of values ({len(values)})")
         return self
 
 
@@ -1224,16 +1248,21 @@ class CombinationsParameter(StrictModel):
             for i, combo in enumerate(self.combinations[1:], 1):
                 combo_keys = set(combo.keys())
                 if combo_keys != first_keys:
-                    raise ValueError(f"Combination {i} has different parameters than combination 0")
+                    raise UnquotedRefusal(f"Combination {i} has different parameters than combination 0")
 
         if self.ids is not None and len(self.ids) != len(self.combinations):
-            raise ValueError(f"Number of ids ({len(self.ids)}) must match number of combinations ({len(self.combinations)})")
+            raise UnquotedRefusal(f"Number of ids ({len(self.ids)}) must match number of combinations ({len(self.combinations)})")
         return self
 
 
 _ParameterMember = Annotated[IndividualParameter, Tag("individual")] | Annotated[CombinationsParameter, Tag("combinations")]
 
 Parameter = Annotated[_ParameterMember, Discriminator(_create_discriminator(_ParameterMember))]
+
+# The models within a request or a parallel block that a union tells by a key
+# they hold: in an error's location the tag, which is that key, comes before
+# the field the error is at, and would read as one (`rendering._declared_at`).
+TOLD_BY_A_KEY: tuple[type[BaseModel], ...] = tuple(get_args(member)[0] for union in (_RequestBodyMember, _ParameterMember) for member in get_args(union))
 
 
 Parameters = list[Parameter]
@@ -1294,6 +1323,8 @@ _ParallelSetting = Annotated[PositiveInt | NumberOrTemplate, BeforeValidator(ref
 
 class ParallelConfigBase(StrictModel):
     """Base configuration for parallel HTTP request execution."""
+
+    model_config = _RENDERED_BLOCK
 
     max_concurrency: _ParallelSetting = Field(
         default=10,
@@ -1373,6 +1404,8 @@ _RetryFactor = Annotated[Annotated[float, Field(ge=1, allow_inf_nan=False)] | Nu
 
 class RetryConfig(StrictModel):
     """Attempt the stage again when it fails: poll until the response steps pass, or ride out a failing network."""
+
+    model_config = _RENDERED_BLOCK
 
     attempts: _RetryAttempts = Field(
         description="Attempts in all, the first included: 1 attempts once, as without retry.",

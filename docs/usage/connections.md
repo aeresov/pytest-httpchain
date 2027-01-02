@@ -144,7 +144,7 @@ def ack_accepted(message: dict) -> bool:
     return message["body"]["status"] == "ACCEPTED"
 ```
 
-HTTP-only settings have nothing to work on here and are refused on a connection stage (`HTTPCHAIN041`): `verify.status`, `verify.headers`, the body text checks (`verify.body.contains`, `not_contains`, `matches`, `not_matches`), `save.regex`, `response_codec`, `parallel` and reading `response`. A stage without a message (no `expect` and no `open: true`, or an `absent` expect) cannot run the checks that need one (`HTTPCHAIN043`).
+HTTP-only settings have nothing to work on here and are refused on a connection stage (`HTTPCHAIN041`): `verify.status`, `verify.headers`, the body text checks (`verify.body.contains`, `not_contains`, `matches`, `not_matches`), `save.regex`, `response_codec`, `parallel` and reading `response`. A stage without a message (no `expect` and no `open: true`, or an `absent` expect) cannot run the checks that need one (`HTTPCHAIN043`). A stage that never runs is held to none of this, nor to naming a declared connection (`HTTPCHAIN042`): one a mark, its own or the scenario's, keeps pytest from calling (`skip`, `xfail(run=False)`, or a `skipif` whose condition is true as written, such as `skipif(True, reason='...')`), or one with `skip_if: true`. A stage that may run is checked: one whose `skipif` condition pytest works out in the run (`skipif('sys.platform == "win32"')`), or whose `skip_if` is a template.
 
 ## Retries
 
@@ -240,13 +240,21 @@ receive() returned tuple at body.items; return a list
 
 Protobuf's `MessageToDict` turns 64-bit integers into strings and bytes into base64. Convert them back, or compare against strings.
 
+A value may be of a class that extends one of these types, such as a member of an `IntEnum` or a `StrEnum`, or a library's own text type. A comparison reads it as the type it extends, so `"match": {"kind": "pong", "status": 200}` takes a message whose `kind` is `Kind.PONG` and whose `status` is `Code.OK`. A JMESPath function does not, since JMESPath knows a type by the name of its class, and where the function takes that type, the failure says so:
+
+```text
+JMESPath 'abs(status)' cannot be evaluated against the message: abs() needs number, got 200 (number); JMESPath does not read the class Code as a number
+```
+
+Where an expression calls a function on such a value, have the adapter return the plain one (`code.value`, `str(topic)`).
+
 `pytest-httpchain validate --deep` imports each adapter and checks three things: that it has the four methods the plugin calls (`connect`, `send`, `receive` and `close`; the optional `debug_info()` is not checked), that each takes the arguments above, and that its constructor accepts the declared `params` (`HTTPCHAIN046`). For type checking, `pytest_httpchain.ProtocolAdapter` is the matching `typing.Protocol`.
 
 ## Lifetime and teardown
 
 Connections belong to the scenario's chain of stages. A class-scoped parametrized fixture runs the scenario once per value, and each run has its own connections.
 
-**After a failure.** The stages after a failing one are skipped as usual, but connections stay open, so an `always_run` stage can still send a farewell message. An `always_run` stage whose connection is not open at that point is skipped, with `Flow aborted, and connection 'device' is not open`: it never connects.
+**After a failure.** The stages after a failing one are skipped as usual, but connections stay open, so an `always_run` stage can still send a farewell message. An `always_run` stage whose connection is not open at that point is skipped, with `Flow aborted: the earlier stage 'ping' failed, and connection 'device' is not open`: it never connects.
 
 **When the scenario ends.** Every connection is closed: the plugin stops its reader, calls `close()`, and waits up to 2 seconds in all for the readers to finish. No stage is left to fail, so what goes wrong is logged: a `close()` that raised, and a reader still running at the deadline, as errors; a connection whose reader failed after the last stage that used it, as a warning, which a stage that closes or reopens such a connection logs too:
 
@@ -302,13 +310,13 @@ It shows:
 - the message sent, and what `send()` returned;
 - the match as written (its templates, not their values), the timeout, and how long the stage waited;
 - how the wait ended, and the message taken, or the message an `absent` wait saw;
-- when nothing matched, the messages that were considered (the last 20), each with its arrival time and the first expectation it did not meet, and those that arrived within 0.2 seconds after the deadline of the attempt that failed the stage, marked as late and left queued;
+- when nothing matched, the messages that were considered (the last 20), each with its arrival time and the first expectation it did not meet (of two objects or arrays that are not equal, without the place they first differ at, which a `verify` step names), and those that arrived within 0.2 seconds after the deadline of the attempt that failed the stage, marked as late and left queued;
 - how many queued messages were left out as older than the send, how many `inbox_limit` dropped, and how many of those before the wait could look at them;
 - how the connection's reader ended, if it has;
 - the adapter's `debug_info()`, taken when the stage's attempt ended, before any close, unless it returned `None`.
 
 Messages are shown as JSON, cut at the report's body limit, bytes as hex.
 
-Values under the keys of credentials are shown as `[REDACTED]` at any depth, in this section and in the stage's failure messages: an `absent` wait's hit, the reasons a message did not match, a rendered expectation on such a key included, written as a value or as a matcher's operand, and what its `verify` and `save` steps say of the message. A key is one when `httpchain_redact_message_keys` lists it or when it ends in a word for a secret (`sessionToken`, `clientSecret`), in any case, by the [rules of every report](../getting-started.md#which-names-are-secret): the default list is `authorization`, `token`, `password` and so on, a `!name` entry shows one key, and an empty value shows every message whole. A reason a message did not match can [still show](../getting-started.md#what-still-shows) what its expression makes of a secret. A string that is wholly a JWT is hidden under any key, a URL loses its credentials, and in `{"name": "api_key", "value": "..."}` the `value` is hidden for the name beside it. Under such a key the whole value is hidden, an object, a list, `true` or `false` included; only `null` and an empty value show. `verify` and `save` still see the real values. The match is shown as written, and `debug_info()` exactly as the adapter returns it.
+Values under the keys of credentials are shown as `[REDACTED]` at any depth, in this section and in the stage's failure messages: an `absent` wait's hit, the reasons a message did not match, a rendered expectation on such a key included, written as a value or as a matcher's operand, and what its `verify` and `save` steps say of the message. A key is one when `httpchain_redact_message_keys` lists it or when it ends in a word for a secret (`sessionToken`, `clientSecret`), in any case, by the [rules of every report](../getting-started.md#which-names-are-secret): the default list is `authorization`, `token`, `password` and so on, a `!name` entry shows one key, and an empty value shows every message whole. A reason a message did not match can [still show](../getting-started.md#what-still-shows) what its expression makes of a secret, and under such a key `true` or `false`, a number of fewer than four digits, the keys of an object and the length of a list. A string that is wholly a JWT is hidden under any key, a URL loses its credentials, and in `{"name": "api_key", "value": "..."}` the `value` is hidden for the name beside it. Under such a key the whole value is hidden, an object, a list, `true` or `false` included; only `null` and an empty value show. A failed `verify` step shows `true` or `false` under such a key too. A `body.schema` violation anywhere in an object or a list that is hidden whole names no more than its key, in the plugin's words: `the value does not satisfy 'type', inside $.credentials`, with `Value (object): [REDACTED]` under it. `verify` and `save` still see the real values. The match is shown as written, and `debug_info()` exactly as the adapter returns it.
 
 Connection stages add nothing to HAR files.

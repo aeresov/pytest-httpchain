@@ -676,6 +676,32 @@ def test_marks_that_cannot_leave_a_reader_without_the_save(stages, marks):
     assert [d.message for d in _check(stages, marks=marks) if d.code == C.UNDEFINED_VAR] == []
 
 
+@pytest.mark.parametrize("never_runs", [{"skip_if": True}, {"marks": ["skip"]}, {"marks": ["xfail(run=False)"]}], ids=["skip-if-true", "skip-mark", "xfail-never-run"])
+@pytest.mark.parametrize(
+    ("stage", "top", "code"),
+    [
+        pytest.param({"connection": {"name": "devv", "open": True}}, {}, C.UNDEFINED_CONNECTION, id="undeclared-connection"),
+        pytest.param({"connection": {"name": "dev", "expect": {}}, "response": [{"verify": {"status": 200}}]}, {}, C.CONNECTION_STAGE_UNSUPPORTED, id="http-only-field"),
+        pytest.param({"connection": {"name": "dev", "send": {"op": "ping"}}, "response": [{"verify": {"jmespath": {"op": "pong"}}}]}, {}, C.NO_MESSAGE, id="no-message"),
+        pytest.param(
+            {"connection": {"name": "dev", "expect": {}}, "response": [{"verify": {"expressions": ["{{ message == 'hi' }}"]}}]},
+            {"substitutions": [{"vars": {"message": "hi"}}]},
+            C.RESERVED_MESSAGE_NAME,
+            id="shadowed-name",
+        ),
+    ],
+)
+def test_connection_stage_that_never_runs_is_not_reported_as_one_that_does(stage, top, code, never_runs):
+    """What is reported of a connection stage is what it does when it runs:
+    what fails it then (041, 042, 043), a name its bindings shadow (045). One
+    that never runs does none of it, whether a mark keeps pytest from calling
+    it or its skip_if is true, which skips it before it touches the
+    connection."""
+    top = {"connections": {"dev": {"adapter": "adapters:Device"}}, **top}
+    assert [d.code for d in _check([{"name": "c", **stage}], **top)] == [code]
+    assert [d.code for d in _check([{"name": "c", **stage, **never_runs}], **top)] == []
+
+
 def test_uncalled_builtin_in_skip_if_is_reported_there():
     diags = [d for d in _check([{**_STAGE, "skip_if": "{{ str(now) == '' }}"}]) if d.code == C.UNCALLED_BUILTIN]
     assert [d.location for d in diags] == ["stages[0].skip_if"]

@@ -109,7 +109,8 @@ Each setting but `on` can be a template (see [Templates in retry](#templates-in-
   bind a value there for every attempt to share it.
 - **Every response step runs**, in order, in a context of the attempt's own. A failed attempt's
   saves are discarded with it: the next attempt's steps do not see them, and only the attempt
-  that passes commits its saves, as any stage that passes does.
+  that passes commits its saves, as any stage that passes does. So `retry` cannot follow a
+  cursor from one page to the next: see [Fetching every page](parallel.md#fetching-every-page).
 - **The stage decides once**, before the first attempt, what it decides outside its request: its
   `always_run`, `substitutions`, `skip_if`, the `parallel` config and `retry` itself.
 - **When an attempt passes**, the stage carries on as without `retry`. **When the last one
@@ -137,7 +138,10 @@ Each setting but `on` can be a template (see [Templates in retry](#templates-in-
   does not resolve) or broke off, or the server closed it without a complete response.
 
 A response is no request failure, whatever its status: to retry while the server answers `503`,
-check the status in a verify step, and retry on `verify`, as the default does.
+check the status in a verify step, and retry on `verify`, as the default does. Nor is a
+`save.jmespath` path that matches nothing a save failure: it saves `null` and the step passes. To
+wait for a value, check it in a verify step before the save (see
+[JMESPath Extraction](../usage/responses.md#jmespath-extraction)).
 
 A [connection stage](../usage/connections.md#retries) fails in the same three ways. An attempt
 runs its connection step again from the top: it reconnects on `open: true`, and drains, sends and
@@ -292,6 +296,13 @@ were given. A token that a login stage saved is still the first server's.
 When you [pick a stage](../usage/scenarios.md#running-part-of-a-scenario) and one before it fails
 every rerun, the picked stage is reported as failed too, and is run again for nothing: each of its
 reruns fails at once, without a request.
+
+A scenario file named like a mark changes what such a plugin does. A scenario is named after its
+file, and pytest makes that name a keyword of each of its stages: every stage of
+`test_flaky.http.json` has the keyword `flaky`, as if it were marked. A plugin or a conftest that
+looks for a mark there (`"flaky" in item.keywords`) finds it: pytest-retry 1.7.0 then leaves
+those stages out of `--retries`, and a stage that fails is not run again. Name the file
+otherwise. For the same reason `-k slow` selects every stage of `test_slow.http.json`.
 
 Prefer `retry` for what is known to take a few attempts: it waits as the scenario says, tells a
 failed check from a failed request, and does not need the plugin. The caveat on

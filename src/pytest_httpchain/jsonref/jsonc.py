@@ -103,8 +103,6 @@ def strip_jsonc(text: str) -> str:
         elif kind == "comma" and previous and previous not in _NO_VALUE_BEFORE:
             blank = " "
         else:
-            if kind == "comma":
-                previous = ","
             continue
         parts.append(text[copied : match.start(kind)])
         parts.append(blank)

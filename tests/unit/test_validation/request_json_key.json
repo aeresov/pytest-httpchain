@@ -1,0 +1,13 @@
+{
+    "stages": [
+        {
+            "name": "json_key_of_another_client",
+            "request": {
+                "url": "https://x.test/items",
+                "method": "POST",
+                "json": { "name": "a" }
+            },
+            "response": [ { "verify": { "status": 201 } } ]
+        }
+    ]
+}

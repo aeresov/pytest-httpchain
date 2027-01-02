@@ -12,6 +12,7 @@ site of a stage, is pinned here.
 
 import contextvars
 import fnmatch
+import gc
 import json
 import logging
 import math
@@ -22,6 +23,7 @@ import threading
 import time
 import types
 import warnings
+import weakref
 from collections import ChainMap
 from collections.abc import Callable, Generator
 from concurrent.futures import Future
@@ -46,6 +48,7 @@ from pytest_httpchain.carrier import (
     StageEntry,
     _context_dump,
     _merged_saves,
+    _null_paths,
     _StagePlan,
     fresh_chain_state,
     fresh_scenario_state,
@@ -73,6 +76,7 @@ from pytest_httpchain.stage_settings import NO_RETRY, rate_settings
 from pytest_httpchain.templates import TemplatesError, walk
 from pytest_httpchain.utils import process_substitutions
 from pytest_httpchain.warnings import ScenarioValidationWarning
+from tests.unit import response_steps_test_helpers
 from tests.unit.connections_test_helpers import peer, readers
 from tests.unit.models.helpers import make_stage
 
@@ -226,6 +230,29 @@ class TestClientWiring:
             assert "s3cret" not in str(excinfo.value)
             assert "'pa'" not in str(excinfo.value)
 
+    @pytest.mark.parametrize(
+        ("redaction", "found"), [(DEFAULT_REDACTION, "a character outside ASCII (not shown"), (NO_REDACTION, "'é' at position 9")], ids=["redacted", "disabled"]
+    )
+    def test_header_httpx_cannot_send_fails_initialization_by_name(self, redaction, found):
+        """httpx refused it as the client was built, with the ASCII codec's
+        error alone. The refusal is the builder's (test_request_builder.py),
+        its value shown as the scenario's redaction shows it."""
+        scenario = Scenario.model_validate({"substitutions": [{"vars": {"key": "clé"}}], "client": {"headers": {"Authorization": "Bearer {{ key }}"}}})
+        cls = _make_carrier_subclass(scenario=scenario, _initialized=False, redaction=redaction)
+        with pytest.raises(StageExecutionError, match="^Failed to initialize scenario: Header 'Authorization' in client.headers cannot be sent: its value holds ") as excinfo:
+            cls._ensure_initialized()
+        assert found in str(excinfo.value)
+
+    def test_request_header_httpx_cannot_send_fails_the_stage_by_name(self):
+        """It failed inside the client, as "Unexpected error during HTTP
+        request: 'ascii' codec can't encode character ...": nothing is sent."""
+        sent = []
+        stage = Stage.model_validate({"name": "s", "request": {"url": "http://mock/", "headers": {"X-User-Name": "{{ name }}"}}})
+        with _answered(lambda request: sent.append(request) or httpx.Response(200)) as cls, pytest.raises(RequestError) as excinfo:
+            cls._execute_single_iteration(stage, ChainMap({"name": "Zoë"}), {})
+        assert str(excinfo.value).startswith("Header 'X-User-Name' in request.headers cannot be sent: its value holds 'ë' at position 2")
+        assert sent == []
+
     @pytest.mark.parametrize(("declared", "timeout"), [({}, 5), ({"timeout": "{{ t }}"}, 60)], ids=["client-default", "stage-declared"])
     def test_templated_request_takes_the_clients_defaults(self, declared, timeout):
         client_config = ClientConfig(base_url="http://mock/v1", timeout=5, follow_redirects=False)
@@ -290,7 +317,7 @@ class TestResolvedParallelSettings:
         # '{{ x }}' resolves to text that passes walk()'s re-validation.
         carrier = _make_carrier_subclass(global_context=ChainMap({"vals": "{{ x }}"}))
         stage = make_stage(parallel=ParallelForeachConfig(foreach=[step]))
-        with pytest.raises(pytest.fail.Exception, match=f"parallel.foreach {field} must resolve to a list"):
+        with pytest.raises(pytest.fail.Exception, match=f"^parallel.foreach {field} must resolve to a list, got str$"):
             carrier.execute_stage(stage, {})
 
     @pytest.mark.parametrize("template", ["{{ combos }}", "{{ tuple(combos) }}"])
@@ -325,8 +352,9 @@ class TestRenderedAwayFields:
         ("save", "context", "message"),
         [
             pytest.param({"regex": {"v": "{{ p }}"}}, {"p": "("}, "Invalid regular expression", id="regex-pattern"),
-            pytest.param({"regex": {"v": {"pattern": "{{ p }}", "group": 2}}}, {"p": "(a)"}, r"regex '\(a\)' has no group 2", id="regex-group"),
-            pytest.param({"regex": {"v": {"pattern": "(a)", "group": "{{ g }}"}}}, {"g": "b"}, "has no group named 'b'", id="regex-group-name"),
+            # Its own message quotes the pattern, or the group a template rendered.
+            pytest.param({"regex": {"v": {"pattern": "{{ p }}", "group": 2}}}, {"p": "(a)"}, r"\nregex\.v\.capture\n  Not valid \(", id="regex-group"),
+            pytest.param({"regex": {"v": {"pattern": "(a)", "group": "{{ g }}"}}}, {"g": "b"}, r"\nregex\.v\.capture\n  Not valid \(", id="regex-group-name"),
             # The same for every save kind: it failed as a bare stage error.
             pytest.param({"jmespath": {"v": "{{ p }}"}}, {"p": "[bad"}, "Invalid JMESPath expression", id="jmespath-expression"),
         ],
@@ -487,7 +515,8 @@ class TestScenarioAuthRenderedWhole:
     @pytest.mark.parametrize(
         ("auth", "message"),
         [
-            pytest.param("{{ leaked }}", "1 validation error for auth\nbearer.bearer\n  Input should be a valid string [type=string_type]", id="refused-credential"),
+            # The location ends at the template: past it are the keys of what it rendered.
+            pytest.param("{{ leaked }}", "1 validation error for auth\n  Input should be a valid string [type=string_type]", id="refused-credential"),
             # As when declared: the message says where false belongs.
             pytest.param("{{ False }}", "1 validation error for auth\n  Value error, false turns the scenario's auth off for one stage", id="false"),
             # A token for {"bearer": ...} written as the whole auth: a string,
@@ -519,6 +548,95 @@ class _Locked(SystemExit):
 class _Refused(pytest.fail.Exception):  # ty: ignore[unsupported-base]
     def __init__(self, user, why):
         super().__init__(why)
+
+
+class TestRenderedSettingsAreNotShown:
+    """A value a template of a stage's ``parallel`` or ``retry``, or of the
+    scenario's ``ssl``, rendered that does not validate: the failure printed it
+    as pydantic's input, and text in a validator's message too, beside a
+    report that hides it in the response it was saved from. It names the
+    template and the type of what it rendered, as a response step's does.
+    Every place of the three is in test_rendering.py
+    (TestNothingRenderedIsShown)."""
+
+    TOKEN = "CANARY-9f8e7d"
+
+    @classmethod
+    def _check(cls, message: str, declared: str, kind: str, errors: str) -> None:
+        assert message.split("\n")[:2] == [f"{declared} but rendered to a value that is not valid there ({kind}):", errors]
+        assert [word for word in ("CANARY", "input_value", "input_type") if word in message] == []
+
+    @pytest.mark.parametrize(
+        ("settings", "declared", "kind", "errors"),
+        [
+            pytest.param(
+                {"parallel": {"repeat": "{{ token }}"}}, "'parallel.repeat' was declared as '{{ token }}'", "str", "2 validation errors for ParallelRepeatConfig", id="repeat"
+            ),
+            pytest.param(
+                {"parallel": {"foreach": [{"individual": {"item": "{{ {'k': token} }}"}}]}},
+                """'parallel.foreach[0].individual.item' was declared as "{{ {'k': token} }}\"""",
+                "dict",
+                "2 validation errors for ParallelForeachConfig",
+                id="foreach-individual",
+            ),
+            pytest.param(
+                {"parallel": {"foreach": [{"combinations": "{{ [token] }}"}]}},
+                "'parallel.foreach[0].combinations' was declared as '{{ [token] }}'",
+                "list",
+                "2 validation errors for ParallelForeachConfig",
+                id="foreach-combinations",
+            ),
+            # The tag pydantic puts before `ids` is the name of a field too.
+            pytest.param(
+                {"parallel": {"foreach": [{"individual": {"item": [1]}, "ids": ["{{ [token] }}"]}]}},
+                "'parallel.foreach[0].ids[0]' was declared as '{{ [token] }}'",
+                "list",
+                "1 validation error for ParallelForeachConfig",
+                id="foreach-ids",
+            ),
+            pytest.param(
+                {"parallel": {"repeat": 1, "thresholds": {"max_mean_ms": "{{ [token] }}"}}},
+                "'parallel.thresholds.max_mean_ms' was declared as '{{ [token] }}'",
+                "list",
+                "2 validation errors for ParallelRepeatConfig",
+                id="threshold",
+            ),
+            pytest.param({"retry": {"attempts": "{{ token }}"}}, "'retry.attempts' was declared as '{{ token }}'", "str", "2 validation errors for RetryConfig", id="attempts"),
+            pytest.param(
+                {"retry": {"attempts": 2, "delay": "{{ {'s': token} }}"}},
+                """'retry.delay' was declared as "{{ {'s': token} }}\"""",
+                "dict",
+                "2 validation errors for RetryConfig",
+                id="delay",
+            ),
+        ],
+    )
+    def test_of_a_stage(self, settings, declared, kind, errors):
+        stage = Stage.model_validate({"name": "s", "request": {"url": "http://mock/ok"}, **settings})
+        with _answered(global_context=ChainMap({"token": self.TOKEN})) as carrier, pytest.raises(pytest.fail.Exception) as failed:
+            carrier.execute_stage(stage, {})
+        self._check(failed.value.msg or "", declared, kind, errors)
+
+    @pytest.mark.parametrize(
+        ("ssl_config", "declared", "kind", "errors"),
+        [
+            pytest.param(
+                {"cert": "{{ ['c.pem', 'k.pem', token] }}"},
+                """'ssl.cert' was declared as "{{ ['c.pem', 'k.pem', token] }}\"""",
+                "list",
+                "3 validation errors for SSLConfig",
+                id="cert",
+            ),
+            pytest.param({"verify": "{{ {token: 1} }}"}, "'ssl.verify' was declared as '{{ {token: 1} }}'", "dict", "3 validation errors for SSLConfig", id="verify"),
+        ],
+    )
+    def test_of_the_scenario_s_ssl(self, ssl_config, declared, kind, errors):
+        cls = _make_carrier_subclass(scenario=Scenario.model_validate({"substitutions": [{"vars": {"token": self.TOKEN}}], "ssl": ssl_config}), _initialized=False)
+        with pytest.raises(StageExecutionError) as excinfo:
+            cls._ensure_initialized()
+        prefix = "Failed to initialize scenario: "
+        assert str(excinfo.value).startswith(prefix)
+        self._check(str(excinfo.value).removeprefix(prefix), declared, kind, errors)
 
 
 class TestScenarioAuthReadingFixtures:
@@ -810,7 +928,7 @@ class TestVerifyRenderedValueByValue:
             "  1. Status code doesn't match: expected 201, got 200",
             "  2. JMESPath 'id' doesn't match: expected 2, got 1",
             "  3. Key error in expression '{{ response.headers['x-missing'] == 'a' }}': Key 'x-missing' does not exist in expression 'response.headers['x-missing'] == 'a''",
-            "  4. Expression 1 failed: evaluated to False",
+            "  4. Expression 1 failed: '{{ 1 == 2 }}' evaluated to False",
             "  5. Body doesn't contain 'nope'",
         ]
 
@@ -821,7 +939,8 @@ class TestVerifyRenderedValueByValue:
             # sits is where the step has it.
             pytest.param(
                 {"body": {"contains": ["a", "{{ gone }}"]}},
-                "1 validation error for Verify\nbody.contains.1\n  Input should be a valid string [type=string_type, input_value=None, input_type=NoneType]",
+                "'verify.body.contains[1]' was declared as '{{ gone }}' but rendered to a value that is not valid there (None):\n"
+                "1 validation error for Verify\nbody.contains.1\n  Input should be a valid string [type=string_type]",
                 id="body-operand",
             ),
             pytest.param(
@@ -935,7 +1054,11 @@ class TestVerifyRenderedValueByValue:
         assert len(calls) == 6
         assert lines[4] == "  4. Body doesn't contain 'xxxx'"
         assert lines[5].startswith("  5. IndexError in expression ")
-        assert lines[6:8] == ["  6. 1 validation error for Verify", "     body.contains.2"]
+        assert lines[6:9] == [
+            "  6. 'verify.body.contains[2]' was declared as '{{ gone(count()) }}' but rendered to a value that is not valid there (None):",
+            "     1 validation error for Verify",
+            "     body.contains.2",
+        ]
 
     def test_step_that_renders_valid_is_validated_once(self, monkeypatch):
         """Whole, as when the step rendered whole: validating each value on its
@@ -951,7 +1074,11 @@ class TestVerifyRenderedValueByValue:
         index in the message, when many did: its index is put there instead."""
         validated = self._spy_validation(monkeypatch)
         lines = str(self._failure({"expressions": ["{{ true }}"] * 3, "body": {"contains": ["{{ 'id' }}", "{{ 'tags' }}", "{{ gone }}"]}}, {"gone": None})).split("\n")
-        assert lines[:2] == ["1 validation error for Verify", "body.contains.2"]
+        assert lines[:3] == [
+            "'verify.body.contains[2]' was declared as '{{ gone }}' but rendered to a value that is not valid there (None):",
+            "1 validation error for Verify",
+            "body.contains.2",
+        ]
         assert validated == [
             {"expressions": [True] * 3, "body": {"contains": ["id", "tags", None]}},
             *[{"expressions": [True]}] * 3,
@@ -962,9 +1089,9 @@ class TestVerifyRenderedValueByValue:
 
     def test_failing_list_items_each_keep_their_index(self):
         """As their list whole gave it: pydantic's report, each error of its
-        type, message and input (its link left out here: it names pydantic's
-        version), and the guard's refusal, at the index each item has in the
-        step."""
+        type and message (its link left out here: it names pydantic's
+        version), the template each is of, and the guard's refusal, at the
+        index each item has in the step."""
         verify = {
             "user_functions": ["{{ gone }}", "tests.unit.response_steps_test_helpers:returns_true", {"name": "{{ gone }}"}],
             "body": {"matches": ["{{ paren }}", "a", "{{ gone }}"]},
@@ -974,13 +1101,117 @@ class TestVerifyRenderedValueByValue:
             "4 verification checks failed:",
             "  1. 'verify.user_functions[0]' was declared as '{{ gone }}' but rendered to None",
             "  2. 'verify.user_functions[2].name' was declared as '{{ gone }}' but rendered to None",
-            "  3. 1 validation error for Verify",
+            "  3. 'verify.body.matches[0]' was declared as '{{ paren }}' but rendered to a value that is not valid there (str):",
+            "     1 validation error for Verify",
             "     body.matches.0",
-            "       Value error, Invalid regular expression [type=value_error, input_value='(', input_type=str]",
-            "  4. 1 validation error for Verify",
+            "       Value error, Invalid regular expression [type=value_error]",
+            "  4. 'verify.body.matches[2]' was declared as '{{ gone }}' but rendered to a value that is not valid there (None):",
+            "     1 validation error for Verify",
             "     body.matches.2",
-            "       Input should be a valid string [type=string_type, input_value=None, input_type=NoneType]",
+            "       Input should be a valid string [type=string_type]",
         ]
+
+    @pytest.mark.parametrize(
+        ("verify", "declared", "kind", "errors"),
+        [
+            # Two errors: a header takes a string, or a matcher.
+            pytest.param(
+                {"headers": {"content-type": {"matches": "({{ token }}"}}},
+                """'verify.headers.content-type.matches' was declared as '({{ token }}'""",
+                "str",
+                "2 validation errors for Verify",
+                id="header-matcher",
+            ),
+            pytest.param(
+                {"headers": {"content-type": "{{ {'matches': '(' + token} }}"}},
+                """'verify.headers.content-type' was declared as "{{ {'matches': '(' + token} }}\"""",
+                "dict",
+                "2 validation errors for Verify",
+                id="header-matcher-rendered-whole",
+            ),
+            pytest.param(
+                {"jmespath": {"id": {"matches": "({{ token }}"}}},
+                """'verify.jmespath.id.matches' was declared as '({{ token }}'""",
+                "str",
+                "1 validation error for Verify",
+                id="jmespath-matcher",
+            ),
+            # A list item, validated alone: named by its index in the step.
+            pytest.param(
+                {"body": {"matches": ["id", "{{ pattern }}"]}},
+                """'verify.body.matches[1]' was declared as '{{ pattern }}'""",
+                "str",
+                "1 validation error for Verify",
+                id="body-pattern",
+            ),
+            # Each refused by a validator whose own message quotes it.
+            pytest.param({"status": "{{ token }}"}, """'verify.status' was declared as '{{ token }}'""", "str", "5 validation errors for Verify", id="status"),
+            pytest.param(
+                {"jmespath": {"id": {"gt": "{{ token }}"}}}, """'verify.jmespath.id.gt' was declared as '{{ token }}'""", "str", "3 validation errors for Verify", id="number"
+            ),
+            pytest.param(
+                {"user_functions": ["{{ token }}"]}, """'verify.user_functions[0]' was declared as '{{ token }}'""", "str", "2 validation errors for Verify", id="function-name"
+            ),
+            pytest.param(
+                {"user_functions": ["{{ token[:6] }}"]},
+                """'verify.user_functions[0]' was declared as '{{ token[:6] }}'""",
+                "str",
+                "2 validation errors for Verify",
+                id="function-name-without-a-module",
+            ),
+            pytest.param(
+                {"body": {"schema": "https://127.0.0.1/s.json?access_token={{ token }}"}},
+                """'verify.body.schema' was declared as 'https://127.0.0.1/s.json?access_token={{ token }}'""",
+                "str",
+                "2 validation errors for Verify",
+                id="schema-reference",
+            ),
+            pytest.param(
+                {"body": {"schema": "user.json#{{ token }}"}},
+                """'verify.body.schema' was declared as 'user.json#{{ token }}'""",
+                "str",
+                "2 validation errors for Verify",
+                id="schema-pointer",
+            ),
+            pytest.param(
+                {"body": {"schema": "{{ {'type': token} }}"}},
+                """'verify.body.schema' was declared as "{{ {'type': token} }}\"""",
+                "dict",
+                "2 validation errors for Verify",
+                id="inline-schema",
+            ),
+            pytest.param(
+                {"headers": {"content-type": "{{ {token: 1} }}"}},
+                """'verify.headers.content-type' was declared as '{{ {token: 1} }}'""",
+                "dict",
+                "2 validation errors for Verify",
+                id="key-of-a-header-matcher-rendered-whole",
+            ),
+        ],
+    )
+    def test_a_value_that_does_not_validate_is_not_shown(self, verify, declared, kind, errors):
+        """A template of a verify step renders what the chain saved, a token
+        as readily as a count, and a value that does not validate was printed
+        as pydantic's input beside a report that hides it in the response:
+        the failure names the template and the type of what it rendered.
+        Nor is it in a validator's own message, whose place a sentence takes
+        where it can quote the value, or in the report's location, which held
+        the keys of an object a template rendered."""
+        message = str(self._failure(verify, {"token": "CANARY-9f8e7d", "pattern": "(CANARY-9f8e7d"}))
+        assert message.split("\n")[:2] == [f"{declared} but rendered to a value that is not valid there ({kind}):", errors]
+        assert [word for word in ("CANARY", "input_value", "input_type") if word in message] == []
+
+    def test_each_template_has_its_line_where_one_rendered_to_none(self):
+        """Two operands of one header's matcher, one rendered to None and one
+        to no regular expression: the line of the second was missing, over a
+        report that says only where the value is."""
+        message = str(self._failure({"headers": {"content-type": {"contains": "{{ gone }}", "matches": "({{ token }}"}}}, {"gone": None, "token": "CANARY-9f8e7d"}))
+        assert message.split("\n")[:3] == [
+            "'verify.headers.content-type.contains' was declared as '{{ gone }}' but rendered to None",
+            "'verify.headers.content-type.matches' was declared as '({{ token }}' but rendered to a value that is not valid there (str):",
+            "2 validation errors for Verify",
+        ]
+        assert "CANARY" not in message
 
     @staticmethod
     def _spy_validation(monkeypatch) -> list:
@@ -1085,23 +1316,28 @@ class TestVerifyStatusRendered:
         assert str(excinfo.value) == f"Status code doesn't match: {message}"
 
     @pytest.mark.parametrize(
-        ("status", "value"),
+        ("status", "value", "rendered"),
         [
             # A list entry is a value in the list, as an exact header string is
             # one in the `headers` map: its None fails re-validation, which is
             # pydantic's to report. Dropping it would have passed the 304.
-            pytest.param(["{{ s }}", 304], None, id="entry-none"),
-            pytest.param("{{ s }}", [None, 304], id="list-with-none"),
+            pytest.param(["{{ s }}", 304], None, "'verify.status[0]' was declared as '{{ s }}' but rendered to a value that is not valid there (None):", id="entry-none"),
+            pytest.param("{{ s }}", [None, 304], "'verify.status' was declared as '{{ s }}' but rendered to a value that is not valid there (list):", id="list-with-none"),
             # Would match nothing, or anything.
-            pytest.param("{{ s }}", [], id="empty-list"),
-            pytest.param("{{ s }}", "6xx", id="not-a-class"),
+            pytest.param("{{ s }}", [], "'verify.status' was declared as '{{ s }}' but rendered to a value that is not valid there (list):", id="empty-list"),
+            pytest.param("{{ s }}", "6xx", "'verify.status' was declared as '{{ s }}' but rendered to a value that is not valid there (str):", id="not-a-class"),
         ],
     )
-    def test_invalid_rendered_value_fails_the_stage(self, status, value):
+    def test_invalid_rendered_value_fails_the_stage(self, status, value, rendered):
+        """Under the template it was declared as, and the type of what that
+        rendered: the report is without its input."""
         with pytest.raises(StageExecutionError) as excinfo:
             self._run(status, ChainMap({"s": value}), 304)
         assert isinstance(excinfo.value.__cause__, ValidationError)
-        assert re.match(r"\d+ validation errors? for Verify\nstatus", str(excinfo.value))
+        first, report = str(excinfo.value).split("\n", 1)
+        assert first == rendered
+        assert re.match(r"\d+ validation errors? for Verify\nstatus", report)
+        assert "input_value" not in report
         assert excinfo.value.response is not None
 
 
@@ -1197,7 +1433,7 @@ class TestVerifyJmespathRendered:
         self._run([{"verify": {"jmespath": {actual: "{{ expected }}"}}}], context, body)
         with pytest.raises(VerificationError) as excinfo:
             self._run([{"verify": {"jmespath": {"code": "{{ expected }}"}}}], context, {"code": {"type": "array"}})
-        assert str(excinfo.value) == f"JMESPath 'code' doesn't match: expected {json.dumps(rendered)}, got " + '{"type": "array"}'
+        assert str(excinfo.value).startswith(f"JMESPath 'code' doesn't match: expected {json.dumps(rendered)}, got " + '{"type": "array"}; first difference at ')
 
     def test_rendered_object_in_an_array_is_compared(self):
         response = [{"verify": {"jmespath": {"items": ["{{ first }}", 2]}}}]
@@ -1207,7 +1443,7 @@ class TestVerifyJmespathRendered:
 @pytest.mark.parametrize(
     ("error", "message"),
     [
-        (httpx.ReadTimeout("slow"), "HTTP request timed out: slow"),
+        (httpx.ReadTimeout("slow"), r"HTTP request timed out waiting for the response \(timeout 3 s\): slow"),
         (httpx.ConnectError("refused"), "HTTP connection error: refused"),
         (httpx.RemoteProtocolError("garbled"), "HTTP request failed: garbled"),
         # User auth flows run inside request() and may raise anything.
@@ -1223,8 +1459,72 @@ def test_transport_errors_become_request_errors(error, message):
     def handler(request: httpx.Request) -> httpx.Response:
         raise error
 
-    with _answered(handler) as cls, pytest.raises(RequestError, match=f"^{message}$"):
+    # The timeout is the test's own: httpx's default is httpx's to change.
+    with _answered(handler, client_kwargs={"timeout": 3}) as cls, pytest.raises(RequestError, match=f"^{message}$"):
         cls._execute_http_request({"method": "GET", "url": "http://t/"})
+
+
+_POOL_IN_USE = "every connection the scenario's client.max_connections allows stayed in use"
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (httpx.ConnectTimeout("handshake"), "HTTP request timed out connecting (timeout 0.4 s): handshake"),
+        (httpx.WriteTimeout("stalled"), "HTTP request timed out sending the request (timeout 0.4 s): stalled"),
+        (httpx.ReadTimeout("slow"), "HTTP request timed out waiting for the response (timeout 0.4 s): slow"),
+        # The scenario's own limit, not a slow server, and httpx gives it no
+        # text: the message ended at the colon.
+        (httpx.PoolTimeout(""), f"HTTP request timed out waiting for a free connection (timeout 0.4 s): {_POOL_IN_USE}"),
+        # None of httpx's four waits: as it was.
+        (httpx.TimeoutException("late"), "HTTP request timed out: late"),
+    ],
+    ids=["connect", "write", "read", "pool", "other"],
+)
+def test_timeout_says_which_wait_expired(error, message):
+    """``timeout`` bounds each wait on its own, and httpx says which one
+    expired by the exception's class alone: "timed out: timed out" told a
+    server that cannot be reached from one that is slow to answer by nothing.
+    The seconds are the request's, which httpx files under each wait."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise error
+
+    with _answered(handler, client_kwargs={"timeout": 0.4}) as cls, pytest.raises(RequestError, match=f"^{re.escape(message)}$") as excinfo:
+        cls._execute_http_request({"method": "GET", "url": "http://t/"})
+    assert excinfo.value.retryable
+
+
+@pytest.mark.parametrize(
+    ("timeout", "written"),
+    [
+        pytest.param(30, "30", id="whole"),
+        # What the models make of a whole number.
+        pytest.param(30.0, "30", id="whole-float"),
+        pytest.param(0.25, "0.25", id="fraction"),
+        # Six digits were all ``:g`` wrote: 1e+06, and 100000.
+        pytest.param(1000000.0, "1000000", id="a-million"),
+        pytest.param(100000.5, "100000.5", id="seven-digits"),
+    ],
+)
+def test_timeout_seconds_are_written_as_the_scenario_writes_them(timeout, written):
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow")
+
+    with _answered(handler, client_kwargs={"timeout": timeout}) as cls, pytest.raises(RequestError) as excinfo:
+        cls._execute_http_request({"method": "GET", "url": "http://t/"})
+    assert str(excinfo.value) == f"HTTP request timed out waiting for the response (timeout {written} s): slow"
+
+
+def test_timeout_without_a_request_names_the_wait_alone():
+    """httpx attaches the request to what the transport raises; a timeout an
+    auth flow raises has none, so no seconds to quote."""
+
+    def auth(request: httpx.Request) -> httpx.Request:
+        raise httpx.ReadTimeout("token endpoint")
+
+    with _answered() as cls, pytest.raises(RequestError, match="^HTTP request timed out waiting for the response: token endpoint$"):
+        cls._execute_http_request({"method": "GET", "url": "http://t/", "auth": auth})
 
 
 def test_auth_flow_calling_pytest_exit_stops_the_run():
@@ -1429,6 +1729,25 @@ class TestParallelIterationCap:
         assert "exceeds maximum" not in str(excinfo.value)
 
 
+class TestRenderedSaveValueIsNotShown:
+    """What a save step's template rendered that does not validate fails the
+    stage without being shown: the failure `render_save` words
+    (test_rendering.py) is the stage's as it is, and no attempt retries it."""
+
+    def test_the_stage_fails_by_the_template_as_declared(self):
+        stage = Stage.model_validate({"name": "s", "request": {"url": "http://mock/ok"}, "response": [{"save": {"jmespath": {"x": "items[?k=={{ token }}]"}}}]})
+        with _answered(lambda request: httpx.Response(200, json={"items": []})) as carrier, pytest.raises(StageExecutionError) as excinfo:
+            carrier._execute_single_iteration(stage, ChainMap({"token": "CANARY-9f8e7d"}), {})
+        assert (type(excinfo.value), excinfo.value.retryable) == (SaveError, False)
+        assert str(excinfo.value).split("\n")[:4] == [
+            "'save.jmespath.x' was declared as 'items[?k=={{ token }}]' but rendered to a value that is not valid there (str):",
+            "1 validation error for JMESPathSave",
+            "jmespath.x.function-after[validate_jmespath_expression(), str]",
+            "  Value error, Invalid JMESPath expression [type=value_error]",
+        ]
+        assert "CANARY" not in str(excinfo.value)
+
+
 class TestCollectSaves:
     """What a parallel stage commits: its iterations' saves in iteration order,
     merged (the highest index wins a name) or, with ``collect_saves``, each
@@ -1565,18 +1884,23 @@ class TestCollectSaves:
         cls = self._run({"foreach": [{"individual": {"n": [0, 1]}}], "collect_saves": "{{ keep_all }}"}, carrier=carrier)
         assert cls.global_context["ids"] == ids
 
+    _NOT_A_BOOL = (
+        r"^'parallel\.collect_saves' was declared as '\{{\{{ flag \}}\}}' but rendered to a value that is not valid there \({}\):\n"
+        r"\d+ validation errors for ParallelRepeatConfig\ncollect_saves\.literal\[True,False\]\n  Input should be True or False"
+    )
+
     @pytest.mark.parametrize(
         ("value", "message"),
         [
             # Truthy as text: read as it is, it would collect.
-            pytest.param("{{ x }}", r"^parallel\.collect_saves must resolve to true or false, got '\{\{ x \}\}'$", id="template-text"),
+            pytest.param("{{ x }}", r"^parallel\.collect_saves must resolve to true or false, got str$", id="template-text"),
             # Invalid for the field, as any value but a bool is: refused
             # with the template named, not pydantic's literal error.
             pytest.param(None, r"^'parallel\.collect_saves' was declared as '\{\{ flag \}\}' but rendered to None$", id="none"),
             # Text is no bool, even the text of one.
-            pytest.param("true", r"(?s)^\d+ validation errors for ParallelRepeatConfig\ncollect_saves\.literal\[True,False\]\n  Input should be True or False", id="text"),
+            pytest.param("true", _NOT_A_BOOL.format("str"), id="text"),
             # Only 1 and 0 of the numbers count as a bool.
-            pytest.param(2, r"(?s)^\d+ validation errors for ParallelRepeatConfig\ncollect_saves\.literal\[True,False\]\n  Input should be True or False", id="other-number"),
+            pytest.param(2, _NOT_A_BOOL.format("int"), id="other-number"),
         ],
     )
     def test_unusable_value_fails_before_any_request(self, value, message):
@@ -1999,11 +2323,11 @@ class TestParallelStats:
                 r"^'parallel\.thresholds\.max_p95_ms' was declared as '\{\{ limit \}\}' but rendered to None, which would silently disable it$",
                 id="none",
             ),
-            pytest.param({"max_p95_ms": "{{ limit }}"}, "{{ x }}", r"^parallel\.thresholds\.max_p95_ms must be a positive number, got '\{\{ x \}\}'$", id="template-text"),
+            pytest.param({"max_p95_ms": "{{ limit }}"}, "{{ x }}", r"^parallel\.thresholds\.max_p95_ms must be a positive number, got str$", id="template-text"),
             pytest.param(
                 {"min_success_ratio": "{{ limit }}"},
                 "{{ x }}",
-                r"^parallel\.thresholds\.min_success_ratio must be a number from 0 to 1, got '\{\{ x \}\}'$",
+                r"^parallel\.thresholds\.min_success_ratio must be a number from 0 to 1, got str$",
                 id="ratio-template-text",
             ),
             pytest.param(
@@ -2256,7 +2580,12 @@ class TestRetry:
                 id="verify-value-among-check-failures",
             ),
             pytest.param({"response": [{"verify": {"status": "{{ gone }}"}}]}, 1, r"^'verify\.status' was declared as", id="verify-rendered-to-none"),
-            pytest.param({"response": [{"save": {"jmespath": {"x": "{{ gone }}"}}}]}, 1, r"^2 validation errors for JMESPathSave\njmespath\.x", id="save-rendered-invalid"),
+            pytest.param(
+                {"response": [{"save": {"jmespath": {"x": "{{ gone }}"}}}]},
+                1,
+                r"^'save\.jmespath\.x' was declared as '{{ gone }}' but rendered to a value that is not valid there \(None\):\n2 validation errors for JMESPathSave\njmespath\.x",
+                id="save-rendered-invalid",
+            ),
             pytest.param(
                 {"response": [{"save": {"regex": {"x": {"pattern": "(a)", "group": "{{ gone }}"}}}}]}, 1, r"^'save\.regex\.x\.group' was declared as", id="save-rendered-to-none"
             ),
@@ -2608,12 +2937,10 @@ class TestRetry:
         ("retry", "message"),
         [
             # Template text, which the template branch takes as it is.
-            pytest.param({"attempts": "{{ value }}"}, r"^retry\.attempts must be a positive number, got '\{\{ x \}\}'$", id="attempts-template-text"),
-            pytest.param({"attempts": 2, "delay": "{{ value }}"}, r"^retry\.delay must be a number of seconds, 0 or more, got '\{\{ x \}\}'$", id="delay-template-text"),
-            pytest.param({"attempts": 2, "backoff": "{{ value }}"}, r"^retry\.backoff must be a number, 1 or more, got '\{\{ x \}\}'$", id="backoff-template-text"),
-            pytest.param(
-                {"attempts": 2, "max_delay": "{{ value }}"}, r"^retry\.max_delay must be a number of seconds, 0 or more, got '\{\{ x \}\}'$", id="max-delay-template-text"
-            ),
+            pytest.param({"attempts": "{{ value }}"}, r"^retry\.attempts must be a positive number, got str$", id="attempts-template-text"),
+            pytest.param({"attempts": 2, "delay": "{{ value }}"}, r"^retry\.delay must be a number of seconds, 0 or more, got str$", id="delay-template-text"),
+            pytest.param({"attempts": 2, "backoff": "{{ value }}"}, r"^retry\.backoff must be a number, 1 or more, got str$", id="backoff-template-text"),
+            pytest.param({"attempts": 2, "max_delay": "{{ value }}"}, r"^retry\.max_delay must be a number of seconds, 0 or more, got str$", id="max-delay-template-text"),
         ],
     )
     def test_unusable_setting_fails_before_any_request(self, retry, message):
@@ -3558,6 +3885,124 @@ class TestFailedExchangeShownFlag:
         assert cls.last_request is failed_req
 
 
+class TestParallelStageKeepsOneExchange:
+    """Without HAR output a parallel stage keeps the one exchange its report
+    shows, whatever the number of its iterations: each drops its response as
+    it ends. Kept until the stage ended, they were a body per iteration in
+    memory at once. What the report shows is as it was: the exchange of the
+    passed iteration of the highest index, whichever ended last."""
+
+    @staticmethod
+    def _run(
+        parallel: dict, respond: Callable[[httpx.Request], httpx.Response], carrier: type[Carrier] | None = None, fixtures: dict | None = None, **stage_fields
+    ) -> type[Carrier]:
+        """Run a stage fetching ``/item/{{ n }}`` in parallel from ``respond``,
+        on ``carrier`` (a fresh one by default); the stage verifies a 200."""
+        fields = {"name": "s", "parallel": parallel, "request": {"url": "http://mock/item/{{ n }}"}, "response": [{"verify": {"status": 200}}], **stage_fields}
+        with _answered(respond, carrier=carrier) as carrier:
+            carrier.execute_stage(Stage.model_validate(fields), fixtures or {})
+        return carrier
+
+    @staticmethod
+    def _foreach(count: int, **settings) -> dict:
+        return {"foreach": [{"individual": {"n": list(range(count))}}], **settings}
+
+    @staticmethod
+    def _item(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"path": request.url.path})
+
+    def test_one_response_is_held_while_the_iterations_run(self):
+        """One worker, so the iterations run in order: as the last of 50 is
+        answered, the 49 before it have ended, and one of their responses is
+        still alive, the one the report would show. Then the stage's is the
+        last iteration's, the only one left."""
+        responses: list[weakref.ref[httpx.Response]] = []
+        alive: list[int] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/item/49":
+                # Collected first: a response and its stream refer to each other.
+                gc.collect()
+                alive.append(sum(response() is not None for response in responses))
+            response = self._item(request)
+            responses.append(weakref.ref(response))
+            return response
+
+        cls = self._run(self._foreach(50, max_concurrency=1), respond)
+        assert alive == [1]
+        gc.collect()
+        assert [response() for response in responses if response() is not None] == [cls.last_response]
+        assert [(request, response) for request, response, _started in cls.last_exchanges] == [(cls.last_request, cls.last_response)]
+        assert cls.last_response.json() == {"path": "/item/49"}
+
+    def test_the_report_shows_the_highest_iteration_whichever_ends_last(self):
+        """Iteration 0 is answered only once iteration 1 has ended, so it is
+        the last to end: the exchange kept is iteration 1's all the same."""
+        ended = threading.Event()
+
+        def run_iteration(cls, *args, idx: int, **kwargs):
+            result = Carrier._run_iteration.__func__(cls, *args, idx=idx, **kwargs)
+            if idx == 1:
+                ended.set()
+            return result
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/item/0":
+                assert ended.wait(timeout=5)
+            return self._item(request)
+
+        cls = self._run(self._foreach(2, max_concurrency=2), respond, carrier=_make_carrier_subclass(_run_iteration=classmethod(run_iteration)))
+        assert cls.last_request.url.path == "/item/1"
+        assert cls.last_response.json() == {"path": "/item/1"}
+        assert [(request, response) for request, response, _started in cls.last_exchanges] == [(cls.last_request, cls.last_response)]
+        assert not cls.last_shown_exchange_is_failed
+
+    def test_the_report_numbers_the_attempt_shown(self, monkeypatch):
+        """Iteration n passes at its attempt n + 1: the report shows iteration
+        1's second attempt, and says which it is."""
+        monkeypatch.setattr(carrier_module, "_wait_to_retry", lambda seconds, cancel: True)
+        attempts: dict[str, int] = {}
+        lock = threading.Lock()
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            with lock:
+                attempts[path] = attempts.get(path, 0) + 1
+                attempt = attempts[path]
+            return httpx.Response(200 if attempt > int(path.rsplit("/", 1)[-1]) else 503, json={"path": path, "attempt": attempt})
+
+        cls = self._run(self._foreach(2), respond, retry={"attempts": 3})
+        assert (cls.last_response.json(), cls.last_shown_attempt) == ({"path": "/item/1", "attempt": 2}, (2, 3))
+
+    def test_a_failure_that_sent_nothing_shows_the_last_passed_iteration(self):
+        """Iteration n fetches ``/item/<10 // (2 - n)>``: iteration 2's URL
+        does not render, so the stage fails with nothing of its own to show,
+        and the report has iteration 1's ``/item/10``, not as the one that failed."""
+        cls = _make_carrier_subclass()
+        with pytest.raises(pytest.fail.Exception, match=r"^Parallel execution failed at iteration 2: ZeroDivisionError in expression "):
+            self._run(self._foreach(3, max_concurrency=1), self._item, carrier=cls, request={"url": "http://mock/item/{{ 10 // (2 - n) }}"})
+        assert cls.last_request.url.path == "/item/10"
+        assert [request.url.path for request, _response, _started in cls.last_exchanges] == ["/item/10"]
+        assert not cls.last_shown_exchange_is_failed
+
+    def test_an_iteration_its_exit_failed_still_shows_its_exchange(self):
+        """Iteration 1's request was answered before its context manager
+        raised on exit: the failure carries that exchange for the report."""
+
+        @contextmanager
+        def rollback(n):
+            yield n
+            if n == 1:
+                raise RuntimeError("rollback failed")
+
+        cls = _make_carrier_subclass()
+        with pytest.raises(pytest.fail.Exception, match=r"^Parallel execution failed at iteration 1: Exiting the context manager from fixture 'rollback' failed: "):
+            self._run(self._foreach(3, max_concurrency=1), self._item, carrier=cls, request={"url": "http://mock/item/{{ rollback(n) }}"}, fixtures={"rollback": rollback})
+        assert cls.last_request.url.path == "/item/1"
+        assert cls.last_response.json() == {"path": "/item/1"}
+        assert cls.last_shown_exchange_is_failed
+
+
 class TestScenarioRerunReset:
     """teardown_class must return the class to fresh_scenario_state and the
     pristine base context, so a rerun plugin's second pass actually re-executes
@@ -3747,6 +4192,236 @@ class TestScenarioRerunReset:
 NEVER_SAVED = {"name": "create", "skip_if": True, "request": {"url": "http://t.test/"}, "response": [{"save": {"user_functions": ["savers:create"]}}]}
 
 
+class TestStageAFailureStops:
+    """A stage that an earlier one's failure stops, skipped as in a full run."""
+
+    @pytest.mark.parametrize("added", [False, True], ids=["in-the-run", "added-to-the-run"])
+    def test_its_skip_names_the_stage_that_failed(self, added):
+        """A report lists the skips apart from the failures, and a run may
+        hold several aborted scenarios. That the stage which failed was added
+        for a picked one is said to the picked one alone, which fails."""
+        scenario = Scenario.model_validate({"stages": [{"name": name, "request": {"url": "http://t.test/"}} for name in ("create", "read")]})
+        carrier = _make_carrier_subclass(scenario=scenario, entry=StageEntry(added=added))
+        carrier.abort(0)
+        with pytest.raises(pytest.skip.Exception) as skipped:
+            carrier.execute_stage(scenario.stages[1], {})
+        assert skipped.value.msg == "Flow aborted: the earlier stage 'create' failed"
+
+    def test_a_later_instance_of_the_stage_that_failed_says_so(self):
+        """A parametrized stage's other instances are stopped by their own
+        stage: no earlier one failed."""
+        scenario = Scenario.model_validate({"stages": [{"name": name, "request": {"url": "http://t.test/"}} for name in ("create", "read")]})
+        carrier = _make_carrier_subclass(scenario=scenario)
+        carrier.abort(0)
+        with pytest.raises(pytest.skip.Exception) as skipped:
+            carrier.execute_stage(scenario.stages[0], {})
+        assert skipped.value.msg == "Flow aborted: an earlier instance of stage 'create' failed"
+
+
+class TestNullSaveTraced:
+    """A stage that fails over a saved value which is null inside text says
+    where the null came from: the stage that saved it, and the save.jmespath
+    expression that found nothing. The stage to fix is that one, and the
+    message alone names neither."""
+
+    NULL = (
+        "Null value in expression '{{ user_id }}': it rendered to None inside text, which would write the word None there; "
+        "where it may be null, say what to write instead, as in {{ value or '' }}"
+    )
+    TRACED = "\nuser_id is null: stage 'find' saved it from save.jmespath 'ident', which matched nothing, or a null"
+    # The body has no ``ident``.
+    FIND: dict[str, Any] = {"name": "find", "request": {"url": "http://t.test/user"}, "response": [{"save": {"jmespath": {"user_id": "ident"}}}]}
+    READ: dict[str, Any] = {"name": "read", "request": {"url": "http://t.test/user/{{ user_id }}"}}
+
+    @staticmethod
+    def _failure(*stages: dict[str, Any], fixtures: dict[str, Any] | None = None) -> str:
+        """What the last of ``stages`` fails with, given ``fixtures``, once
+        the others have run, on a server answering ``{"id": 7}``."""
+        scenario = Scenario.model_validate({"stages": list(stages)})
+        *earlier, last = scenario.stages
+        with _answered(lambda request: httpx.Response(200, json={"id": 7}), scenario=scenario) as carrier:
+            for stage in earlier:
+                carrier.execute_stage(stage, {})
+            with pytest.raises(pytest.fail.Exception) as failed:
+                carrier.execute_stage(last, fixtures or {})
+        return failed.value.msg or ""
+
+    @pytest.mark.parametrize(
+        ("reads", "prefix"),
+        [
+            pytest.param({}, "", id="url"),
+            pytest.param({"request": {"url": "http://t.test/", "headers": {"Authorization": "Bearer {{ user_id }}"}}}, "", id="header"),
+            pytest.param({"parallel": {"repeat": 1}}, "Parallel execution failed at iteration 0: ", id="parallel-iteration"),
+            pytest.param({"request": {"url": "http://t.test/"}, "parallel": {"foreach": [{"individual": {"n": ["id-{{ user_id }}"]}}]}}, "", id="foreach-values"),
+            pytest.param({"request": {"url": "http://t.test/"}, "response": [{"verify": {"body": {"contains": ["id-{{ user_id }}"]}}}]}, "", id="verify-step"),
+            pytest.param({"request": {"url": "http://t.test/"}, "response": [{"save": {"jmespath": {"name": "users[{{ user_id }}].name"}}}]}, "", id="save-step"),
+        ],
+    )
+    def test_the_failure_names_the_stage_and_its_expression(self, reads, prefix):
+        assert self._failure(self.FIND, self.READ | reads) == prefix + self.NULL + self.TRACED
+
+    @pytest.mark.parametrize(
+        ("fields", "fixtures", "prefix"),
+        [
+            pytest.param({}, {"user_id": None}, "", id="fixture-or-parameter"),
+            pytest.param({"substitutions": [{"vars": {"user_id": None}}]}, {}, "", id="stage-substitution"),
+            pytest.param({"parallel": {"foreach": [{"individual": {"user_id": [None]}}]}}, {}, "Parallel execution failed at iteration 0: ", id="foreach-parameter"),
+        ],
+    )
+    def test_a_null_of_the_stage_s_own_is_not_the_save_s(self, fields, fixtures, prefix):
+        """Each is layered over the saves: the name read is not the one saved."""
+        assert self._failure(self.FIND, self.READ | fields, fixtures=fixtures) == prefix + self.NULL
+
+    def test_a_connection_s_params_are_traced_too(self):
+        """They render as a stage opens the connection, against the saves."""
+        carrier, scenario = TestConnectionStages._carrier([self.FIND, {"name": "open", "connection": {"name": "dev", "open": True}}], params={"peer": "id-{{ user_id }}"})
+        assert carrier.client is not None
+        carrier.client.close()
+        carrier.client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"id": 7})))
+        assert TestConnectionStages._run(carrier, scenario) == ["passed", "failed: Stage 'open': connection 'dev' params did not render: " + self.NULL + self.TRACED]
+
+    SAVED_ANOTHER_WAY: dict[str, Any] = {
+        "name": "cleared",
+        "request": {"url": "http://t.test/user", "auth": False},
+        "response": [{"save": {"substitutions": [{"vars": {"user_id": None}}]}}],
+    }
+
+    @pytest.mark.parametrize(
+        ("between", "fixtures", "traced"),
+        [
+            pytest.param([], [], TRACED, id="the-save"),
+            # Neither is the null `find` saved: a later stage's, and a fixture's, which the auth reads before a save.
+            pytest.param([SAVED_ANOTHER_WAY], [], "", id="saved-another-way-since"),
+            pytest.param([], ["user_id"], "", id="a-fixture-of-the-name"),
+        ],
+    )
+    def test_the_scenario_s_auth_is_traced_too(self, monkeypatch, between, fixtures, traced):
+        """It is built by the first stage that sends it, from a copy of the
+        saves it reads (`scoping.shared_context`), and the stages after it
+        fail with the login that one could not build: each says where the
+        null came from."""
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"id": 7}))
+        monkeypatch.setattr("pytest_httpchain.carrier.build_client_kwargs", lambda *args, **kwargs: {"transport": transport})
+        find = self.FIND | {"request": {"url": "http://t.test/user", "auth": False}}
+        sending = [{"name": "read", "request": {"url": "http://t.test/"}}, {"name": "logout", "always_run": True, "request": {"url": "http://t.test/"}}]
+        scenario = Scenario.model_validate({"fixtures": fixtures, "auth": {"bearer": "id-{{ user_id }}"}, "stages": [find, *between, *sending]})
+        carrier = create_test_class(scenario, "Traced")
+        try:
+            outcomes = TestScenarioAuthReadingFixtures._run(carrier, **dict.fromkeys(fixtures))
+        finally:
+            carrier.teardown_class()
+        assert outcomes == {stage.name: None for stage in scenario.stages[:-2]} | {
+            name: f"Stage '{name}': the scenario's auth could not be built: " + self.NULL + traced for name in ("read", "logout")
+        }
+
+    def test_the_last_stage_to_save_the_name_is_the_one_named(self):
+        again = {"name": "again", "request": {"url": "http://t.test/user"}, "response": [{"save": {"jmespath": {"user_id": "data.ident"}}}]}
+        traced = "\nuser_id is null: stage 'again' saved it from save.jmespath 'data.ident', which matched nothing, or a null"
+        assert self._failure(self.FIND, again, self.READ) == self.NULL + traced
+
+    def test_a_null_saved_another_way_since_is_not_traced(self):
+        cleared = {"name": "cleared", "request": {"url": "http://t.test/user"}, "response": [{"save": {"substitutions": [{"vars": {"user_id": None}}]}}]}
+        assert self._failure(self.FIND, cleared, self.READ) == self.NULL
+
+    def test_a_null_the_same_stage_saved_another_way_is_not_traced(self):
+        """The null is read from the layer of a stage on record, for another
+        name's expression: the line would name a save.jmespath that never
+        saved this one."""
+        both = [{"save": {"jmespath": {"group_id": "group"}}}, {"save": {"substitutions": [{"vars": {"user_id": None}}]}}]
+        assert self._failure(self.FIND | {"response": both}, self.READ) == self.NULL
+
+    def test_the_record_ends_with_its_chain(self):
+        """It describes the chain's saves, and goes as they do
+        (`fresh_chain_state`): the next chain's are another param's."""
+        scenario = Scenario.model_validate({"stages": [self.FIND]})
+        with _answered(lambda request: httpx.Response(200, json={"id": 7}), scenario=scenario) as carrier:
+            carrier.execute_stage(scenario.stages[0], {})
+            assert [(saved.stage, saved.paths) for saved in carrier._null_saves] == [("find", {"user_id": "ident"})]
+            carrier._end_chain()
+        assert carrier._null_saves == ()
+
+    def test_a_null_no_iteration_saved_is_not_traced(self):
+        """A stage that tolerates every iteration failing commits the names
+        it saves as null (`_merged_saves`): no expression found that."""
+        tolerant = {"parallel": {"repeat": 1, "thresholds": {"min_success_ratio": 0}}, "response": [{"verify": {"status": 201}}, *self.FIND["response"]]}
+        assert self._failure(self.FIND | tolerant, self.READ) == self.NULL
+
+    def test_a_save_a_rerun_undid_is_not_traced(self):
+        """A rerun plugin's next attempt starts without what the item saved
+        (`Carrier.restart_item`): a null of that name is then another's, here
+        the scenario's own variable."""
+        scenario = Scenario.model_validate({"stages": [self.FIND, self.READ]})
+        with _answered(lambda request: httpx.Response(200, json={"id": 7}), scenario=scenario, global_context=ChainMap({"user_id": None})) as carrier:
+            start = carrier.start_item()
+            carrier.execute_stage(scenario.stages[0], {})
+            carrier.restart_item(start)
+            with pytest.raises(pytest.fail.Exception) as failed:
+                carrier.execute_stage(scenario.stages[1], {})
+        assert failed.value.msg == self.NULL
+
+    def test_the_record_goes_with_a_save_a_rerun_undid(self, monkeypatch):
+        """The scenario's first item committed its saves, and failed after (a
+        fixture's teardown): its next attempt starts from none
+        (`Carrier.restart_item`), and from no record of them, as the chain's
+        end leaves none."""
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"id": 7}))
+        monkeypatch.setattr("pytest_httpchain.carrier.build_client_kwargs", lambda *args, **kwargs: {"transport": transport})
+        scenario = Scenario.model_validate({"stages": [self.FIND]})
+        carrier = _make_carrier_subclass(scenario=scenario, _initialized=False)
+        start = carrier.start_item()
+        carrier.execute_stage(scenario.stages[0], {})
+        try:
+            assert [saved.stage for saved in carrier._null_saves] == ["find"]
+            carrier.restart_item(start)
+            assert (dict(carrier.global_context), carrier._null_saves) == ({}, ())
+        finally:
+            carrier.teardown_class()
+
+    @pytest.mark.parametrize("torn_down", [False, True], ids=["class-kept", "class-torn-down"])
+    def test_a_rerun_of_the_reading_stage_is_traced_too(self, torn_down):
+        """A rerun plugin's next attempt has the null the earlier stage saved
+        (`Carrier.restart_item`), and is told where it came from as the first
+        one was: the last attempt's failure is the one reported. pytest-retry
+        tears the class down between the attempts, which drops the chain's
+        state."""
+        scenario = Scenario.model_validate({"stages": [self.FIND, self.READ]})
+        failures = []
+        with _answered(lambda request: httpx.Response(200, json={"id": 7}), scenario=scenario) as carrier:
+            carrier.execute_stage(scenario.stages[0], {})
+            start = carrier.start_item()
+            for _ in range(2):
+                with pytest.raises(pytest.fail.Exception) as failed:
+                    carrier.execute_stage(scenario.stages[1], {})
+                failures.append(failed.value.msg)
+                if torn_down:
+                    carrier.teardown_class()
+                carrier.restart_item(start)
+        assert failures == [self.NULL + self.TRACED] * 2
+
+    @pytest.mark.parametrize(
+        ("response", "saves", "paths"),
+        [
+            pytest.param([{"save": {"jmespath": {"a": "x.a", "b": "x.b"}}}], {"a": None, "b": 1}, {"a": "x.a"}, id="the-null-ones"),
+            pytest.param([{"save": {"jmespath": {"a": "x.a"}}}, {"save": {"jmespath": {"a": "y.a"}}}], {"a": None}, {"a": "y.a"}, id="its-last-expression"),
+            pytest.param([{"save": {"substitutions": [{"vars": {"a": None}}]}}, {"save": {"jmespath": {"a": "x.a"}}}], {"a": None}, {"a": "x.a"}, id="saved-another-way-before"),
+            # The step that ran last saved the null.
+            pytest.param([{"save": {"jmespath": {"a": "x.a"}}}, {"save": {"substitutions": [{"vars": {"a": None}}]}}], {"a": None}, {}, id="saved-another-way-after"),
+            # What a function's save returns has no names until it runs.
+            pytest.param(
+                [{"save": {"jmespath": {"a": "x.a"}}}, {"save": {"user_functions": ["tests.unit.response_steps_test_helpers:saves_item_id"]}}],
+                {"a": None},
+                {},
+                id="a-function-saves-after",
+            ),
+            # A list of every iteration's, with `collect_saves`.
+            pytest.param([{"save": {"jmespath": {"a": "x.a"}}}], {"a": [None, None]}, {}, id="collected"),
+        ],
+    )
+    def test_the_expressions_a_stage_s_nulls_came_from(self, response, saves, paths):
+        stage = Stage.model_validate({"name": "s", "request": {"url": "http://t.test/"}, "response": response})
+        assert _null_paths(stage, saves) == paths
+
+
 class TestUnpickedStage:
     """A stage nobody picked, that reads a value never saved."""
 
@@ -3836,6 +4511,55 @@ class TestUnpickedStage:
         assert "'gone'" in ended
 
 
+class TestCauseThatLoops:
+    """User code can raise an exception that is its own cause (``raise error
+    from error``), or two that cause each other. What reads a stage's failure
+    along its causes (`_null_name`, `_undefined_name`) reads each once: the
+    stage fails with the function's message, where the walk never ended and
+    the run hung."""
+
+    FUNCTIONS = pytest.mark.parametrize(
+        ("function", "said"),
+        [("raises_its_own_cause", "upstream said no"), ("raises_two_causing_each_other", "second")],
+        ids=["its-own-cause", "two-causing-each-other"],
+    )
+
+    @staticmethod
+    def _failure(carrier: type[Carrier], stage: Stage, fixtures: dict[str, Any]) -> str:
+        """What ``stage`` fails with. It runs on a thread of its own: a walk
+        that never ends then fails the test, and does not hang the suite."""
+        failed: list[str] = []
+
+        def run() -> None:
+            with pytest.raises(pytest.fail.Exception) as raised:
+                carrier.execute_stage(stage, fixtures)
+            failed.append(raised.value.msg or "")
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(30)
+        assert not thread.is_alive(), "the stage never ended"
+        return failed[0]
+
+    @FUNCTIONS
+    def test_a_response_function_s_failure_fails_the_stage(self, function, said):
+        """Every stage's failure is read for a null it may be about."""
+        name = f"tests.unit.response_steps_test_helpers:{function}"
+        stage = Stage.model_validate({"name": "check", "request": {"url": "http://t.test/"}, "response": [{"verify": {"user_functions": [name]}}]})
+        with _answered() as carrier:
+            assert self._failure(carrier, stage, {}) == f"Error calling user function '{name}': Error calling function '{name}': {said}"
+
+    @FUNCTIONS
+    def test_an_unpicked_stage_s_failure_before_it_sent_anything_fails_it(self, function, said):
+        """One that is read for a value never saved (`Carrier._never_saved`):
+        here a factory fixture's call in the URL failed."""
+        raises = getattr(response_steps_test_helpers, function)
+        delete = {"name": "delete", "always_run": True, "request": {"url": "http://t.test/{{ broken() }}"}}
+        scenario = Scenario.model_validate({"stages": [NEVER_SAVED, delete]})
+        with _answered(scenario=scenario, entry=StageEntry(added=True, skips_unsaved=True)) as carrier:
+            assert self._failure(carrier, scenario.stages[1], {"broken": lambda: raises(None)}) == f"RuntimeError in expression '{{{{ broken() }}}}': {said}"
+
+
 class TestConnectionStages:
     """A connection stage end to end in the carrier, on an in-process adapter
     (`tests.unit.connections_test_helpers`): the step's order, what the
@@ -3870,7 +4594,7 @@ class TestConnectionStages:
         """Run every stage as pytest would, a failure aborting the chain, then end it: each stage's outcome."""
         outcomes: list[str] = []
         try:
-            for stage in scenario.stages:
+            for index, stage in enumerate(scenario.stages):
                 try:
                     carrier.execute_stage(stage, fixtures or {})
                     outcomes.append("passed")
@@ -3878,7 +4602,7 @@ class TestConnectionStages:
                     outcomes.append(f"skipped: {e.msg}")
                 except pytest.fail.Exception as e:
                     outcomes.append(f"failed: {e.msg}")
-                    carrier.aborted = True
+                    carrier.abort(index)
         finally:
             carrier.teardown_class()
         assert not readers()
@@ -3905,6 +4629,22 @@ class TestConnectionStages:
         *_, ended = self._run(carrier, scenario)
         assert ended.startswith(outcome)
         assert "gone" in ended
+
+    @pytest.mark.parametrize("setting", ["connections.dev.connect_timeout", "connection.expect.timeout"])
+    def test_a_timeout_a_template_rendered_is_not_shown(self, setting):
+        """Either is rendered alone, not through the guard of
+        `rendering.render_declared`: the failure printed a saved token where
+        the seconds belong."""
+        from tests.unit import connections_test_helpers as helpers
+
+        helpers.peer("carrier")
+        timeouts = {"connections.dev.connect_timeout": 2, "connection.expect.timeout": 2, setting: "{{ token }}"}
+        carrier, scenario = self._carrier(
+            [{"name": "open", "connection": {"name": "dev", "open": True, "expect": {"timeout": timeouts["connection.expect.timeout"]}}}],
+            substitutions=[{"vars": {"token": "s3cret"}}],
+        )
+        scenario.connections["dev"].connect_timeout = timeouts["connections.dev.connect_timeout"]
+        assert self._run(carrier, scenario) == [f"failed: {setting} must be a positive number, got str"]
 
     @pytest.mark.parametrize("step", ["verify", "save"])
     def test_exception_quoting_a_sent_secret_hides_it(self, step):
@@ -4266,20 +5006,20 @@ class TestConnectionStages:
         snapshot = kept[0][0]
         assert (snapshot.full, snapshot.debug_info, snapshot.result) == (True, "buffer: 00ff", "taken")
 
-    def test_a_match_that_does_not_validate_once_rendered_hides_a_listed_keys_operand(self):
-        """The validation error quotes the operand a template rendered: on a
-        listed key that is the secret itself."""
+    @pytest.mark.parametrize("expression", ["user.token", "n"])
+    def test_a_match_that_does_not_validate_once_rendered_shows_no_operand(self, expression):
+        """The validator's message quoted the operand a template rendered: on
+        a listed key that is the secret itself, and on any other it can be."""
         from tests.unit import connections_test_helpers as helpers
 
         helpers.peer("carrier")
         carrier, scenario = self._carrier(
-            [{"name": "bad", "connection": {"name": "dev", "send": {"op": "x"}, "expect": {"match": {"user.token": {"gt": "{{ secret }}"}}, "timeout": 1}}}],
+            [{"name": "bad", "connection": {"name": "dev", "send": {"op": "x"}, "expect": {"match": {expression: {"gt": "{{ secret }}"}}, "timeout": 1}}}],
             substitutions=[{"vars": {"secret": "s3cret-VALUE"}}],
         )
         [failed] = self._run(carrier, scenario)
-        assert failed.startswith("failed: ")
+        assert failed.startswith("failed: 3 validation errors for match\n")
         assert "s3cret-VALUE" not in failed
-        assert "[REDACTED]" in failed
 
     @pytest.mark.parametrize(
         ("match", "reply"),
@@ -4321,7 +5061,7 @@ class TestConnectionStages:
         assert self._run(carrier, scenario) == [
             "passed",
             "failed: Stage 'status': connection 'dev' is not open (closed by stage 'bye'); set \"open\": true to connect again",
-            "skipped: Flow aborted, and connection 'dev' is not open",
+            "skipped: Flow aborted: the earlier stage 'status' failed, and connection 'dev' is not open",
         ]
         assert peer.sent == [{"op": "bye"}]
         assert peer.connects == 1, "an always_run stage after an abort never connects"
@@ -4854,7 +5594,7 @@ class TestConnectionStages:
         """A template-looking rendered operand passes model validation, then
         raises while matching: that error needs the same redaction as misses."""
         match = Verify.model_validate({"jmespath": {"user.token": {key: "{{ secret }}"}}}).jmespath
-        rendered = rendering_module.rendered_match(match, {"secret": secret}, redaction)
+        rendered = rendering_module.rendered_match(match, {"secret": secret})
         listed = rendering_module.listed_expectations(rendered, redaction)
 
         with pytest.raises(VerificationError, match=problem) as caught:
@@ -4870,6 +5610,33 @@ class TestConnectionStages:
                 assert "[REDACTED]" in text
             else:
                 assert "s3cret-VALUE" in text
+
+    @pytest.mark.parametrize(
+        ("expected", "message"),
+        [
+            # Past where the line cuts the two: the keys of an object under a
+            # listed key, and true or false there, which no search looks for.
+            pytest.param(
+                {"note": "x" * 250, "credentials": {"user": "ann"}},
+                {"note": "x" * 250, "credentials": {"user": "ann", "CANARY": 1}},
+                id="key-in-a-hidden-object",
+            ),
+            pytest.param({"note": "x" * 250, "credentials": {"is_CANARY": True}}, {"note": "x" * 250, "credentials": {"is_CANARY": False}}, id="boolean-in-a-hidden-object"),
+            pytest.param({"note": "x" * 250, "credentials": {"CANARY": [1, 2]}}, {"note": "x" * 250, "credentials": {"CANARY": [1]}}, id="length-in-a-hidden-object"),
+        ],
+    )
+    def test_miss_names_no_place_in_what_the_report_hides(self, expected, message):
+        """A miss's reason is searched once written, for the strings, bytes
+        and numbers the report hides. Where two objects first differ is a
+        path into the message, as it is: it would name what stands under a
+        listed key, which the Connection Exchange section shows as
+        ``[REDACTED]`` right under the reason. The reason says no place."""
+        match = Verify.model_validate({"jmespath": {"@": {"eq": expected}}}).jmespath
+        rendered = rendering_module.rendered_match(match, {})
+        found = carrier_module._message_miss(match, rendered, DEFAULT_REDACTION, rendering_module.listed_expectations(rendered, DEFAULT_REDACTION), message)
+        assert found is not None
+        assert "CANARY" not in found.reason
+        assert "first difference" not in found.reason
 
     def test_reserved_name_saved_dynamically_is_warned_of(self):
         from tests.unit import connections_test_helpers as helpers

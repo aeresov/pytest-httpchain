@@ -11,15 +11,17 @@ is always that of what was sent.
 import codecs
 import json
 import shlex
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
+import msgpack
 
 from pytest_httpchain.body_redaction import Multipart, MultipartPart, copy_body, copy_response, split_multipart
 from pytest_httpchain.connections import LATE_WINDOW, Arrival, ConnectionExchange, count, dumped_match
 from pytest_httpchain.redaction import DEFAULT_REDACTION, REDACTED, Redaction
-from pytest_httpchain.utils import JSON_PARSE_ERRORS, request_content, response_text
-from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, RESPONSE_CODEC_EXTENSION, is_msgpack_content_type, selected_codec, unpack_msgpack
+from pytest_httpchain.utils import JSON_PARSE_ERRORS, request_content, response_text, seconds_text
+from pytest_httpchain.wire_codec import MSGPACK_DECODE_ERRORS, RESPONSE_CODEC_EXTENSION, is_msgpack_content_type, selected_codec, timestamp_text, unpack_msgpack
 
 _MAX_BODY_CHARS = 1000
 
@@ -29,12 +31,40 @@ _DECODE_CHUNK = 1 << 20
 _PRETTY_JSON = json.JSONEncoder(indent=2, ensure_ascii=False)
 
 
+@dataclass(frozen=True, slots=True)
+class _Extension:
+    """An application's MessagePack extension value, as `_msgpack_body` reads
+    one. Not msgpack's own ``ExtType``, a tuple, which JSON writes as a list;
+    and no text, which a map could be keyed by: a map keyed by an extension
+    value stays refused, as it is where the body's copy is made. One that
+    ``ExtType`` refuses, of a type MessagePack keeps for itself, is refused
+    here too: the copy is made from a read with ``ExtType``, and a body that
+    read refused comes back as sent, nothing in it hidden."""
+
+    code: int
+    data: bytes
+
+    def __post_init__(self) -> None:
+        msgpack.ExtType(self.code, self.data)
+
+
+def _hex(value: bytes) -> str:
+    shown = value[:64].hex()
+    return f"{shown}... ({len(value)} bytes)" if len(value) > 64 else shown
+
+
 def _msgpack_display(value: Any) -> Any:
+    """A MessagePack value JSON has no form for: bytes as hex, an extension
+    value as its code and its data in hex, a timestamp as a failure's line
+    writes one too (`timestamp_text`). Anything else is its repr: one value
+    hides no body."""
     if isinstance(value, bytes):
-        shown = value[:64].hex()
-        suffix = f"... ({len(value)} bytes)" if len(value) > 64 else ""
-        return f"<bytes: {shown}{suffix}>"
-    raise TypeError(f"Cannot display {type(value).__name__} as MessagePack data")
+        return f"<bytes: {_hex(value)}>"
+    if isinstance(value, _Extension):
+        return f"<ext {value.code}: {_hex(value.data)}>"
+    if isinstance(value, msgpack.Timestamp):
+        return timestamp_text(value)
+    return repr(value)
 
 
 _PRETTY_MSGPACK = json.JSONEncoder(indent=2, ensure_ascii=False, default=_msgpack_display)
@@ -66,7 +96,7 @@ def format_request(request: httpx.Request, redaction: Redaction = DEFAULT_REDACT
     elif content:
         shown = copy_body(content, content_type, redaction).content
         if is_msgpack_content_type(content_type):
-            body = _msgpack_body(shown, len(content))
+            body = _msgpack_body(content, shown)
         else:
             try:
                 decoded = shown.decode()
@@ -155,7 +185,7 @@ def format_response(response: httpx.Response, redaction: Redaction = DEFAULT_RED
         else:
             shown = copy_response(response, redaction, codec).content
             if is_msgpack:
-                body = _msgpack_body(shown, len(response.content))
+                body = _msgpack_body(response.content, shown)
             else:
                 body = _format_body_text(response_text(response, shown))
                 if "application/json" in content_type.lower():
@@ -169,14 +199,23 @@ def format_response(response: httpx.Response, redaction: Redaction = DEFAULT_RED
     return _message_lines(f"{http_version} {response.status_code} {response.reason_phrase}", response.headers, body, redaction)
 
 
-def _msgpack_body(shown: bytes, size: int) -> str:
-    """The copy of a MessagePack body, a request's or a response's, as pretty
-    JSON (its bytes as `_msgpack_display` shows them), or the body's ``size``
-    where it does not decode."""
+def _msgpack_body(content: bytes, shown: bytes) -> str:
+    """The copy ``shown`` of a MessagePack body, a request's or a response's,
+    as pretty JSON (what JSON has no form for as `_msgpack_display` shows
+    it), or the size of the body, ``content``, where it does not decode, or
+    JSON cannot write it: a map keyed by binary, which names nothing for the
+    copy to hide by.
+
+    A copy that is not the body itself is decoded only where the body reads
+    too, as its copy is made from it (`unpack_msgpack`): one that read
+    refuses is copied as the text it may be, nothing in it hidden by name,
+    and what is replaced in the text can leave bytes that read."""
     try:
-        return _format_encoded(_PRETTY_MSGPACK, unpack_msgpack(shown))
+        if shown is not content:
+            unpack_msgpack(content)
+        return _format_encoded(_PRETTY_MSGPACK, unpack_msgpack(shown, ext_hook=_Extension))
     except MSGPACK_DECODE_ERRORS:
-        return _binary(size)
+        return _binary(len(content))
 
 
 def _binary(size: int) -> str:
@@ -316,7 +355,7 @@ def format_connection_exchange(exchange: ConnectionExchange, redaction: Redactio
                 lines.extend(("Expect: no message matching", declared) if "\n" in declared else (f"Expect: no message matching {declared}",))
             case _:
                 lines.extend(("Expect:", declared) if "\n" in declared else (f"Expect: {declared}",))
-        timing = f"Timeout: {exchange.timeout:g} s" if exchange.timeout is not None else "Timeout: not rendered"
+        timing = f"Timeout: {seconds_text(exchange.timeout)} s" if exchange.timeout is not None else "Timeout: not rendered"
         if exchange.waited is not None:
             timing += f", waited {exchange.waited:.3f} s"
         lines.append(timing)

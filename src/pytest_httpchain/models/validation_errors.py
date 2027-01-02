@@ -12,13 +12,16 @@ validation (`entities.validate_rendered` and its kin), whose errors the carrier
 reports as a stage's failure, and by the factory's re-validation of a
 parametrize step's rendered values: once rendered, a value's text is final,
 and the hint is never kept beside another member's error.
+
+Also the model an error's location leads to (`model_at`), by which the loader
+reads an unknown key against the fields of the model that refused it.
 """
 
 import re
-from collections.abc import Iterable
-from typing import LiteralString, cast
+from collections.abc import Iterable, Iterator, Mapping
+from typing import Any, LiteralString, cast
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from pydantic_core import ErrorDetails, InitErrorDetails, PydanticCustomError
 
 from pytest_httpchain.models.types import NO_TEMPLATE, validate_partial_template_str, validate_unquoted_partial_template_str
@@ -130,3 +133,44 @@ def reported(e: ValidationError, *, hide_input: bool = False, rendered: bool = F
     errors = e.errors()
     kept = without_template_hints(errors, rendered=rendered)
     return e if len(kept) == len(errors) else validation_error(e.title, kept, hide_input=hide_input)
+
+
+def _models_at(schema: Mapping[str, Any], loc: tuple[int | str, ...], definitions: Mapping[str, Any]) -> Iterator[type[BaseModel]]:
+    """The models ``loc`` may lead to from ``schema``, a core schema, read as
+    pydantic writes an error's location from one: a field's name, a list
+    item's index, a dict entry's key, and for a union the tag of the member
+    the error is of. A union told by a discriminator gives its members by
+    tag; in any other the tag is the name pydantic makes up for the member,
+    which is not read, so every member is followed. A model that is one
+    value (a ``RootModel``) holds no keys, and is no model to lead to. A
+    schema of a kind not listed here leads nowhere."""
+    match schema["type"]:
+        case "definitions":
+            yield from _models_at(schema["schema"], loc, {**definitions, **{definition["ref"]: definition for definition in schema["definitions"]}})
+        case "definition-ref" if schema["schema_ref"] in definitions:
+            yield from _models_at(definitions[schema["schema_ref"]], loc, definitions)
+        case "model" if not loc and not schema.get("root_model"):
+            yield schema["cls"]
+        case "model" | "default" | "nullable" | "function-before" | "function-after" | "function-wrap":
+            yield from _models_at(schema["schema"], loc, definitions)
+        case "model-fields" if loc and loc[0] in schema["fields"]:
+            yield from _models_at(schema["fields"][loc[0]]["schema"], loc[1:], definitions)
+        case "list" if loc and isinstance(loc[0], int) and "items_schema" in schema:
+            yield from _models_at(schema["items_schema"], loc[1:], definitions)
+        case "dict" if loc and "values_schema" in schema:
+            yield from _models_at(schema["values_schema"], loc[1:], definitions)
+        case "tagged-union" if loc and loc[0] in schema["choices"]:
+            yield from _models_at(schema["choices"][loc[0]], loc[1:], definitions)
+        case "union" if loc:
+            for choice in schema["choices"]:
+                yield from _models_at(choice[0] if isinstance(choice, tuple) else choice, loc[1:], definitions)
+
+
+def model_at(model: type[BaseModel], loc: tuple[int | str, ...]) -> type[BaseModel] | None:
+    """The model ``loc`` leads to in a `ValidationError` of ``model``: the
+    one the object there was validated as, so the model that refused a key
+    of it, whose ``extra_forbidden`` is located one element further. None
+    where the location leads to no model, or to several, a union's members
+    (`_models_at`)."""
+    found = set(_models_at(model.__pydantic_core_schema__, loc, {}))
+    return found.pop() if len(found) == 1 else None

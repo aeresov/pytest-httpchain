@@ -152,6 +152,17 @@ def test_a_cleanup_needs_its_connection_opened(picked, cleanup):
     assert set(complete(raw, picked).cleanup) == cleanup
 
 
+@pytest.mark.parametrize("never_runs", [pytest.param({"skip_if": True}, id="skip_if-true"), pytest.param({"marks": ["skip"]}, id="skip-mark")])
+def test_a_cleanup_that_never_runs_may_name_an_undeclared_connection(never_runs):
+    """A stage that a mark or a true ``skip_if`` always skips is not held to
+    the scenario's connections (no HTTPCHAIN042), so ``bye`` is collected. It
+    uses no connection: it is added, and skipped, as in a run of the whole
+    scenario."""
+    bye = {"name": "bye", "always_run": True, "connection": {"name": "device", "send": {"op": "bye"}}, **never_runs}
+    raw = {"stages": [_stage("one"), _stage("two"), bye]}
+    assert set(complete(raw, {1}).cleanup) == {2}
+
+
 def test_a_whole_chain_is_not_analysed(monkeypatch):
     """A run that picks whole scenarios pays nothing for it."""
     monkeypatch.setattr(completion, "analyze_dataflow", None)

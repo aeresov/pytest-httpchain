@@ -249,6 +249,16 @@ def test_closed_connection_without_open_is_a_collection_error(run_scenario):
     result.stdout.fnmatch_lines(["*HTTPCHAIN044*"])
 
 
+@pytest.mark.parametrize("off", [{"skip_if": True}, {"marks": ["skip"]}], ids=["skip-if-true", "skip-mark"])
+def test_connection_stage_switched_off_is_collected_and_skipped(run_scenario, off):
+    """A verify.status fails a connection stage that runs, a collection error
+    (HTTPCHAIN041). A stage that never runs is not held to it: switched off
+    with skip_if: true as with a skip mark, it is collected and skipped, and
+    the stages around it run."""
+    switched_off = connection_stage("later", expect={"timeout": 5}, response=[{"verify": {"status": 200}}], stage=off)
+    run_scenario(line_json_scenario(_ping("ping", 1), switched_off, _bye()), ADAPTER).assert_outcomes(passed=2, skipped=1)
+
+
 def test_always_run_after_an_abort(run_scenario):
     """After a failure, an always_run stage still sends on a connection that
     is open (a farewell), and one whose connection was never opened skips:
@@ -262,7 +272,7 @@ def test_always_run_after_an_abort(run_scenario):
     )
     result = run_scenario(scenario, ADAPTER, args=("-s", "-rs"))
     result.assert_outcomes(failed=1, passed=1, skipped=2)
-    result.stdout.fnmatch_lines(["*Flow aborted, and connection 'spare' is not open*"])
+    result.stdout.fnmatch_lines(["*Flow aborted: the earlier stage 'hello' failed, and connection 'spare' is not open*"])
     assert not _readers()
 
 

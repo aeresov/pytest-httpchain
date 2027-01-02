@@ -1,8 +1,8 @@
 """wire_codec.py: MessagePack's wire representation (text and binary kept
 apart, a ``vars`` object packed as its dict, a value it cannot encode
-refused, a map's keys held to text), which Content-Type is a MessagePack
-one, and which codec reads a response body under a stage's
-``response_codec``.
+refused, a map's keys held to text, an extension value as a hook reads it),
+which Content-Type is a MessagePack one, and which codec reads a response
+body under a stage's ``response_codec``.
 
 How a stage's checks and the report read a body with these is pinned in
 test_response_steps.py and test_report_formatter.py.
@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import msgpack
 import pytest
 
-from pytest_httpchain.wire_codec import RESPONSE_CODEC_EXTENSION, is_msgpack_content_type, pack_msgpack, selected_codec, unpack_msgpack
+from pytest_httpchain.wire_codec import RESPONSE_CODEC_EXTENSION, NonTextKeys, is_msgpack_content_type, pack_msgpack, selected_codec, timestamp_text, unpack_msgpack
 
 # Why an int MessagePack cannot hold is refused.
 INT_OUT_OF_RANGE = "cannot encode int outside MessagePack's range, -2**63 to 2**64 - 1"
@@ -74,14 +74,83 @@ def test_int_at_its_range_s_ends_is_encoded(value):
     assert unpack_msgpack(pack_msgpack(value)) == value
 
 
-def test_map_key_that_is_not_text_is_refused():
-    """``strict_map_key``: a body's map whose key is not text is refused,
-    one of the same map keyed by text taken. The refusal's message is
-    msgpack's own, and its C extension and pure-Python fallback word it
-    differently, so only the words both share are matched."""
+def _keyed_by(key: bytes) -> bytes:
+    """A map of one member under the packed ``key``: msgpack packs no dict
+    keyed by an array or a map, which Python has no dict of."""
+    return b"\x81" + key + b"\x01"
+
+
+@pytest.mark.parametrize(
+    ("data", "kinds"),
+    [
+        pytest.param(msgpack.packb({1: "one"}), "int", id="int"),
+        # Each kind once, wherever the maps are.
+        pytest.param(msgpack.packb({"a": [{"b": {2.5: 1, 7: 2}}], 8: 3, None: 4, True: 5}), "float, int, nil, bool", id="each-kind-once-at-any-depth"),
+        pytest.param(_keyed_by(b"\x92\x01\x02"), "array", id="array"),
+        pytest.param(_keyed_by(b"\x81\xa1a\x01"), "map", id="map"),
+        pytest.param(_keyed_by(msgpack.packb(msgpack.ExtType(5, b"abc"))), "ext", id="ext"),
+        pytest.param(_keyed_by(msgpack.packb(msgpack.Timestamp(1, 2))), "timestamp", id="timestamp"),
+    ],
+)
+def test_map_key_that_is_not_text_is_refused(data, kinds):
+    """A body's map whose key is not text is refused, one of the same map
+    keyed by text taken: it is MessagePack, but JMESPath and JSON Schema
+    address text keys. The refusal is the codec's own, naming each kind of
+    key: msgpack's names the first and an option of its API (`int is not
+    allowed for map key when strict_map_key=True`)."""
     assert unpack_msgpack(msgpack.packb({"1": "one"})) == {"1": "one"}
-    with pytest.raises(ValueError, match="is not allowed for map key"):
-        unpack_msgpack(msgpack.packb({1: "one"}))
+    with pytest.raises(NonTextKeys, match=rf"^map keys that are not text \({kinds}\)$"):
+        unpack_msgpack(data)
+
+
+def test_map_key_that_is_binary_is_taken():
+    """As msgpack takes it: what is refused is as it was."""
+    assert unpack_msgpack(msgpack.packb({b"k": 1})) == {b"k": 1}
+
+
+@pytest.mark.parametrize(
+    ("data", "error", "message"),
+    [
+        # Worded by msgpack: its C extension gives this one no message.
+        pytest.param(b"\xc1", msgpack.FormatError, None, id="no-such-type"),
+        pytest.param(msgpack.packb({"a": 1})[:-1], ValueError, "Unpack failed: incomplete input", id="cut-short"),
+        # msgpack stops at such a key, before it has seen the rest.
+        pytest.param(msgpack.packb({1: "one"}) + b"\x00", msgpack.ExtraData, "unpack(b) received extra data.", id="more-after-a-map-keyed-by-an-int"),
+        pytest.param(msgpack.packb({1: "one", "a": "bcd"})[:-1], ValueError, "Unpack failed: incomplete input", id="cut-short-after-a-key-that-is-an-int"),
+    ],
+)
+def test_what_is_no_messagepack_is_refused_for_what_is_wrong_with_it(data, error, message):
+    """Not for its keys, in the codec's words or in msgpack's, where it has
+    such a key too."""
+    with pytest.raises(error, match=message and re.escape(message)) as refusal:
+        unpack_msgpack(data)
+    assert type(refusal.value) is error
+
+
+def test_extension_value_is_what_the_hook_makes_of_it():
+    """Without one, msgpack's ``ExtType``. The timestamp extension is no
+    application's, and a ``Timestamp`` either way."""
+    data = msgpack.packb([msgpack.ExtType(5, b"abc"), msgpack.Timestamp(1, 2)])
+    assert unpack_msgpack(data) == [msgpack.ExtType(5, b"abc"), msgpack.Timestamp(1, 2)]
+    assert unpack_msgpack(data, ext_hook=lambda code, data: (code, data.hex())) == [(5, "616263"), msgpack.Timestamp(1, 2)]
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "text"),
+    [
+        pytest.param(msgpack.Timestamp(1700000000), "2023-11-14T22:13:20Z", id="whole-seconds"),
+        pytest.param(msgpack.Timestamp(1700000000, 120_000_000), "2023-11-14T22:13:20.12Z", id="fraction-without-its-zeros"),
+        pytest.param(msgpack.Timestamp(1700000000, 123_456_789), "2023-11-14T22:13:20.123456789Z", id="nanoseconds"),
+        pytest.param(msgpack.Timestamp(0, 1), "1970-01-01T00:00:00.000000001Z", id="one-nanosecond"),
+        pytest.param(msgpack.Timestamp(-1), "1969-12-31T23:59:59Z", id="before-the-epoch"),
+        # No date has such a year: the value's repr, which still says what it holds.
+        pytest.param(msgpack.Timestamp(2**40, 7), "Timestamp(seconds=1099511627776, nanoseconds=7)", id="outside-the-years-a-date-has"),
+    ],
+)
+def test_timestamp_text(timestamp, text):
+    """The one text of a MessagePack timestamp, for the report and for a
+    failure's line: ISO 8601 in UTC, to the nanosecond it holds."""
+    assert timestamp_text(timestamp) == text
 
 
 @pytest.mark.parametrize(

@@ -1082,6 +1082,15 @@ class TestUnresolvable:
         [(reason, missing)] = _inline({"$ref": "a.json"}, tmp_path, tmp_path).unresolvable()
         assert (reason, missing) == (f"$ref 'c.json' names {tmp_path / 'sub' / 'c.json'}, which does not exist", True)
 
+    def test_a_file_the_os_refuses_to_look_for_does_not_exist(self, tmp_path):
+        """A name longer than the system takes: up to Python 3.13
+        Path.exists() raises what the OS answers, and the reference was one
+        that `cannot be resolved`, without a reason and not a missing file.
+        It is not there, as Python 3.14's exists() reads that answer."""
+        name = "x" * 300 + ".json"
+        [(reason, missing)] = _inline({"$ref": name}, tmp_path, tmp_path).unresolvable()
+        assert (reason, missing) == (f"$ref '{name}' names {tmp_path / name}, which does not exist", True)
+
     def test_pointer_into_an_array_by_a_name(self, tmp_path):
         """referencing reads an index into an array with int(), which raises."""
         _write(tmp_path / "doc.json", {"list": [{"type": "string"}]})
@@ -1299,3 +1308,95 @@ class TestUnresolvable:
             "$ref '/etc/user.json' is an absolute path, which is not allowed: a reference to a file is a path relative to the file it is in, as a scenario's $include path is",
             "$ref '../../x.json' exceeds the maximum parent traversal depth of 1 (httpchain_ref_parent_traversal_depth), as a scenario's $include path would",
         ]
+
+
+# Names whose order in a set is another in every process: Python seeds the
+# hash of text anew for each, and for each pytest-xdist worker.
+_MEMBERS = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu"]
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param({"additionalProperties": {"type": "integer"}}, id="alone"),
+        pytest.param({"properties": {"id": {"type": "integer"}}, "patternProperties": {"^x-": {}}, "additionalProperties": {"type": "integer"}}, id="beside-properties"),
+        pytest.param({"$schema": "http://json-schema.org/draft-04/schema#", "additionalProperties": {"type": "integer"}}, id="draft-4"),
+        pytest.param({"$schema": "http://json-schema.org/draft-03/schema#", "additionalProperties": {"type": "integer"}}, id="draft-3"),
+    ],
+)
+def test_the_first_member_additional_properties_refuses_is_the_first_of_the_body(schema):
+    """jsonschema walks the members ``additionalProperties`` is held to as a
+    set, so which of several that fail it was the violation a stage reported
+    changed with the process: three runs of one scenario named three values.
+    They are told in the order the body has them in."""
+    for turn in range(len(_MEMBERS)):
+        members = _MEMBERS[turn:] + _MEMBERS[:turn]
+        # A member the schema names, one a pattern takes, and one that passes, ahead of the rest.
+        named = {"id": 1, "x-trace": "t"} if "patternProperties" in schema else {}
+        body = {**named, members[0]: 1, **{name: f"value of {name}" for name in members[1:]}}
+        with pytest.raises(jsonschema.ValidationError) as failure:
+            _inline(schema, None).validate(body)
+        assert list(failure.value.absolute_path) == [members[1]]
+
+
+def test_what_one_member_fails_additional_properties_by_stays_in_its_order():
+    """Of one member's violations the first is still jsonschema's first: the
+    members are put in the body's order, not their violations."""
+    schema = {"additionalProperties": {"properties": {"b": {"type": "integer"}, "a": {"type": "integer"}}}}
+    body = {name: {"a": "x", "b": "y"} for name in _MEMBERS}
+    validator = jsonschema.Draft202012Validator(schema)
+    theirs = [list(error.absolute_path) for error in validator.iter_errors({"only": {"a": "x", "b": "y"}})]
+    assert theirs == [["only", "b"], ["only", "a"]]
+    with pytest.raises(jsonschema.ValidationError) as failure:
+        _inline(schema, None).validate(body)
+    assert list(failure.value.absolute_path) == [_MEMBERS[0], "b"]
+
+
+def test_additional_properties_that_allows_none_names_them_all_in_one_violation():
+    """Unchanged: one violation, which lists the members sorted."""
+    with pytest.raises(jsonschema.ValidationError) as failure:
+        _inline({"additionalProperties": False}, None).validate({"b": 1, "a": 2})
+    assert failure.value.message == "Additional properties are not allowed ('a', 'b' were unexpected)"
+
+
+@pytest.mark.parametrize("keyword", ["additionalProperties", "patternProperties"])
+@pytest.mark.parametrize("refused_first", [True, False])
+def test_additional_properties_validates_a_member_when_its_turn_comes(tmp_path, keyword, refused_first):
+    """As ``patternProperties`` does: a member that is refused is the
+    violation though the schema of one after it cannot be reached, and the
+    reference is the failure where its member comes first. All the members
+    were validated before the first violation was told, so the later
+    member's reference failed the stage in either order."""
+    each = {"if": {"type": "object"}, "then": {"$ref": "missing.json"}, "else": {"type": "integer"}}
+    schema = _inline({keyword: each if keyword == "additionalProperties" else {"": each}}, tmp_path, tmp_path)
+    if refused_first:
+        with pytest.raises(jsonschema.ValidationError) as failure:
+            schema.validate({"a": "x", "b": {}})
+        assert (list(failure.value.absolute_path), failure.value.message) == (["a"], "'x' is not of type 'integer'")
+    else:
+        assert _unresolved(schema, {"b": {}, "a": "x"}) == (f"$ref 'missing.json' names {tmp_path / 'missing.json'}, which does not exist", True)
+
+
+def test_additional_properties_reads_a_body_as_deep_as_pattern_properties_does():
+    """Asking for the members in order takes no more of the stack for each
+    level a schema recurses through: a generator around jsonschema's keyword
+    was one more frame a level, and a body that had passed was nested too
+    deeply."""
+
+    def deepest(keyword):
+        schema = _inline({"type": ["object", "integer"], keyword: {"$ref": "#"} if keyword == "additionalProperties" else {"": {"$ref": "#"}}}, None)
+        body, depth = 1, 0
+        while True:
+            body = {"k": body}
+            try:
+                schema.validate(body)
+            except RecursionError:
+                return depth
+            depth += 1
+
+    assert deepest("additionalProperties") >= deepest("patternProperties")
+
+
+def test_additional_properties_of_what_is_no_object_is_not_asked():
+    """The keyword is an object's: a list's elements are no members."""
+    _inline({"additionalProperties": {"type": "integer"}}, None).validate(["x", "y"])

@@ -5,7 +5,7 @@ scenario takes them over with one line:
 
 ```json
 {
-    "$ref": "shared.json",
+    "$merge": "shared.json",
     "stages": {
         "profile": {
             "request": {"url": "/me"},
@@ -15,7 +15,9 @@ scenario takes them over with one line:
 }
 ```
 
-Every stage goes to the shared address and is logged in, and says neither. The shared file comes in
+Every stage goes to the shared address and is logged in, and says neither. `$merge` is a
+[reference](../advanced/ref-merging.md): what the shared file holds is merged with the keys beside
+it. The shared file comes in
 two forms: the login is a [pytest fixture](#login-in-python), once per run, or a
 [stage](#login-in-json), once per scenario file.
 
@@ -114,7 +116,7 @@ def token(server_url):
 
 -   **`"auth": false`** is what lets `login` run: there is no token to send yet. Without it the
     stage fails before it sends anything, and `validate` says so beforehand (`HTTPCHAIN004`).
--   **`login` comes first.** The stages of a referenced file go before the ones beside the `$ref`.
+-   **`login` comes first.** The stages of a referenced file go before the ones beside the `$merge`.
 -   **Write `stages` the same way in both files**, as an object here. One object and one list do not
     [merge](../advanced/ref-merging.md#merge-rules): the scenario fails to load.
 -   **The login follows the save.** When a later stage saves `token` again, the stages after it send
@@ -130,7 +132,7 @@ A public endpoint sets `"auth": false`. A stage that needs another user sets an 
 
 ```json
 {
-    "$ref": "shared.json",
+    "$merge": "shared.json",
     "stages": {
         "health": {
             "request": {"url": "/health", "auth": false},
@@ -156,7 +158,7 @@ rest itself. With the login in Python, that includes the fixtures `client` and `
 ```json
 {
     "fixtures": ["server_url", "admin_token"],
-    "client": {"$ref": "shared.json#/client"},
+    "client": {"$include": "shared.json#/client"},
     "auth": {"bearer": "{{ admin_token }}"},
     "stages": {
         "report": {
@@ -167,7 +169,8 @@ rest itself. With the login in Python, that includes the fixtures `client` and `
 }
 ```
 
-If several files need it, give them a shared file too.
+`$include` is the same reference under its other name, written where it stands alone. If several
+files need this, give them a shared file too.
 
 ## What `client` and `auth` Can Read
 

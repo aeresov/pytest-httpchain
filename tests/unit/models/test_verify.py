@@ -311,8 +311,9 @@ class TestVerifyJmespath:
     @pytest.mark.parametrize(
         ("key", "message"),
         [
-            pytest.param("items[", "Invalid JMESPath expression", id="invalid"),
-            pytest.param("", "Invalid JMESPath expression", id="empty"),
+            # With the parser's reason, as an expression written as a value has.
+            pytest.param("items[", "Invalid JMESPath expression: Incomplete expression", id="invalid"),
+            pytest.param("", "Invalid JMESPath expression: cannot be empty.", id="empty"),
             # Keys are never rendered: `{{` is not JMESPath, and the error says why.
             pytest.param(
                 "data.{{ field }}",
@@ -320,7 +321,7 @@ class TestVerifyJmespath:
                 id="template",
             ),
             # An escaped one is no template: the key fails as JMESPath alone.
-            pytest.param(r"data.\{{ field }}", "Invalid JMESPath expression", id="escaped-template"),
+            pytest.param(r"data.\{{ field }}", "Invalid JMESPath expression: Unknown token \\", id="escaped-template"),
         ],
     )
     def test_key_is_a_jmespath_expression(self, key, message):

@@ -1,5 +1,8 @@
 """What a failure message may show of a response's body, or of a connection
-stage's message (`BodyView`), and how it writes a value (`_shown`).
+stage's message (`BodyView`), how it writes a value (`_shown`), where it finds
+two objects or arrays to differ (`first_difference`), how long jsonschema's
+own words for a schema violation may run (`jsonschema_words`), and how the
+place of one is written (`_place`).
 
 A message is built from the body's redacted copy, not searched for secrets
 once it is written: such a search misses a token an expression joined to
@@ -26,6 +29,7 @@ from typing import Any, NamedTuple, Self
 import httpx
 import jmespath
 import jsonschema
+import msgpack
 
 from pytest_httpchain.body_redaction import (
     BodyCopy,
@@ -44,9 +48,10 @@ from pytest_httpchain.body_redaction import (
     url_forms,
     writings,
 )
-from pytest_httpchain.redaction import REDACTED, SHOWN_BYTES, URL_HEADERS, Redaction, cut, shown_bytes
-from pytest_httpchain.utils import request_content, response_text
-from pytest_httpchain.wire_codec import ResponseCodec, selected_codec, unpack_msgpack
+from pytest_httpchain.jsonref import json_equal
+from pytest_httpchain.redaction import REDACTED, SHOWN_BYTES, URL_HEADERS, Redaction, _empty, base_len, cut, shown_bytes
+from pytest_httpchain.utils import INTERRUPTS, request_content, response_text
+from pytest_httpchain.wire_codec import ResponseCodec, selected_codec, timestamp_text, unpack_msgpack
 
 # What evaluating a JMESPath expression, compiled at validation, raises on
 # what it reads. jmespath's own errors (JMESPathError is a ValueError): a
@@ -76,6 +81,9 @@ def compared(real: Any, copy: Any) -> Shown:
     has it. Anything else is hidden, a whole object or list too, where the
     copy's has other keys or another length. ``real`` itself where nothing is.
 
+    A list or a plain tuple has members; a MessagePack extension value, a
+    tuple too, is one value, kept or hidden whole (`_is_array`).
+
     Iterative, and each pair of containers compared once: a value may be of
     any depth, or hold itself."""
     holder: list[Any] = [None]
@@ -92,9 +100,9 @@ def compared(real: Any, copy: Any) -> Shown:
         if isinstance(value, Mapping):
             if isinstance(other, Mapping) and value.keys() == other.keys():
                 keys = value.keys()
-        elif isinstance(value, list | tuple):
-            if isinstance(other, list | tuple) and len(value) == len(other):
-                keys = range(len(value))
+        elif _is_array(value):
+            if _is_array(other) and (size := base_len(value)) == base_len(other):
+                keys = range(size)
         elif type(value) is type(other) and (value == other or (value != value and other != other)):  # NaN is what NaN is
             into[slot] = value
             continue
@@ -104,16 +112,24 @@ def compared(real: Any, copy: Any) -> Shown:
             continue
         pair = (id(value), id(other))
         if pair not in made:
-            made[pair] = dict.fromkeys(keys) if isinstance(value, Mapping) else [None] * len(value)
+            made[pair] = dict.fromkeys(keys) if isinstance(value, Mapping) else [None] * len(keys)
             pending.extend((made[pair], key, value[key], other[key]) for key in keys)
         into[slot] = made[pair]
     return Shown(holder[0], True) if hidden else Shown(real, False)
 
 
+def _is_array(value: Any) -> bool:
+    """Whether a value is read member by member as an array is: a list, or a
+    tuple that is no more than one. Not every tuple: MessagePack's ExtType is
+    one, and a single value (`body_redaction._fresh` tells them the same
+    way)."""
+    return isinstance(value, list) or type(value) is tuple
+
+
 def _hides_nothing(value: Any) -> bool:
     """Whether a value is shown whatever its name: null, a boolean, or an
     empty string, bytes, list or object."""
-    return value is None or isinstance(value, bool) or (isinstance(value, str | bytes | list | tuple | Mapping) and not value)
+    return isinstance(value, bool) or _empty(value)
 
 
 def _fits(shown: str, real: str) -> bool:
@@ -132,7 +148,7 @@ def _fits(shown: str, real: str) -> bool:
         if (at := real.find(piece, at)) == -1:
             return False
         at += len(piece)
-    return at <= len(real) - len(last)
+    return at + len(last) <= base_len(real)
 
 
 # A secret of fewer characters is searched for in quotes alone: bare, it is as
@@ -440,39 +456,59 @@ class BodyView:
                 values.value(secret, shown)
         return values
 
-    def schema_violation(self, error: jsonschema.ValidationError) -> str | None:
+    def schema_violation(self, error: jsonschema.ValidationError, fits: bool) -> str | None:
         """How the body fails its schema, in the plugin's words: the rule, the
-        place, and what may be shown of the value there. None where
-        jsonschema's own may be printed, which quote the value and the schema:
-        where neither of them, nor the place, says anything of a secret.
+        place (`_place`), and what may be shown of the value there, the two
+        cut as a failure's line cuts a value (`_SHOWN_MAX`). None where
+        jsonschema's own may be printed, which quote the value and the
+        schema: where they are short enough for it (``fits``,
+        `jsonschema_words`) and neither of them, nor the place, says anything
+        of a secret.
 
-        jsonschema's sentence is kept where it quotes the names of properties
-        alone (`_NAMING_RULES`, and any rule about a name, in
-        ``propertyNames``)."""
-        if not self._redaction.message_keys:
+        jsonschema's sentence is kept where it is no longer than a failure's
+        line (`_SHOWN_MAX`): any sentence where nothing says a secret, else
+        one that quotes the names of properties alone (`_NAMING_RULES`, and
+        any rule about a name, in ``propertyNames``)."""
+        hiding = bool(self._redaction.message_keys)
+        if fits and not hiding:
             return None
         real = self._message if self._response is None else self._parsed(self._response.content)
-        copy = self._copy
+        # Nothing is hidden with the message keys off, and no copy is made.
+        copy = self._copy if hiding else real
+        path = list(error.absolute_path)
         # As far as the path leads: Draft 3's `"required": true` is about the
-        # member that is missing, and the value is the object without it.
-        for step in error.absolute_path:
-            if not (step in real if isinstance(real, Mapping) else isinstance(real, list) and isinstance(step, int) and step < len(real)):
+        # member that is missing, and the value is the object without it. And
+        # no further than an object or a list the copy hides whole, as a
+        # message's is under a secret's name.
+        reached = 0
+        for step in path:
+            if _hidden_container(real, copy) or not (step in real if isinstance(real, Mapping) else isinstance(real, list) and isinstance(step, int) and step < base_len(real)):
                 break
-            real = real[step]
-            # A message hides an object whole, which no path leads into.
-            copy = REDACTED if copy == REDACTED else copy[step]
-        shown = compared(real, copy)
-        if not shown.hidden and not self._says_secret([list(error.absolute_path), error.instance, error.schema]):
+            real, copy = real[step], copy[step]
+            reached += 1
+        shown = compared(real, copy) if hiding else Shown(real, False)
+        secret = shown.hidden or (hiding and self._says_secret([path, error.instance, error.schema]))
+        if fits and not secret:
             return None
+        # What is hidden whole has its keys and its length hidden with it
+        # (`first_difference`): the place stops at it, ``inside`` it where the
+        # path led on, and no sentence of jsonschema's says which keys it
+        # has, or has not.
+        whole = _hidden_container(real, copy)
+        at = "at"
+        if whole:
+            at, path = "inside" if reached < len(path) else "at", path[:reached]
         # A `false` schema: jsonschema names no rule, quotes the value it is
         # about, and gives the place of the object that holds it.
         forbidden = error.validator is None
-        about_a_name = not forbidden and isinstance(error.instance, str) and isinstance(real, Mapping)
-        sentence = error.message if about_a_name or error.validator in _NAMING_RULES else f"the value does not satisfy {'false' if forbidden else error.validator!r}"
+        about_a_name = not whole and not forbidden and isinstance(error.instance, str) and isinstance(real, Mapping)
+        quotable = not whole and (not secret or about_a_name or error.validator in _NAMING_RULES)
+        sentence = error.message if quotable and len(error.message) <= _SHOWN_MAX else f"the value does not satisfy {'false' if forbidden else error.validator!r}"
         if about_a_name:
             real, shown = error.instance, Shown(error.instance, False)
         value = REDACTED if shown.hidden and shown.value == REDACTED else _shown(shown.value)
-        return f"{sentence}, at {error.json_path}\nValue ({json_type(real)}): {value}"
+        # The place is as long as the keys that lead to it: cut as a value is.
+        return f"{sentence}, {at} {cut(_place(path), _SHOWN_MAX)}\nValue ({json_type(real)}): {value}"
 
     def exception_text(self, text: str) -> str:
         """The text of an exception a user function raised over the body, or
@@ -542,7 +578,7 @@ class BodyView:
                     return True
             elif isinstance(value, Mapping | list | tuple) and id(value) not in seen:
                 seen.add(id(value))
-                pending.extend(value)
+                pending.extend(iter(value))  # not the value itself, which `extend` asks for its length
                 if isinstance(value, Mapping):
                     pending.extend(value.values())
         return False
@@ -568,6 +604,38 @@ class BodyView:
             elif self._redaction.redacts_message_key(value):
                 return True
         return False
+
+
+def _hidden_container(real: Any, copy: Any) -> bool:
+    """Whether ``real`` is an object or a list that the copy hides whole: the
+    marker stands in its place. A message's is, under a secret's name
+    (`Redaction.message`); a body's members are each judged by their own."""
+    return isinstance(real, Mapping | list) and isinstance(copy, str) and copy == REDACTED
+
+
+# A key that JSONPath reads after a dot: a plain name, all of it (matched
+# whole, so one that ends in a newline is none).
+_DOTTED_KEY = re.compile(r"[a-zA-Z][a-zA-Z0-9_]*")
+
+
+def _place(path: Iterable[Any]) -> str:
+    """Where in a body a schema violation is, by the keys and indexes of
+    ``path`` that lead there, in JSONPath's form: ``$.items[0]['a key']``, a
+    key that is no plain name in brackets and quotes. Written here, the same
+    whatever jsonschema is installed: its own ``json_path`` writes this form
+    since 4.24.1 and every key after a dot before, and raises a TypeError on
+    a key that is no text, which a MessagePack map's binary key is, and a
+    connection's message may have others: each of those stands in brackets
+    as a failure's line writes a value (``$[0x726177].id``)."""
+    steps = ["$"]
+    for step in path:
+        if not issubclass(type(step), str):
+            steps.append(f"[{_shown(step)}]")
+        elif _DOTTED_KEY.fullmatch(name := str.__str__(step)):
+            steps.append(f".{name}")
+        else:
+            steps.append("['" + name.replace("\\", "\\\\").replace("'", "\\'") + "']")
+    return "".join(steps)
 
 
 # More sentences, or secrets in them, than a message has room for: what was
@@ -683,7 +751,7 @@ def _sentences(actual: Any, shown: Any) -> _Sentences | None:
         if isinstance(copy, Mapping | list):
             if (pair := (id(real), id(copy))) not in seen:
                 seen.add(pair)
-                pending.extend((real[key], copy[key]) for key in (copy if isinstance(copy, Mapping) else range(len(copy))))
+                pending.extend((real[key], copy[key]) for key in (copy if isinstance(copy, Mapping) else range(base_len(copy))))
         elif isinstance(copy, str) and copy == real:
             plain.add(copy)
         elif isinstance(copy, str):
@@ -736,10 +804,12 @@ def json_type(value: Any) -> str:
     """The JSON type of a value as a message names it: an int and a float are
     both a number here, whichever the ``type`` matcher's ``integer`` takes.
 
-    Only JSON gets here, the body as parsed and operands validated as JSON, and
-    one thing jmespath hands back that is not: an expression reference
-    (``&name``), from ``not_null(&a)`` or ``to_array(&a)``. That is an
-    ``expref``, as JMESPath names its type (`_evaluation_error`)."""
+    Only JSON gets here, the body as parsed and operands validated as JSON,
+    with what a MessagePack body holds besides (bytes, a ``timestamp``, an
+    application's ``extension`` value), and one thing jmespath hands back
+    that is neither: an expression reference (``&name``), from
+    ``not_null(&a)`` or ``to_array(&a)``. That is an ``expref``, as JMESPath
+    names its type (`_evaluation_error`)."""
     match value:
         case None:
             return "null"
@@ -755,8 +825,57 @@ def json_type(value: Any) -> str:
             return "array"
         case dict():
             return "object"
+        case msgpack.Timestamp():
+            return "timestamp"
+        case msgpack.ExtType():
+            return "extension"
         case _:
             return "expref"
+
+
+# A value's JSON type (`json_type`), said in place of the value itself.
+_A_TYPE = {
+    "null": "null",
+    "boolean": "a boolean",
+    "number": "a number",
+    "string": "a string",
+    "binary": "binary",
+    "array": "an array",
+    "object": "an object",
+    "timestamp": "a timestamp",
+    "extension": "an extension value",
+    "expref": "an expression reference",
+}
+
+
+# As much as the report shows of a body (`report_formatter`).
+_VIOLATION_MAX = 1000
+
+
+def jsonschema_words(error: jsonschema.ValidationError) -> str | None:
+    """A schema violation as jsonschema words it: its message, then the
+    schema and the value that failed, pretty-printed. None where that is
+    longer than `_VIOLATION_MAX`, as a body of any size makes it: the value
+    is in it whole, and twice where the message quotes it.
+
+    A part that is too long alone is not pretty-printed to find that out:
+    pretty-printed, the schema and the value are no shorter than their
+    ``repr``. Pretty-printing recurses besides, and stops short of a value
+    nested some hundreds of levels deep, which json parses: there is no text
+    for one either, nor for an int past Python's digit limit, which a
+    connection's message may hold. Nor where printing a value raises anything
+    else: it asks the value for its ``repr()`` and whether it is empty, the
+    adapter's code where a message holds a subclass of a JSON type.
+    """
+    try:
+        if len(error.message) > _VIOLATION_MAX or any(len(repr(part)) > _VIOLATION_MAX for part in (error.schema, error.instance)):
+            return None
+        text = str(error)
+    except INTERRUPTS:
+        raise
+    except Exception:
+        return None
+    return text if len(text) <= _VIOLATION_MAX else None
 
 
 # Long enough for a small object, short enough to keep a failure one line.
@@ -770,10 +889,16 @@ def _shown(value: Any) -> str:
     forms `Redaction.message_text` finds a listed key's value in.
 
     JSON gets here, the body as parsed and operands validated as JSON, with
-    two exceptions. A template can render an int past Python's digit limit
-    (``10 ** 5000``), which no conversion to text takes. And jmespath hands
-    back an expression reference (``&name``) as it is, from ``not_null(&a)``
-    or ``to_array(&a)``, or names one in a type error (``length(&a)``).
+    three exceptions. A template can render an int past Python's digit limit
+    (``10 ** 5000``), which no conversion to text takes: it, or what holds
+    it, is named by its type (``(an array too long to show)``). jmespath
+    hands back an expression reference (``&name``) as it is, from
+    ``not_null(&a)`` or ``to_array(&a)``, or names one in a type error
+    (``length(&a)``). And a MessagePack body holds what JSON has no form
+    for: a timestamp, written as the report writes it (`timestamp_text`); an
+    application's extension value, a tuple of its code and its bytes, which
+    JSON writes as an array; and a map keyed by binary, which no JSON
+    writes, and the report shows no such body either.
     """
     if issubclass(type(value), bytes):
         size = bytes.__len__(value)
@@ -782,13 +907,201 @@ def _shown(value: Any) -> str:
     try:
         text = json.dumps(value, ensure_ascii=False, default=_shown_non_json)
     except ValueError:
-        return f"(a {json_type(value)} too long to show)"
-    except TypeError:
+        return f"({_A_TYPE[json_type(value)]} too long to show)"
+    except _NoForm:
         return "(not JSON: holds a JMESPath expression reference)"
+    except TypeError:
+        # json's own, for a key that is no text: a MessagePack map's bytes.
+        return "(not JSON: holds a map key that is not text)"
     return cut(text, _SHOWN_MAX)
+
+
+# The types of a MessagePack body that `_shown` writes as JSON writes a value
+# of another type: a timestamp as a string, an extension value as an array.
+_WRITTEN_AS_ANOTHER = frozenset({"timestamp", "extension"})
+
+
+def _shown_found(value: Any) -> str:
+    """A value found, as the line of an equality that failed writes it beside
+    the one expected: as `_shown` does, then the name of its type where that
+    is one a MessagePack body has and a scenario cannot expect, written as
+    JSON writes another (``"2023-11-14T22:13:20Z" (timestamp)``, ``[5,
+    "0x616263"] (extension)``). Without the name, a scenario that expects
+    what the line showed reads ``expected X, got X``."""
+    kind = json_type(value)
+    return f"{_shown(value)} ({kind})" if kind in _WRITTEN_AS_ANOTHER else _shown(value)
+
+
+# The same inside an array, where binary is written as the string of its hex:
+# alone it has no quotes, which tell it from one.
+_WRITTEN_AS_ANOTHER_IN_ARRAY = _WRITTEN_AS_ANOTHER | {"binary"}
+
+
+def element_written_as(array: Any, operand: Any) -> str:
+    """What the line of a ``contains`` that failed goes on with where the
+    array found holds an element that the line writes as it writes the
+    operand, and that is not equal to it: the first such element, with the
+    value that makes it so, a MessagePack timestamp, extension value or
+    binary, which is equal to no JSON (``got ["a", "2023-11-14T22:13:20Z"]
+    (a timestamp at [1])``), at its place in an element that is an object or
+    an array (``(a timestamp at [1].at)``). Without it the line reads
+    ``expected contains X, got [X]``. Nothing for any other array, or value.
+
+    ``array`` and ``operand`` are the two as the line shows them
+    (`BodyView.found`, `BodyView.expected`): what is hidden is the marker
+    there, in both alike, and named for nothing."""
+    if not isinstance(array, list):
+        return ""
+    written = _shown([operand])
+    for index, element in enumerate(array):
+        if _shown([element]) != written or json_equal(element, operand):
+            continue
+        path, value = [f"[{index}]"], element
+        for key, in_operand, in_element in _way_to_difference(operand, element):
+            step = _path_step(value, key, first=False)
+            if step is None or not (in_operand and in_element):
+                return ""
+            path.append(step)
+            value = value[key]
+        if (kind := json_type(value)) in _WRITTEN_AS_ANOTHER_IN_ARRAY:
+            return f" ({_A_TYPE[kind]} at {cut(''.join(path), _SHOWN_MAX)})"
+        return ""
+    return ""
+
+
+class _NoForm(TypeError):
+    """A value `_shown` has no form for: an expression reference."""
 
 
 def _shown_non_json(value: Any) -> str:
     if issubclass(type(value), bytes):
         return _shown(value)
-    raise TypeError(f"Cannot show {type(value).__name__} as JSON")
+    if issubclass(type(value), msgpack.Timestamp):
+        return timestamp_text(value)
+    raise _NoForm(f"Cannot show {type(value).__name__} as JSON")
+
+
+# A key JMESPath reads without quotes.
+_BARE_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def first_difference(expected: Any, actual: Any, shown_expected: Any, shown_actual: Any) -> str:
+    """What a mismatch's line goes on with where the two values are objects,
+    or arrays: the first place they differ at, as a JMESPath expression reads
+    it from either, and what each has there (``; first difference at
+    items[2].name: expected "a", got "b"``, the value found as `_shown_found`
+    writes it), ``no such key`` or ``no such element`` for the one that has
+    none. The line cuts each of the two at `_SHOWN_MAX`, which two long ones
+    are the same up to. Nothing for any other two values: they are the
+    difference.
+
+    ``expected`` and ``actual`` are not equal (`json_equal`), and a place is
+    where that finds them unequal: the first in the order the expected value
+    has its keys, then the first key the other has alone; in an array, the
+    first element that differs, then the first that one of the two has not.
+
+    ``shown_expected`` and ``shown_actual`` are the two as the line shows
+    them (`BodyView.expected`, `BodyView.found`), and what is written here is
+    read from those alone: their members, hidden where they hide them, and
+    the keys they have. So the place leads into nothing of the value found
+    that is hidden whole, whose keys and length are hidden with it
+    (`compared`). An expected value hidden whole is hidden at the place too,
+    which then leads on only where both have the key, or the element: what
+    keys a hidden value has, or how many elements, is not told.
+    """
+    path: list[str] = []
+    wanted, got = shown_expected, shown_actual
+    for key, in_expected, in_actual in _way_to_difference(expected, actual):
+        shows_expected = _shows_members(wanted, expected)
+        if not _shows_members(got, actual) or not (shows_expected or (in_expected and in_actual)):
+            break
+        if (step := _path_step(expected, key, first=not path)) is None:
+            break
+        path.append(step)
+        nothing = "no such element" if isinstance(expected, list) else "no such key"
+        if in_expected:
+            expected, wanted = expected[key], wanted[key] if shows_expected else REDACTED
+        if in_actual:
+            actual, got = actual[key], got[key]
+        if not (in_expected and in_actual):
+            return _difference_at(path, _shown(wanted) if in_expected else nothing, _shown_found(got) if in_actual else nothing)
+    return _difference_at(path, _shown(wanted), _shown_found(got)) if path else ""
+
+
+def _path_step(container: Any, key: Any, *, first: bool) -> str | None:
+    """How a JMESPath expression reads ``key`` of ``container``, an index of
+    an array or a key of an object, where it is the ``first`` step of a path
+    or a later one. None for a key that no path names: bytes, as a
+    MessagePack body may have, or a number, as a connection's message may."""
+    if isinstance(container, list):
+        return f"[{key}]"
+    if not issubclass(type(key), str):
+        return None
+    name = str.__str__(key)
+    return ("" if first else ".") + (name if _BARE_KEY.fullmatch(name) else json.dumps(name, ensure_ascii=False))
+
+
+def _difference_at(path: list[str], wanted: str, got: str) -> str:
+    """The sentence of `first_difference`: the place, cut as a value is, and
+    what each of the two has there, as written."""
+    return f"; first difference at {cut(''.join(path), _SHOWN_MAX)}: expected {wanted}, got {got}"
+
+
+# A key, or an index, of two objects or arrays, and whether each has it.
+type _Step = tuple[Any, bool, bool]
+
+
+def _way_to_difference(expected: Any, actual: Any) -> list[_Step]:
+    """The keys and indexes that lead to the first place two values that are
+    not equal (`json_equal`) differ at, through the objects and arrays both
+    have. Only the last may be one that one of the two has not. No way for
+    two values that are not both objects, or both arrays.
+
+    One walk, over what stands before the place: two large values that differ
+    near their end are compared once, as the check compared them, not once
+    more for each object the place is in. Iterative, at any depth.
+    """
+    way: list[_Step] = []
+    # The objects and arrays the way leads through so far, as the members of
+    # each that are still to compare.
+    entered: list[tuple[Any, Any, Iterator[_Step]]] = []
+    if (members := _members(expected, actual)) is not None:
+        entered.append((expected, actual, members))
+    while entered:
+        expected, actual, members = entered[-1]
+        for key, in_expected, in_actual in members:
+            if not (in_expected and in_actual):
+                return [*way, (key, in_expected, in_actual)]
+            if (inner := _members(expected[key], actual[key])) is not None:
+                way.append((key, True, True))
+                entered.append((expected[key], actual[key], inner))
+                break
+            if not json_equal(actual[key], expected[key]):
+                return [*way, (key, True, True)]
+        else:
+            # Equal: the place is further on in what holds these two.
+            entered.pop()
+            del way[-1:]
+    return []
+
+
+def _members(expected: Any, actual: Any) -> Iterator[_Step] | None:
+    """Each key of two objects, or each index of two arrays, in the order a
+    first difference is looked for: the expected value's keys, then those the
+    other has alone. None for any other two values, which `json_equal`
+    compares whole."""
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        return itertools.chain(((key, True, key in actual) for key in expected), ((key, False, True) for key in actual if key not in expected))
+    if isinstance(expected, list) and isinstance(actual, list):
+        sizes = base_len(expected), base_len(actual)
+        return ((index, index < sizes[0], index < sizes[1]) for index in range(max(sizes)))
+    return None
+
+
+def _shows_members(shown: Any, real: Any) -> bool:
+    """Whether what a line shows of an object, or of an array, has its
+    members, each as the line shows it: the marker stands for one hidden
+    whole."""
+    if isinstance(real, dict):
+        return isinstance(shown, dict) and shown.keys() == real.keys()
+    return isinstance(shown, list) and base_len(shown) == base_len(real)

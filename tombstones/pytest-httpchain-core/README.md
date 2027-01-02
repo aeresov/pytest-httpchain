@@ -1,8 +1,9 @@
 # pytest-httpchain-core (deprecated placeholder)
 
 This distribution was consolidated into the single
-[`pytest-httpchain`](https://pypi.org/project/pytest-httpchain/) package in 0.9.0
-(the former content lives at `pytest_httpchain.core` where applicable).
+[`pytest-httpchain`](https://pypi.org/project/pytest-httpchain/) package in 0.9.0.
+There is no `pytest_httpchain.core` module: the shared exception base is in
+`pytest_httpchain.errors`.
 
 The original `pytest-httpchain-core` releases were deleted from PyPI; this placeholder
 re-registers the name so it cannot be claimed by a third party, and depends on

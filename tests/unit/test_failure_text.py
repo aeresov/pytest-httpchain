@@ -7,12 +7,14 @@ from typing import Any
 
 import httpx
 import jmespath
+import jsonschema
 import msgpack
 import pytest
 
-from pytest_httpchain.failure_text import BodyView, Shown, compared, replacer
+from pytest_httpchain.failure_text import _A_TYPE, BodyView, Shown, _place, _shown, compared, element_written_as, first_difference, json_type, jsonschema_words, replacer
 from pytest_httpchain.redaction import DEFAULT_REDACTION, NO_REDACTION, Redaction
 from pytest_httpchain.redaction import REDACTED as R
+from pytest_httpchain.report_formatter import _msgpack_display
 from tests.unit.helpers import in_less_than
 
 
@@ -42,11 +44,88 @@ from tests.unit.helpers import in_less_than
         pytest.param([1], {"0": 1}, Shown(R, True), id="other-container"),
         pytest.param(1, 1.0, Shown(R, True), id="other-type"),
         pytest.param(b"s", R, Shown(R, True), id="bytes"),
+        # A MessagePack extension value is a tuple, and one value: kept, not
+        # taken apart as an array is.
+        pytest.param([msgpack.ExtType(5, b"abc"), "s"], [msgpack.ExtType(5, b"abc"), R], Shown([msgpack.ExtType(5, b"abc"), R], True), id="extension-beside-a-hidden-value"),
+        pytest.param([msgpack.ExtType(5, b"abc"), "s"], [msgpack.ExtType(5, b"abd"), R], Shown([R, R], True), id="another-extension"),
+        pytest.param({"v": (1, "s")}, {"v": (1, R)}, Shown({"v": [1, R]}, True), id="tuple"),
     ],
 )
 def test_compared(real, copy, shown):
     """A value is shown as it is where the copy has it too, else hidden:
     right or hidden, never wrong."""
+    assert compared(real, copy) == shown
+
+
+def test_compared_keeps_an_extension_value():
+    """Not as the array of its code and its data, which a line does not name
+    an extension."""
+    [kept, _] = compared([msgpack.ExtType(5, b"abc"), "s"], [msgpack.ExtType(5, b"abc"), R]).value
+    assert type(kept) is msgpack.ExtType
+
+
+class _NoLength(str):
+    """Text whose own length raises: an adapter may hand back any subclass
+    of str in a connection's message."""
+
+    def __len__(self) -> int:
+        raise RuntimeError("no length")
+
+
+class _NeverEmpty(list):
+    def __len__(self) -> int:
+        return 3
+
+
+def _no_length(_: object) -> int:
+    raise RuntimeError("no length")
+
+
+class _NoLengthBytes(bytes):
+    __len__ = _no_length
+
+
+class _NoLengthList(list):
+    __len__ = _no_length
+
+
+class _NoLengthDict(dict):
+    __len__ = _no_length
+
+
+@pytest.mark.parametrize(
+    ("real", "copy", "shown"),
+    [
+        pytest.param(_NoLength("ann"), _NoLength("ann"), Shown("ann", False), id="own-length-raises"),
+        pytest.param(_NoLength(""), R, Shown("", False), id="empty-whatever-its-own-length"),
+        pytest.param(_NeverEmpty(), R, Shown([], False), id="empty-list-whatever-its-own-length"),
+        pytest.param(_NoLengthBytes(), R, Shown(b"", False), id="empty-bytes-whose-length-raises"),
+        pytest.param(_NoLengthDict(), R, Shown({}, False), id="empty-object-whose-length-raises"),
+        pytest.param(_NoLengthBytes(b"s"), R, Shown(R, True), id="bytes-whose-length-raises"),
+        pytest.param(_NoLengthDict(a="s"), R, Shown(R, True), id="object-whose-length-raises"),
+    ],
+)
+def test_compared_asks_the_type_a_value_is_read_as_whether_it_is_empty(real, copy, shown):
+    """An empty value is shown whatever its name, and whether it is empty is
+    not asked of a subclass's own ``__len__``, which raised out of the step
+    for a text of a connection's message."""
+    assert compared(real, copy) == shown
+
+
+@pytest.mark.parametrize(
+    ("real", "copy", "shown"),
+    [
+        pytest.param(_NoLengthList(["ann", "s"]), ["ann", R], Shown(["ann", R], True), id="a-member-hidden"),
+        pytest.param(_NoLengthList(["ann"]), ["ann"], Shown(["ann"], False), id="nothing-hidden"),
+        pytest.param(_NoLengthList(["ann", "bob"]), ["ann"], Shown(R, True), id="another-length"),
+        # One that says it has none is compared by those it has.
+        pytest.param(type("_SaysEmpty", (list,), {"__len__": lambda _: 0})(["ann", "s"]), ["ann", R], Shown(["ann", R], True), id="says-it-is-empty"),
+    ],
+)
+def test_compared_asks_the_type_an_array_is_read_as_how_long_it_is(real, copy, shown):
+    """As it asks whether a value is empty: a list of a subclass whose own
+    ``__len__`` raises ended the stage with that exception where a failure
+    showed what an expression found."""
     assert compared(real, copy) == shown
 
 
@@ -736,3 +815,376 @@ def test_search_does_not_grow_with_the_secrets(made):
 )
 def test_replacer(text, forms, replaced):
     assert replacer(forms)(text) == replaced
+
+
+def _violation(schema: dict, instance: object) -> jsonschema.ValidationError:
+    [error] = jsonschema.Draft202012Validator(schema).iter_errors(instance)
+    return error
+
+
+def test_jsonschema_words_are_its_own():
+    error = _violation({"type": "string"}, 5)
+    assert jsonschema_words(error) == "5 is not of type 'string'\n\nFailed validating 'type' in schema:\n    {'type': 'string'}\n\nOn instance:\n    5"
+
+
+@pytest.mark.parametrize(
+    ("schema", "instance"),
+    [
+        # jsonschema's sentence quotes the value: `[0, 1, ...] is too long`.
+        pytest.param({"maxItems": 3}, list(range(400)), id="message"),
+        pytest.param({"required": ["phone"]}, {"items": list(range(400))}, id="value"),
+        pytest.param({"type": "string", "description": "An identifier. " * 80}, 5, id="schema"),
+    ],
+)
+def test_jsonschema_words_with_a_part_too_long_are_not_pretty_printed(monkeypatch, schema, instance):
+    """Pretty-printing a body of megabytes takes seconds, for a text that is
+    not used."""
+    error = _violation(schema, instance)
+    monkeypatch.setattr(jsonschema.ValidationError, "__str__", lambda _: pytest.fail("pretty-printed"))
+    assert jsonschema_words(error) is None
+
+
+@pytest.mark.parametrize(
+    "instance",
+    [
+        # Each part is short enough, the text is not: its lines are indented,
+        # and one item stands on each.
+        pytest.param({"items": list(range(150))}, id="pretty-printed-too-long"),
+        pytest.param({"deep": _nested(450, [])}, id="too-deep-to-pretty-print"),
+        pytest.param({"count": 10**5000}, id="int-past-the-digit-limit"),
+        # jsonschema's pretty-printing asks a value whether it is empty, and
+        # for its ``repr()``: the adapter's code, in a connection's message.
+        pytest.param({"user": _NoLengthDict(name="ann")}, id="object-whose-length-raises"),
+        pytest.param({"names": _NoLengthList(["ann"])}, id="list-whose-length-raises"),
+        pytest.param({"user": type("_NoRepr", (dict,), {"__repr__": _no_length})(name="ann")}, id="object-whose-repr-raises"),
+    ],
+)
+def test_jsonschema_words_that_cannot_be_printed(instance):
+    assert jsonschema_words(_violation({"required": ["phone"]}, instance)) is None
+
+
+def test_jsonschema_words_let_an_interrupt_of_the_adapters_code_through():
+    """A value's own ``repr()`` that calls ``pytest.exit()`` ends the run, as
+    it does anywhere else: it is not taken for a value that cannot be printed."""
+    with pytest.raises(pytest.exit.Exception, match="enough"):
+        jsonschema_words(_violation({"required": ["phone"]}, {"user": type("_Exits", (dict,), {"__repr__": lambda _: pytest.exit("enough")})(name="ann")}))
+
+
+class _Loud(str):
+    """A key whose own text is not what it is keyed by."""
+
+    def __str__(self) -> str:
+        return "LOUD"
+
+
+@pytest.mark.parametrize(
+    ("path", "place"),
+    [
+        pytest.param([], "$", id="the-body"),
+        pytest.param(["items", 0, "name"], "$.items[0].name", id="keys-and-indexes"),
+        pytest.param(["a_1", "Z9"], "$.a_1.Z9", id="digits-and-underscores-after-a-letter"),
+        # A key that JSONPath reads in brackets only.
+        pytest.param(["a b", "", "_x", "it's", "a\\b"], "$['a b']['']['_x']['it\\'s']['a\\\\b']", id="quoted-keys"),
+        pytest.param(["content-type"], "$['content-type']", id="hyphen"),
+        pytest.param(["0a", "1"], "$['0a']['1']", id="digit-first"),
+        pytest.param(["größe", "a.b"], "$['größe']['a.b']", id="not-ascii-and-a-dot"),
+        # jsonschema's own pattern ends in ``$``, which a final newline
+        # passes: it writes this one after a dot, the newline with it.
+        pytest.param(["A\n"], "$['A\n']", id="ends-in-a-newline"),
+        # The text a key is, not what a subclass's ``__str__`` makes of it.
+        pytest.param([_Loud("id"), _Loud("a b")], "$.id['a b']", id="str-subclass"),
+        # A MessagePack map's binary key, as a failure's line shows bytes.
+        pytest.param([b"raw", "id"], "$[0x726177].id", id="binary-key"),
+        pytest.param([b"\x01" * 70, 0], f"$[0x{'01' * 64}... (70 bytes)][0]", id="long-binary-key"),
+        # What else a connection's message may be keyed by.
+        pytest.param([5, None, 1.5, "id"], "$[5][null][1.5].id", id="keys-of-a-message-that-are-no-text"),
+    ],
+)
+def test_place(path, place):
+    assert _place(path) == place
+
+
+def _json_path(path: list) -> str:
+    """How the installed jsonschema writes the place ``path`` leads to."""
+    schema: dict = {"type": "null"}
+    instance: object = 5
+    for step in reversed(path):
+        schema = {"items": schema} if isinstance(step, int) else {"properties": {step: schema}}
+        instance = [5] * step + [instance] if isinstance(step, int) else {step: instance}
+    return _violation(schema, instance).json_path
+
+
+# Since 4.24.1 jsonschema writes in brackets a key that is no plain name;
+# before, every key after a dot (``$.content-type``).
+_JSONSCHEMA_BRACKETS = _json_path(["a-b"]) == "$['a-b']"
+
+
+@pytest.mark.skipif(not _JSONSCHEMA_BRACKETS, reason="this jsonschema writes every key after a dot, which the place does for a plain name alone")
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param(["items", 0, "name"], id="keys-and-indexes"),
+        pytest.param(["a_1", "Z9", 2, 0], id="digits-and-underscores-after-a-letter"),
+        pytest.param(["content-type"], id="hyphen"),
+        pytest.param(["0a", "1"], id="digit-first"),
+        pytest.param(["_x", "a b", ""], id="underscore-first-space-and-empty"),
+        pytest.param(["it's", "a\\b", "\\'"], id="quote-and-backslash"),
+        pytest.param(["größe", "a.b", "a\nb"], id="not-ascii-dot-and-newline-inside"),
+    ],
+)
+def test_place_of_text_keys_and_indexes_is_as_jsonschema_writes_it(path):
+    """The form is JSONPath's, which `ValidationError.json_path` writes too
+    since jsonschema 4.24.1: the two agree on text keys and indexes there, but
+    for a plain name that ends in a newline (`test_place`). The place is not
+    asked of jsonschema all the same: its ``json_path`` raises a TypeError
+    for a key that is no text, and before 4.24.1 wrote every key after a dot,
+    so the place reads the same whatever jsonschema is installed."""
+    assert _place(path) == _json_path(path)
+
+
+def test_place_of_plain_names_is_as_every_jsonschema_writes_it():
+    assert _place(["items", 0, "name"]) == _json_path(["items", 0, "name"]) == "$.items[0].name"
+
+
+@pytest.mark.parametrize(
+    "timestamp",
+    [
+        pytest.param(msgpack.Timestamp(0, 0), id="epoch"),
+        pytest.param(msgpack.Timestamp(1700000000, 5), id="nanoseconds"),
+        pytest.param(msgpack.Timestamp(1700000000, 120_000_000), id="milliseconds"),
+        pytest.param(msgpack.Timestamp(-1, 999_999_999), id="before-the-epoch"),
+        pytest.param(msgpack.Timestamp(2**40, 0), id="after-the-years-a-date-has"),
+        pytest.param(msgpack.Timestamp(-(2**40), 0), id="before-the-years-a-date-has"),
+        pytest.param(msgpack.Timestamp(2**62, 0), id="more-days-than-a-difference-has"),
+    ],
+)
+def test_timestamp_is_shown_as_the_report_shows_it(timestamp):
+    """A MessagePack timestamp reads the same in a failure's line and in the
+    body the report prints under it: each writes it through its own JSON
+    encoder, from the one text (`wire_codec.timestamp_text`)."""
+    assert _shown(timestamp) == json.dumps(_msgpack_display(timestamp))
+    assert _shown({"at": [timestamp]}) == json.dumps({"at": [_msgpack_display(timestamp)]})
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [
+        pytest.param(10**5000, "(a number too long to show)", id="number"),
+        pytest.param([1, 10**5000], "(an array too long to show)", id="array"),
+        pytest.param({"count": 10**5000}, "(an object too long to show)", id="object"),
+    ],
+)
+def test_value_no_conversion_to_text_takes_is_named_by_its_type(value, shown):
+    """An int past Python's digit limit, alone or in what holds it, by the
+    type with the article it takes: it read ``(a array too long to show)``."""
+    assert _shown(value) == shown
+
+
+def test_every_json_type_is_said_with_its_article():
+    """Each name `json_type` gives, as a sentence says it in a value's place."""
+    values = [None, True, 1.5, "s", b"b", [1], {"a": 1}, msgpack.Timestamp(0), msgpack.ExtType(5, b"x"), jmespath.search("to_array(&a)", {})[0]]
+    assert {json_type(value): _A_TYPE[json_type(value)] for value in values} == {
+        "null": "null",
+        "boolean": "a boolean",
+        "number": "a number",
+        "string": "a string",
+        "binary": "binary",
+        "array": "an array",
+        "object": "an object",
+        "timestamp": "a timestamp",
+        "extension": "an extension value",
+        "expref": "an expression reference",
+    }
+    for said in set(_A_TYPE.values()) - {"null", "binary"}:
+        article, noun = said.split(" ", 1)
+        assert article == ("an" if noun[0] in "aeiou" else "a"), said
+
+
+def test_timestamp_shown():
+    assert _shown(msgpack.Timestamp(1700000000, 120_000_000)) == '"2023-11-14T22:13:20.12Z"'
+    assert _shown(msgpack.Timestamp(2**40, 7)) == '"Timestamp(seconds=1099511627776, nanoseconds=7)"'
+
+
+@pytest.mark.parametrize(
+    ("expected", "actual", "difference"),
+    [
+        pytest.param({"a": 1, "b": 2}, {"a": 1, "b": 3}, "b: expected 2, got 3", id="member"),
+        pytest.param({"items": [{"n": 0}, {"n": [1, 2]}]}, {"items": [{"n": 0}, {"n": [1, 9]}]}, "items[1].n[1]: expected 2, got 9", id="nested"),
+        pytest.param([[1], [2]], [[1], [3]], "[1][0]: expected 2, got 3", id="array-of-arrays"),
+        # JSON equality, as the check's own: 1 is 1.0, true is not 1.
+        pytest.param({"a": 1, "b": True}, {"a": 1.0, "b": 1}, "b: expected true, got 1", id="json-equality"),
+        # In the order the expected value has its keys, then the keys it has not.
+        pytest.param({"b": 1, "a": 1}, {"a": 2, "b": 2}, "b: expected 1, got 2", id="expected-order"),
+        pytest.param({"a": 1, "b": None}, {"a": 1}, "b: expected null, got no such key", id="missing-key"),
+        pytest.param({"a": 1}, {"z": 0, "a": 1}, "z: expected no such key, got 0", id="unexpected-key"),
+        pytest.param({"a": 1, "b": 2}, {"z": 0, "a": 1}, "b: expected 2, got no such key", id="missing-before-unexpected"),
+        pytest.param({"a": [1, 2]}, {"a": [1]}, "a[1]: expected 2, got no such element", id="shorter"),
+        pytest.param([1], [1, {"b": 2}], '[1]: expected no such element, got {"b": 2}', id="longer"),
+        # An element that differs comes before one the other array has not.
+        pytest.param([1, 2, 3], [1, 9], "[1]: expected 2, got 9", id="differs-before-the-end"),
+        # A key JMESPath reads in quotes only.
+        pytest.param({"content-type": {"a b": 1, "": 1}}, {"content-type": {"a b": 2, "": 1}}, '"content-type"."a b": expected 1, got 2', id="quoted-keys"),
+        # Written as it is, not as the escapes JSON may write in its place.
+        pytest.param({"naïve key": 1, "größe": 1}, {"naïve key": 1, "größe": 2}, '"größe": expected 1, got 2', id="key-that-is-not-ascii"),
+        pytest.param({"größe": {"naïve key": 1}}, {"größe": {"naïve key": 2}}, '"größe"."naïve key": expected 1, got 2', id="quoted-key-that-is-not-ascii"),
+        pytest.param({"a": {"b": 1}}, {"a": [1]}, 'a: expected {"b": 1}, got [1]', id="other-kind"),
+        pytest.param({"a": "x" * 300}, {"a": None}, f'a: expected "{"x" * 199}... (302 characters), got null', id="long-value"),
+        # A key that is no text has no place in a path: the object it is in does.
+        pytest.param({"a": {"x": 1}}, {"a": {"x": 1, 2: 0}}, 'a: expected {"x": 1}, got {"x": 1, "2": 0}', id="key-that-is-no-text"),
+        # What a MessagePack body holds and a line writes as JSON writes
+        # another value is named, where it is found.
+        pytest.param(
+            {"at": "2023-11-14T22:13:20Z"},
+            {"at": msgpack.Timestamp(1700000000, 0)},
+            'at: expected "2023-11-14T22:13:20Z", got "2023-11-14T22:13:20Z" (timestamp)',
+            id="timestamp-found",
+        ),
+        pytest.param({"v": [5, "0x616263"]}, {"v": msgpack.ExtType(5, b"abc")}, 'v: expected [5, "0x616263"], got [5, "0x616263"] (extension)', id="extension-found"),
+        pytest.param({"a": 1}, {"a": 1, "at": msgpack.Timestamp(0, 0)}, 'at: expected no such key, got "1970-01-01T00:00:00Z" (timestamp)', id="timestamp-unexpected"),
+    ],
+)
+def test_first_difference(expected, actual, difference):
+    assert first_difference(expected, actual, expected, actual) == f"; first difference at {difference}"
+
+
+_STAMP = msgpack.Timestamp(1700000000, 0)
+_STAMP_TEXT = "2023-11-14T22:13:20Z"
+
+
+@pytest.mark.parametrize(
+    ("array", "operand", "said"),
+    [
+        pytest.param([1, _STAMP, _STAMP], _STAMP_TEXT, " (a timestamp at [1])", id="timestamp"),
+        pytest.param([msgpack.ExtType(5, b"abc")], [5, "0x616263"], " (an extension value at [0])", id="extension"),
+        pytest.param([b"\x00\xff"], "0x00ff", " (binary at [0])", id="binary"),
+        pytest.param([{"at": _STAMP, "n": 1}], {"at": _STAMP_TEXT, "n": 1}, " (a timestamp at [0].at)", id="in-an-object"),
+        pytest.param([[0, [_STAMP]]], [0, [_STAMP_TEXT]], " (a timestamp at [0][1][0])", id="in-an-array"),
+        pytest.param([{"content-type": {"größe": b"\x01"}}], {"content-type": {"größe": "0x01"}}, ' (binary at [0]."content-type"."größe")', id="quoted-keys"),
+        # An element that shows as the operand does, a sentence's secret
+        # hidden in both, is not the one: the next may be.
+        pytest.param(
+            [{"at": _STAMP_TEXT, "error": f"'{R}' is too short"}, {"at": _STAMP, "error": f"'{R}' is too short"}],
+            {"at": _STAMP_TEXT, "error": f"'{R}' is too short"},
+            " (a timestamp at [1].at)",
+            id="after-one-that-shows-the-same",
+        ),
+        # Two long values are cut to the same text: no place is named where
+        # the two differ by a key.
+        pytest.param([{"a": "x" * 300, "b": 1}], {"a": "x" * 300, "c": 1}, "", id="cut-alike"),
+        # Nor where they differ by what JSON has: the first that is written as
+        # the operand is the one told of, or none.
+        pytest.param([{"a": "x" * 300, "b": "y" * len(_STAMP_TEXT)}, {"a": "x" * 300, "b": _STAMP}], {"a": "x" * 300, "b": _STAMP_TEXT}, "", id="first-of-two-cut-alike"),
+        # No path names a binary key.
+        pytest.param([{b"k": _STAMP}], {b"k": _STAMP_TEXT}, "", id="under-a-binary-key"),
+        # Written otherwise than the operand: nothing to tell apart.
+        pytest.param([_STAMP], "2023", "", id="another-text"),
+        pytest.param([{"at": _STAMP}], {"at": _STAMP_TEXT, "n": 1}, "", id="another-object"),
+        pytest.param([b"\x00\xff"], "0X00FF", "", id="another-hex"),
+        pytest.param(["a", 1], "b", "", id="json-alone"),
+        # Hidden: the marker is a string, and says nothing of what it hides.
+        pytest.param([R], R, "", id="hidden"),
+        pytest.param([{"at": _STAMP, "token": R}], R, "", id="operand-hidden"),
+        # No array: the value is the difference.
+        pytest.param(_STAMP, _STAMP_TEXT, "", id="no-array"),
+        pytest.param({"at": _STAMP}, "at", "", id="object"),
+    ],
+)
+def test_element_written_as(array, operand, said):
+    """What a failed ``contains`` says of the first element its line writes
+    as it writes the operand: the type of the value that is none, and its
+    place."""
+    assert element_written_as(array, operand) == said
+
+
+def test_element_written_as_cuts_a_long_place():
+    deep_stamp, deep_text = _nested(200, _STAMP), _nested(200, _STAMP_TEXT)
+    assert element_written_as([deep_stamp], deep_text) == f" (a timestamp at [0]{'[0]' * 65}[0... (603 characters))"
+
+
+@pytest.mark.parametrize(
+    ("expected", "actual"),
+    [
+        pytest.param(1, 2, id="numbers"),
+        pytest.param("a", {"a": 1}, id="text-and-object"),
+        pytest.param({"a": 1}, [1], id="object-and-array"),
+        pytest.param({"a": 1}, {"a": 1, 2: 0}, id="key-that-is-no-text"),
+        # Nothing to look for.
+        pytest.param({"a": [1, {}]}, {"a": [1.0, {}]}, id="equal"),
+    ],
+)
+def test_first_difference_of_values_with_no_place_to_name(expected, actual):
+    """The two values are the difference, and the message has them."""
+    assert first_difference(expected, actual, expected, actual) == ""
+
+
+def test_first_difference_at_a_long_path_is_cut():
+    expected, actual = _nested(200, 1), _nested(200, 2)
+    assert first_difference(expected, actual, expected, actual) == f"; first difference at {'[0]' * 66}[0... (600 characters): expected 1, got 2"
+
+
+def test_first_difference_never_recurses():
+    expected, actual = _nested(100_000, {"a": 1}), _nested(100_000, {"a": 2})
+    assert first_difference(expected, actual, expected, actual) == f"; first difference at {'[0]' * 66}[0... (300002 characters): expected 1, got 2"
+
+
+def test_first_difference_compares_what_stands_before_it_once():
+    """Not once more for each object the place is in, which grows with the
+    square of the depth: a minute here."""
+
+    def comb(end: int) -> object:
+        value: object = end
+        for _ in range(300):
+            value = {"same": list(range(2_000)), "other": value}
+        return value
+
+    expected, actual = comb(1), comb(2)
+    # Under half a second of processor time for the one walk, over twenty
+    # for one that compares at every level again.
+    with in_less_than(3):
+        difference = first_difference(expected, actual, expected, actual)
+    assert difference == f"; first difference at {'other.' * 33}ot... (1799 characters): expected 1, got 2"
+
+
+@pytest.mark.parametrize(
+    ("expected", "actual", "shown_expected", "shown_actual", "difference"),
+    [
+        pytest.param({"t": "a", "n": 1}, {"t": "b", "n": 1}, {"t": R, "n": 1}, {"t": R, "n": 1}, f't: expected "{R}", got "{R}"', id="hidden-members"),
+        pytest.param({"t": "a", "n": 1}, {"t": "a", "n": 2}, {"t": R, "n": 1}, {"t": R, "n": 2}, "n: expected 1, got 2", id="after-a-hidden-member"),
+        pytest.param(
+            {"url": "https://a.test/?token=a"},
+            {"url": "https://b.test/?token=b"},
+            {"url": "https://a.test/?token=a"},
+            {"url": f"https://b.test/?token={R}"},
+            f'url: expected "https://a.test/?token=a", got "https://b.test/?token={R}"',
+            id="hidden-in-part",
+        ),
+        # The expected value is hidden whole: so is what it has at the place.
+        pytest.param({"user": "bob", "n": [1, 2]}, {"user": "bob", "n": [1, 3]}, R, {"user": "bob", "n": [1, 3]}, f'n[1]: expected "{R}", got 3', id="expected-hidden-whole"),
+        pytest.param({"a": {"b": 1}}, {"a": {"b": 2}}, {"a": R}, {"a": {"b": 2}}, f'a.b: expected "{R}", got 2', id="expected-hidden-below"),
+        # No key or length of a hidden value is told: the place is as far as
+        # the two hold the same keys.
+        pytest.param({"a": {"b": 1, "c": 2}}, {"a": {"b": 1}}, R, {"a": {"b": 1}}, f'a: expected "{R}", got {{"b": 1}}', id="expected-hidden-with-another-key"),
+        pytest.param({"a": {"b": 1}}, {"a": {"b": 1, "c": 2}}, R, {"a": {"b": 1, "c": 2}}, f'a: expected "{R}", got {{"b": 1, "c": 2}}', id="expected-hidden-without-a-key"),
+        pytest.param({"a": [1]}, {"a": [1, 2]}, R, {"a": [1, 2]}, f'a: expected "{R}", got [1, 2]', id="expected-hidden-of-another-length"),
+        # What the message hides whole of the value found, no path leads into.
+        pytest.param({"user": {"id": 1}}, {"user": {"id": 2}}, {"user": {"id": 1}}, {"user": R}, f'user: expected {{"id": 1}}, got "{R}"', id="found-hidden-below"),
+        pytest.param({"user": {"id": 1}}, {"user": {"id": 2}}, R, {"user": R}, f'user: expected "{R}", got "{R}"', id="both-hidden-below"),
+    ],
+)
+def test_first_difference_shows_what_the_message_shows(expected, actual, shown_expected, shown_actual, difference):
+    """The place is where the values differ. What stands there is read from
+    the two as the message shows them: hidden where they are."""
+    assert first_difference(expected, actual, shown_expected, shown_actual) == f"; first difference at {difference}"
+
+
+@pytest.mark.parametrize(
+    ("expected", "actual", "shown_expected", "shown_actual"),
+    [
+        pytest.param({"id": 1}, {"id": 2}, {"id": 1}, R, id="found-hidden-whole"),
+        pytest.param({"id": 1}, {"id": 2}, R, R, id="both-hidden-whole"),
+        pytest.param({"id": 1, "x": 0}, {"id": 1}, R, {"id": 1}, id="expected-hidden-with-another-key"),
+        pytest.param([1, 2], [1], R, [1], id="expected-hidden-of-another-length"),
+    ],
+)
+def test_first_difference_in_a_hidden_value_is_not_named(expected, actual, shown_expected, shown_actual):
+    assert first_difference(expected, actual, shown_expected, shown_actual) == ""

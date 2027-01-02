@@ -9,7 +9,7 @@ rely on. The hooks that call it are in `scenario_hooks`.
 
 import sys
 import warnings
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
 import pytest
 
@@ -44,15 +44,100 @@ type ChainKey = tuple[tuple[str, int], ...]
 CHAIN_KEY: pytest.StashKey[ChainKey] = pytest.StashKey()
 
 
-def high_scoped_params(item: pytest.Item) -> dict[str, int]:
-    """The param index of each parametrized fixture above function scope in the
-    item's closure, read the way pytest's own param-major reordering reads them
-    (``_arg2scope`` is private, but it is what pytest keys that reordering by).
-    Stage ``parametrize`` is function-scoped, so it never appears here."""
+def param_scopes(item: pytest.Item) -> dict[str, str]:
+    """The scope of each name ``item`` has a param for, a fixture's own
+    ``params`` and a ``parametrize`` alike: an indirect parametrize's in place
+    of its fixture's. An item without params has none.
+
+    Read the way pytest's own param-major reordering reads them: the
+    callspec's ``_arg2scope`` is private, but it is what pytest keys that
+    reordering by. Nothing public tells them, and a scenario's chains hang on
+    them, so a pytest without it is refused by name.
+    """
     callspec = getattr(item, "callspec", None)
     if callspec is None:
         return {}
-    return {name: index for name, index in callspec.indices.items() if callspec._arg2scope[name].value != "function"}
+    scopes = getattr(callspec, "_arg2scope", None)
+    if scopes is None:
+        raise pytest.Collector.CollectError(
+            f"With pytest {pytest.__version__}, pytest-httpchain cannot tell the scope of a test's parameters: "
+            f"it reads them from the callspec's '_arg2scope', which {type(callspec).__name__} does not have"
+        )
+    return {name: scope.value for name, scope in scopes.items()}
+
+
+def call_positions(metafunc: pytest.Metafunc) -> list[tuple[object, dict[str, int]]]:
+    """Each call the ``pytest_generate_tests`` hooks have made of
+    ``metafunc``'s test, as pytest's callspec, with where each of its
+    parameters stands in its ``parametrize`` call: what the callspec has for
+    ``indices`` once the hooks have run. Copied, as pytest then writes into
+    the same ones (`number_direct_params`).
+
+    The calls are the metafunc's ``_calls``, which is private, and every
+    plugin's ``parametrize`` ends up there. Nothing public tells where a
+    call's value stands among its parameter sets. A pytest without it has
+    none to give, and the items that need theirs are refused
+    (`number_direct_params`).
+    """
+    return [(callspec, dict(callspec.indices)) for callspec in getattr(metafunc, "_calls", ())]
+
+
+# Where each of an item's parameters stands in its ``parametrize`` call, by
+# name (`number_direct_params`).
+_PARAM_SETS: pytest.StashKey[Mapping[str, int]] = pytest.StashKey()
+
+
+def number_direct_params(items: Iterable[pytest.Item], recorded: Iterable[tuple[object, Mapping[str, int]]]) -> None:
+    """Give each item of ``items``, a scenario's as collected, the positions
+    ``recorded`` has for its call (`call_positions`, of each of the
+    scenario's stages), for `high_scoped_params`: which parameter set it has
+    of each name.
+
+    pytest's own index of a value that a ``parametrize`` gives a test in place
+    of a fixture counts the test's calls, not the parameter sets
+    (``Metafunc._recompute_direct_params_indices``): with ``tenant`` over two
+    values for the class and a stage ``parametrize`` of two, ``create[b-t1]``
+    has 2 where ``read[t1]`` has 0. By that index it was a chain of its own,
+    run after ``read[t1]`` and from fresh state. Where the value stands among
+    those of its ``parametrize`` call is its parameter set, whatever
+    multiplies the stage's calls, and whatever the value is: one listed twice
+    is two sets, two runs of the scenario, be the two one object or not. A
+    fixture's own ``params`` and an indirect ``parametrize`` have that
+    position for an index.
+
+    An item is given those of its callspec, the object the hooks made. Where
+    that is not among the recorded, as with a pytest that keeps the calls
+    elsewhere, pytest's index is all there is, and an item parametrized above
+    function scope is refused, by the name the calls are read under, as one is
+    without its scopes (`param_scopes`). Nothing hangs on where a
+    function-scoped value stands.
+    """
+    positions = {id(callspec): of_call for callspec, of_call in recorded}
+    for item in items:
+        if (callspec := getattr(item, "callspec", None)) is None:
+            continue
+        if (of_call := positions.get(id(callspec))) is not None:
+            item.stash[_PARAM_SETS] = of_call
+        elif any(scope != "function" for scope in param_scopes(item).values()):
+            raise pytest.Collector.CollectError(
+                f"With pytest {pytest.__version__}, pytest-httpchain cannot tell which parameter set '{item.name}' has: "
+                "its call was not in the metafunc's '_calls' when the pytest_generate_tests hooks had run"
+            )
+
+
+def high_scoped_params(item: pytest.Item) -> dict[str, int]:
+    """Which parameter set the item has of each name parametrized above
+    function scope in its closure (`param_scopes`): where its value stands in
+    its ``parametrize`` call, as `number_direct_params` gave it, or pytest's
+    index for an item that was given none, one collected some other way than
+    by its scenario's class. Stage ``parametrize`` is function-scoped, so it
+    never appears here."""
+    callspec = getattr(item, "callspec", None)
+    if callspec is None:
+        return {}
+    scopes = param_scopes(item)
+    numbers = callspec.indices | item.stash.get(_PARAM_SETS, {})
+    return {name: number for name, number in numbers.items() if scopes[name] != "function"}
 
 
 def chain_args(items: Iterable[pytest.Item]) -> dict[type[Carrier], frozenset[str]]:
@@ -210,13 +295,12 @@ def warn_on_params_varying_across_stages(cls: type[Carrier], items: list[pytest.
     params: dict[str, set[int]] = {}
     scopes: dict[str, str] = {}
     for item in items:
-        if (callspec := getattr(item, "callspec", None)) is None:
-            continue
+        item_scopes = param_scopes(item)
         for name, index in high_scoped_params(item).items():
             if name not in split_by:
                 stages.setdefault(name, set()).add(stage_index(item))
                 params.setdefault(name, set()).add(index)
-                scopes[name] = callspec._arg2scope[name].value
+                scopes[name] = item_scopes[name]
     scenario = cls.scenario
     for name, indices in stages.items():
         if scenario is None or len(indices) < 2 or len(params[name]) < 2:

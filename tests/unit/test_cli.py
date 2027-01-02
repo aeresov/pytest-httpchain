@@ -1,9 +1,12 @@
 """Unit tests for the pytest-httpchain CLI."""
 
 import importlib.metadata
+import io
 import json
 import os
 import re
+import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -12,7 +15,8 @@ import typer
 import typer.rich_utils
 from typer.testing import CliRunner
 
-from pytest_httpchain.cli import _output_option, app
+import pytest_httpchain.cli as cli_module
+from pytest_httpchain.cli import _output_option, _read_stdin, app
 from pytest_httpchain.schema import build_schema
 from tests.unit.helpers import TOO_DEEP_TO_PARSE, TOO_DEEP_TO_WALK, on_bounded_stack
 
@@ -53,18 +57,35 @@ def project(tmp_path) -> Path:
 
 
 @pytest.fixture
+def imported_anew():
+    """Names a module `validate --deep` imports in the test: not in
+    ``sys.modules`` as the test starts, and none left there after it."""
+    names: list[str] = []
+
+    def anew(name: str) -> None:
+        names.append(name)
+        sys.modules.pop(name, None)
+
+    yield anew
+    for name in names:
+        sys.modules.pop(name, None)
+
+
+# The scenarios below are named as pytest collects one: `validate` notes a
+# named file it would not collect.
+@pytest.fixture
 def ok_scenario(tmp_path) -> Path:
-    return _write(tmp_path / "ok.json", {"stages": [_stage("s", "https://x.test/a")]})
+    return _write(tmp_path / "test_ok.http.json", {"stages": [_stage("s", "https://x.test/a")]})
 
 
 @pytest.fixture
 def dup_scenario(tmp_path) -> Path:
-    return _write(tmp_path / "bad.json", {"stages": [_stage("dup", "https://x.test/a"), _stage("dup", "https://x.test/b")]})
+    return _write(tmp_path / "test_bad.http.json", {"stages": [_stage("dup", "https://x.test/a"), _stage("dup", "https://x.test/b")]})
 
 
 @pytest.fixture
 def warn_scenario(tmp_path) -> Path:
-    return _write(tmp_path / "warn.json", {"stages": [_stage("s", "https://x.test/{{ ghost }}")]})
+    return _write(tmp_path / "test_warn.http.json", {"stages": [_stage("s", "https://x.test/{{ ghost }}")]})
 
 
 @pytest.fixture
@@ -471,14 +492,14 @@ def test_validate_warnings(warn_scenario, args, exit_code, status):
 def test_validate_invalid_expression(tmp_path, top, stage_url, exit_code, line):
     """A lone surrogate is printed escaped: the parser's UnicodeEncodeError
     crashed validation, and the character itself crashed printing."""
-    scenario = _write(tmp_path / "x.json", {**top, "stages": [_stage("s", stage_url)]})
+    scenario = _write(tmp_path / "test_x.http.json", {**top, "stages": [_stage("s", stage_url)]})
     result = runner.invoke(app, ["validate", str(scenario)])
     assert result.exit_code == exit_code, result.output
     assert result.output.splitlines(keepends=True)[1:] == [line]
 
 
 def test_validate_multiple_files_one_bad_exits_one(ok_scenario, dup_scenario):
-    """Sorted by path (bad.json before ok.json), not in the order given, and a
+    """Sorted by path (test_bad before test_ok), not in the order given, and a
     summary closing a run over more than one file."""
     result = runner.invoke(app, ["validate", str(ok_scenario), str(dup_scenario)])
     assert result.exit_code == 1, result.output
@@ -544,6 +565,35 @@ def test_validate_deep_with_a_syspath_that_leads_to_itself(project):
     (project / "loop").symlink_to(project / "loop")
     result = runner.invoke(app, ["validate", "--deep", "--syspath", str(project / "loop"), str(f)])
     assert (result.exit_code, result.output) == (0, f"{f}: OK\n")
+
+
+def _calls(function: str) -> dict:
+    return {"stages": [_stage("s", "https://x.test/a", response=[{"verify": {"status": 200, "user_functions": [function]}}])]}
+
+
+def test_validate_deep_imports_from_the_pythonpath_pytest_reads(project, imported_anew):
+    """A module in a directory the project's `pythonpath` names is found as a
+    run finds it, with no `--syspath` naming the directory again: it was
+    HTTPCHAIN022, "No module named", failing `--strict` on a suite that
+    passes."""
+    imported_anew("deep_pythonpath_cli_probe")
+    (project / "pytest.ini").write_text("[pytest]\npythonpath = helpers\n")
+    (project / "helpers").mkdir()
+    (project / "helpers" / "deep_pythonpath_cli_probe.py").write_text("def check(response):\n    return True\n")
+    f = _write(project / "test_deep.http.json", _calls("deep_pythonpath_cli_probe:check"))
+    result = runner.invoke(app, ["validate", "--deep", "--strict", str(f)])
+    assert (result.exit_code, result.output) == (0, f"{f}: OK\n")
+
+
+def test_validate_deep_stops_on_a_pythonpath_pytest_would_refuse(project):
+    """Before anything is checked, as on a depth it would refuse; a run that
+    imports nothing does not read the setting."""
+    (project / "pytest.ini").unlink()
+    (project / "pytest.toml").write_text('[pytest]\npythonpath = "helpers"\n')
+    f = _write(project / "test_deep.http.json", OK)
+    assert runner.invoke(app, ["validate", str(f)]).output == f"{f}: OK\n"
+    result = runner.invoke(app, ["validate", "--deep", str(f)])
+    assert (result.exit_code, result.stdout, result.stderr) == (1, "", f"error: {project / 'pytest.toml'}: pythonpath must be a list of strings, not str: 'helpers'\n")
 
 
 # --- validate over directories ---
@@ -696,6 +746,24 @@ def test_validate_json_lists_the_files_found_and_the_empty_directory(project):
     ]
 
 
+def test_validate_deep_check_that_raises_is_a_finding_of_its_file(project, imported_anew):
+    """What a deep check raises for one file (here reading a function from a
+    module that makes its attributes on demand, with code that raises) is
+    that file's finding: the JSON report is still one, and the files after it
+    are still checked. It ended the run with a traceback."""
+    imported_anew("deep_lazy_cli_probe")
+    (project / "deep_lazy_cli_probe.py").write_text("def __getattr__(name):\n    raise RuntimeError('lazy loader is not configured')\n")
+    calls = _stage("s", "https://x.test/a", response=[{"verify": {"status": 200, "user_functions": ["deep_lazy_cli_probe:check"]}}])
+    _tree(project, {"test_a.http.json": {"stages": [calls]}, "test_b.http.json": WARNS})
+    result = runner.invoke(app, ["validate", "--deep", "--syspath", str(project), "--format", "json", str(project)])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert [(entry["path"], [(d["code"], d["message"]) for d in entry["result"]["diagnostics"]]) for entry in payload["files"]] == [
+        (str(project / "test_a.http.json"), [("HTTPCHAIN022", "Cannot finish checking the user functions: RuntimeError: lazy loader is not configured")]),
+        (str(project / "test_b.http.json"), [("HTTPCHAIN003", "Stage 's': request references potentially undefined variable(s): ['ghost']")]),
+    ]
+
+
 @pytest.mark.parametrize(
     ("ini", "args", "found"),
     [
@@ -735,6 +803,156 @@ def test_validate_directory_with_a_configuration_pytest_rejects_exits_one(tmp_pa
     assert runner.invoke(app, ["validate", str(tmp_path / "test_a.http.json")]).exit_code == 0
 
 
+# --- validate: a file named that pytest would not collect ---
+
+
+def _not_collected(suffix: str = "http") -> str:
+    return f"  note: pytest would not collect this file: it is not named test_<name>.{suffix}.json or test_<name>.{suffix}.jsonc\n"
+
+
+@pytest.mark.parametrize(
+    ("ini", "args", "name", "suffix"),
+    [
+        pytest.param("[pytest]\n", [], "test_login.http.json", None, id="collected"),
+        pytest.param("[pytest]\n", [], "test_login.http.jsonc", None, id="collected-jsonc"),
+        pytest.param("[pytest]\n", [], "login.http.json", "http", id="no-test-prefix"),
+        pytest.param("[pytest]\n", [], "test_login.json", "http", id="no-suffix"),
+        pytest.param("[pytest]\n", [], "test_.http.json", "http", id="no-name"),
+        # By the suffix pytest's configuration sets for the paths, or --suffix.
+        pytest.param("[pytest]\nhttpchain_suffix = api\n", [], "test_login.http.json", "api", id="not-the-configured-suffix"),
+        pytest.param("[pytest]\nhttpchain_suffix = api\n", [], "test_login.api.json", None, id="configured-suffix"),
+        pytest.param("[pytest]\n", ["--suffix", "api"], "test_login.http.json", "api", id="not-the-suffix-given"),
+        pytest.param("[pytest]\nhttpchain_suffix = api\n", ["--suffix", "http"], "test_login.http.json", None, id="suffix-given-over-configured"),
+    ],
+)
+def test_validate_notes_a_file_pytest_would_not_collect(tmp_path, ini, args, name, suffix):
+    """A file named is validated whatever its name, and passed as `OK` though
+    `pytest` runs nothing from it: a note says so, naming the name pytest
+    collects by. No finding: the exit code is the same, under --strict too."""
+    (tmp_path / "pytest.ini").write_text(ini)
+    f = _write(tmp_path / name, OK)
+    result = runner.invoke(app, ["validate", "--strict", *args, str(f)])
+    assert (result.exit_code, result.output) == (0, f"{f}: OK\n" + (_not_collected(suffix) if suffix else ""))
+
+
+def test_validate_notes_it_after_the_findings_and_for_a_named_file_only(project):
+    """After the file's findings, the extension's HTTPCHAIN013 among them,
+    before the summary. A file a directory search found is collected, and a
+    path that names nothing to check is no file."""
+    _tree(project, {"suite/test_a.http.json": OK, "notes.txt": WARNS, "login.http.json": DUPLICATE})
+    (project / "empty").mkdir()
+    result = runner.invoke(app, ["validate", *(str(project / name) for name in ("suite", "notes.txt", "login.http.json", "empty", "missing.json"))])
+    assert result.exit_code == 1, result.output
+    assert result.output == (
+        f"{project / 'empty'}: INVALID\n"
+        f"  error [HTTPCHAIN039]: No scenario files named test_<name>.http.json or test_<name>.http.jsonc in directory: {project / 'empty'}\n"
+        f"{project / 'login.http.json'}: INVALID\n"
+        "  error [HTTPCHAIN001]: Duplicate stage names found: ['dup'] (at stages)\n"
+        f"{_not_collected()}"
+        f"{project / 'missing.json'}: INVALID\n"
+        f"  error [HTTPCHAIN010]: File not found: {project / 'missing.json'}\n"
+        f"{project / 'notes.txt'}: OK with warnings\n"
+        f"  warning [HTTPCHAIN013]: File has extension '.txt' but expected '.json' or '.jsonc'. Consider renaming to use one of these extensions. (at {project / 'notes.txt'})\n"
+        "  warning [HTTPCHAIN003]: Stage 's': request references potentially undefined variable(s): ['ghost'] (at stages[0].request)\n"
+        f"{_not_collected()}"
+        f"{project / 'suite' / 'test_a.http.json'}: OK\n"
+        "3 files checked, 1 with errors, 1 with warnings, 1 path not found, 1 directory without scenario files\n"
+    )
+
+
+def _two_projects(tmp_path: Path) -> dict[str, Path]:
+    """Projects ``a`` and ``b`` side by side, ``b`` collecting by the suffix
+    ``api``: the scenario each one's pytest collects, by its project."""
+    for directory in tmp_path.parents:
+        if any((directory / name).is_file() for name in ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg", "setup.py")):
+            pytest.skip(f"{directory} holds a configuration file or a setup.py")
+    files = {}
+    for project, suffix in (("a", "http"), ("b", "api")):
+        (tmp_path / project).mkdir()
+        (tmp_path / project / "pytest.ini").write_text(f"[pytest]\nhttpchain_suffix = {suffix}\n")
+        files[project] = _write(tmp_path / project / f"test_x.{suffix}.json", OK)
+    return files
+
+
+@pytest.mark.parametrize("order", ["ab", "ba"])
+def test_validate_notes_a_file_of_another_project_by_its_own_suffix(tmp_path, order):
+    """Files of two projects in one run: each is judged by the suffix its
+    own project's configuration sets, as its references are held to that
+    project's root. By the run's, the first project's, the other one's file
+    was noted as one pytest would not collect, which a run in its project
+    does, and which of the two was noted turned on the order given."""
+    files = _two_projects(tmp_path)
+    stray = _write(tmp_path / "b" / "test_y.http.json", OK)
+    result = runner.invoke(app, ["validate", *(str(files[project]) for project in order), str(stray)])
+    assert (result.exit_code, result.output) == (0, f"{files['a']}: OK\n{files['b']}: OK\n{stray}: OK\n{_not_collected('api')}3 files checked, 0 with errors, 0 with warnings\n")
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        # One suffix for the run, as `-o httpchain_suffix=` is for pytest's.
+        pytest.param(lambda root: ["--suffix", "http"], id="suffix-given"),
+        # One root for every file, whether or not it holds the file, so one
+        # configuration: the first path's.
+        pytest.param(lambda root: ["--root-path", str(root / "a")], id="root-given"),
+    ],
+)
+def test_validate_notes_every_file_by_the_runs_suffix_where_an_option_sets_one(tmp_path, option):
+    """An option that says what the run is holds for every file, the other
+    project's too, as it does for the root and the depth of its references."""
+    files = _two_projects(tmp_path)
+    result = runner.invoke(app, ["validate", *option(tmp_path), str(files["a"]), str(files["b"])])
+    assert (result.exit_code, result.output) == (0, f"{files['a']}: OK\n{files['b']}: OK\n{_not_collected('http')}2 files checked, 0 with errors, 0 with warnings\n")
+
+
+def test_validate_notes_a_project_inside_the_runs_root_by_the_roots_suffix(project):
+    """A service with its own configuration inside a root that has one: one
+    pytest run on these paths reads the root's alone and collects by its
+    suffix, so the service's file, which a run in the service collects, is
+    noted. Alone, it is judged by its own project's."""
+    _tree(project, {"tests/test_x.http.json": OK, "services/x/test_x.api.json": OK})
+    (project / "services" / "x" / "pytest.ini").write_text("[pytest]\nhttpchain_suffix = api\n")
+    outer, inner = project / "tests" / "test_x.http.json", project / "services" / "x" / "test_x.api.json"
+    result = runner.invoke(app, ["validate", str(outer), str(inner)])
+    assert (result.exit_code, result.output) == (0, f"{inner}: OK\n{_not_collected('http')}{outer}: OK\n2 files checked, 0 with errors, 0 with warnings\n")
+    assert runner.invoke(app, ["validate", str(inner)]).output == f"{inner}: OK\n"
+
+
+def test_validate_json_payload_holds_no_note(project):
+    """The payload has findings only, and its shape is unchanged."""
+    f = _write(project / "login.http.json", OK)
+    result = runner.invoke(app, ["validate", "--format", "json", str(f)])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert (list(payload), list(payload["files"][0]), payload["files"][0]["result"]["diagnostics"]) == (["valid", "strict", "files"], ["path", "result"], [])
+    assert "would not collect" not in result.output
+
+
+def test_validate_notes_nothing_when_the_suffix_cannot_be_read(tmp_path):
+    """Files named alone need no suffix: a configuration pytest could not
+    read, or a suffix it would refuse, does not stop the run, which cannot
+    say what pytest would collect."""
+    (tmp_path / "pytest.ini").write_text("[pytest]\nhttpchain_suffix = a.b\n")
+    f = _write(tmp_path / "login.http.json", OK)
+    result = runner.invoke(app, ["validate", str(f)])
+    assert (result.exit_code, result.output) == (0, f"{f}: OK\n")
+
+
+def test_validate_notes_nothing_when_the_current_directory_cannot_be_read(project, monkeypatch):
+    """The same where what cannot be read is the directory the command runs
+    in (deleted under it), which the suffix's configuration is looked for
+    from where the paths have none: a run whose options left it nothing to
+    read there ended in the note's FileNotFoundError."""
+    f = _write(project / "login.http.json", OK)
+
+    def deleted(paths):
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(cli_module, "configured_suffix", deleted)
+    result = runner.invoke(app, ["validate", "--root-path", str(project), "--ref-parent-traversal-depth", "3", str(f)])
+    assert (result.exit_code, result.output) == (0, f"{f}: OK\n")
+
+
 # --- schema / resolve ---
 
 
@@ -761,8 +979,8 @@ def test_resolve_missing_ref_exits_one(include_scenario, tmp_path):
 @pytest.mark.parametrize(
     ("shared", "sibling", "where"),
     [
-        pytest.param({"status": ["2xx"]}, {"status": [404]}, "verify.status", id="status"),
-        pytest.param({"jmespath": {"tags": ["a"]}}, {"jmespath": {"tags": ["b"]}}, "verify.jmespath.tags", id="jmespath-expectation"),
+        pytest.param({"status": ["2xx"]}, {"status": [404]}, "stages[0].response[0].verify.status", id="status"),
+        pytest.param({"jmespath": {"tags": ["a"]}}, {"jmespath": {"tags": ["b"]}}, "stages[0].response[0].verify.jmespath.tags", id="jmespath-expectation"),
     ],
 )
 def test_resolve_merges_whole_values_as_collection_does(tmp_path, shared, sibling, where):
@@ -774,7 +992,7 @@ def test_resolve_merges_whole_values_as_collection_does(tmp_path, shared, siblin
     scenario = _write(tmp_path / "test_x.http.json", {"stages": [{**_stage("s", "https://x.test/a"), "response": [step]}]})
     result = runner.invoke(app, ["resolve", str(scenario)])
     assert result.exit_code == 1
-    assert result.stderr == f"error: Merge conflict at {where}\n"
+    assert result.stderr == f"error: Merge conflict at {where} between $merge 'common.json#/ok' and the keys beside it: a reference adds and never overrides\n"
 
 
 @pytest.mark.parametrize("command", ["resolve", "show", "graph"])
@@ -1261,6 +1479,37 @@ def test_import_reports_the_validators_warnings():
             "error: The curl command reads the file 'a\\x00b', which cannot be: no file name holds a NUL character\n",
             id="nul-in-file-name",
         ),
+        # A "Copy as cURL (cmd)" with plain quotes, pasted after the command
+        # in a POSIX shell: its first line arrives, the ^ that ended it a
+        # word. It was imported as the URL http://^ for validation to refuse.
+        pytest.param(
+            ["curl", "https://x.test/a", "^"],
+            """error: The command looks like a curl command for Windows' cmd.exe (a browser's "Copy as cURL (cmd)"), not a curl command for a POSIX shell such as bash, """
+            """which is what the import reads: copy the request as "cURL (bash)" (read as one for a POSIX shell: The curl command's URL '^' is no URL)\n""",
+            id="cmd-copy-words",
+        ),
+        # A command for bash whose data starts with a ^ is no such copy.
+        pytest.param(["curl", "-d", "^ERROR", "ws://x.test/grep"], "error: The curl command's URL 'ws://x.test/grep' is not http or https\n", id="caret-in-bash-words"),
+        # The first line of a curl.exe command for PowerShell, its ` a word
+        # where curl takes a URL. It was imported, the ` as a second stage's
+        # URL http://`, and the scenario passed validate.
+        pytest.param(
+            ["curl.exe", "https://x.test/a", "`"],
+            """error: The command looks like a PowerShell command (a browser's "Copy as PowerShell"), not a curl command for a POSIX shell such as bash, """
+            """which is what the import reads: copy the request as "cURL (bash)" (read as one for a POSIX shell: The curl command's URL '`' is no URL)\n""",
+            id="powershell-curl-words",
+        ),
+        # A command for bash whose last word is a `, a value, is no such
+        # line: it was named one, whatever it was refused for.
+        pytest.param(["curl", "-d", "`"], "error: The curl command has no URL\n", id="backtick-in-bash-words"),
+        # A URL curl refuses for a tab in it. A URL parser reads it without
+        # the tab, so its :// was not seen: it was imported with exit 0 as
+        # the URL http://https://alice:s3cr3tpw@x.test/a, password and all.
+        pytest.param(
+            ["curl", "--ntlm", "https:/\t/alice:s3cr3tpw@x.test/a"],
+            "error: The curl command's URL holds a control character ('\\t'), which curl refuses\n",
+            id="tab-in-the-url",
+        ),
     ],
 )
 def test_import_curl_of_what_is_no_command_exits_one(args, error):
@@ -1268,6 +1517,87 @@ def test_import_curl_of_what_is_no_command_exits_one(args, error):
     assert result.exit_code == 1
     assert result.stdout == ""
     assert result.stderr == error
+
+
+def test_import_curl_of_a_cmd_copy_shows_nothing_of_its_url():
+    """An older "Copy as cURL (cmd)" given as text is refused at its first
+    line, for the ``^`` ending it. The error quoted that line, the request's
+    URL, and with it a key the import writes a placeholder for."""
+    copy = 'curl "https://x.test/v1/orders?api_key=s3cr3t-k3y-0123456789" ^\n  -H "accept: application/json" ^\n  -H "authorization: Bearer hdr-t0ken-abcdefgh" ^\n  --compressed\n'
+    result = runner.invoke(app, ["import", "curl", "-"], input=copy)
+    assert (result.exit_code, result.stdout) == (1, "")
+    assert result.stderr == (
+        """error: The text looks like a curl command for Windows' cmd.exe (a browser's "Copy as cURL (cmd)"), not a curl command for a POSIX shell such as bash, """
+        """which is what the import reads: copy the request as "cURL (bash)" (read as one for a POSIX shell: Command 1: The curl command's URL '^' is no URL)\n"""
+    )
+
+
+_MALFORMED_HOST = "The curl command's URL is no URL: its host, or the credentials before it, are malformed"
+
+
+@pytest.mark.parametrize(
+    ("url", "message"),
+    [
+        pytest.param("https://alice:PW-S3CRET@x.test/a b?api_key=KEY-S3CRET", "The curl command's URL holds a space, which curl refuses: write it as %20", id="space"),
+        pytest.param(
+            "https://alice:PW-S3CRET@x.test/a\tb?api_key=KEY-S3CRET", "The curl command's URL holds a control character ('\\t'), which curl refuses", id="control-character"
+        ),
+        pytest.param(
+            "https:////alice:PW-S3CRET@x.test/a?api_key=KEY-S3CRET", "The curl command's URL has more than three slashes after its scheme, which curl refuses", id="four-slashes"
+        ),
+        # A user and a password that starts with a slash, in which curl reads
+        # a scheme, and a scheme written twice.
+        pytest.param("alice:/PW-S3CRET@x.test/a?api_key=KEY-S3CRET", "The curl command's URL is not http or https: what comes before its :/ is neither", id="another-scheme"),
+        pytest.param(
+            "https:https://alice:PW-S3CRET@x.test/a?api_key=KEY-S3CRET", "The curl command's URL is not http or https: what comes before its :/ is neither", id="scheme-twice"
+        ),
+        # What no URL parser reads, whose own words can quote the host and
+        # what is before it.
+        pytest.param("https:/alice:PW-S3CRET[@x.test/a?api_key=KEY-S3CRET", _MALFORMED_HOST, id="malformed-after-one-slash"),
+        pytest.param("https:///alice:PW-S3CRET\u2100@x.test/a?api_key=KEY-S3CRET", _MALFORMED_HOST, id="malformed-after-three-slashes"),
+        pytest.param("https:alice:PW-S3CRET[@x.test/a?api_key=KEY-S3CRET&next=https://b", _MALFORMED_HOST, id="malformed-after-no-slash"),
+    ],
+)
+def test_import_curl_refuses_a_url_without_showing_it(url, message):
+    """A URL refused for what the import read past before (a space it
+    imported, the password a placeholder) is refused without being quoted
+    and, among several commands, without its command: the refusal showed
+    the URL's password and its query's key, and a ``-u`` before it."""
+    words = ["curl", "-g", "-u", "bob:USER-S3CRET", url]
+    one = shlex.join(words)
+    several = f"curl https://x.test/first\n{one}"
+    for args, stdin, error in (
+        (words, None, message),
+        ([one], None, message),
+        (["-"], one, message),
+        ([several], None, f"Command 2: {message}"),
+        (["-"], several, f"Command 2: {message}"),
+    ):
+        result = runner.invoke(app, ["import", "curl", *args], input=stdin)
+        assert (result.exit_code, result.stdout, result.stderr) == (1, "", f"error: {error}\n")
+
+
+def test_import_curl_reads_one_slash_after_the_scheme_as_curl_does():
+    """curl requests ``https:/host`` as ``https://host``. The import took the
+    word for a host named ``https:``, and wrote the URL's password into the
+    stage's ``url`` and name."""
+    result = runner.invoke(app, ["import", "curl", "curl", "https:/alice:S3CRET@x.test/a"])
+    scenario = _imported(result)
+    assert (scenario["client"]["base_url"], scenario["stages"]) == (
+        "https://x.test",
+        [{"name": "get_a", "request": {"url": "/a", "auth": {"basic": {"username": "alice", "password": "{{ api_password }}"}}}, "response": [{"verify": {"status": "2xx"}}]}],
+    )
+    assert "S3CRET" not in result.output
+
+
+def test_import_curl_reads_a_url_in_the_query_of_a_url_without_a_scheme():
+    """curl puts ``http://`` before a word that starts with no scheme, a
+    ``://`` in its query or not. The import refused such a word as ``not
+    http or https``."""
+    result = runner.invoke(app, ["import", "curl", "curl", "x.test/login?next=https://y.test/home"])
+    scenario = _imported(result)
+    assert (scenario["client"]["base_url"], scenario["stages"][0]["request"]) == ("http://x.test", {"url": "/login", "params": {"next": "https://y.test/home"}})
+    assert result.stderr == ""
 
 
 def test_import_of_what_would_not_validate_writes_nothing(tmp_path):
@@ -1405,3 +1735,275 @@ def test_import_har_of_a_missing_file_exits_one(tmp_path):
     result = runner.invoke(app, ["import", "har", str(tmp_path / "missing.har")])
     assert result.exit_code == 1
     assert result.stderr.startswith(f"error: cannot read {tmp_path / 'missing.har'}: ")
+
+
+# --- the encoding of the standard streams ---
+
+# What Python gives a pipe or a file on Windows, up to 3.14, is the ANSI code
+# page, and on any system what the locale or PYTHONIOENCODING names: here as
+# the runner's charset. cp1252 has no Cyrillic; cp932 has, and lacks `é`
+# and the `·` of `show`.
+NAMED = {"stages": [_stage("создать", "https://x.test/{{ ghost }}"), _stage("café", "https://x.test/{{ ghost }}")]}
+ACCENTED = 'curl https://api.test/a -H \'Content-Type: application/json\' -d \'{"name": "José", "city": "日本"}\''
+
+
+def _runner(charset: str) -> CliRunner:
+    return CliRunner(charset=charset, env={"COLUMNS": "200"})
+
+
+@pytest.mark.parametrize("charset", ["cp1252", "cp932"])
+@pytest.mark.parametrize("command", ["validate", "show"])
+def test_a_report_escapes_what_the_stream_cannot_encode(tmp_path, charset, command):
+    """A report for a reader keeps the stream's encoding, and writes a
+    character it lacks as an escape: a stage named in another script, or the
+    `·` of `show`, ended the command in a UnicodeEncodeError, a valid file
+    failing the gate."""
+    scenario = tmp_path / "test_named.http.json"
+    scenario.write_text(json.dumps(NAMED, ensure_ascii=False), encoding="utf-8")
+    expected = runner.invoke(app, [command, str(scenario)])
+    result = _runner(charset).invoke(app, [command, str(scenario)])
+    assert (result.exit_code, result.exception) == (0, None)
+    assert result.stdout == expected.stdout.encode(charset, "backslashreplace").decode(charset)
+    assert "создать" in expected.stdout
+    assert "café" in expected.stdout
+    assert ("\\u0441" in result.stdout, "caf\\xe9" in result.stdout) == (charset == "cp1252", charset == "cp932")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["schema"], id="schema"),
+        pytest.param(["resolve", "{scenario}"], id="resolve"),
+        pytest.param(["graph", "{scenario}"], id="graph"),
+        pytest.param(["validate", "--format", "json", "{scenario}"], id="validate-json"),
+        pytest.param(["show", "--format", "json", "{scenario}"], id="show-json"),
+        pytest.param(["import", "curl", ACCENTED], id="import-curl"),
+        pytest.param(["import", "har", str(HAR_EXAMPLE)], id="import-har"),
+    ],
+)
+def test_a_file_in_waiting_is_written_as_utf8_whatever_the_streams_encoding(tmp_path, args):
+    """What a command prints to be kept as a file, a redirection away, is
+    UTF-8, as every file the plugin reads is: here on a stream no byte of
+    whose encoding is UTF-8's."""
+    scenario = tmp_path / "test_named.http.json"
+    scenario.write_text(json.dumps(NAMED, ensure_ascii=False), encoding="utf-8")
+    args = [arg.format(scenario=scenario) if arg == "{scenario}" else arg for arg in args]
+    expected = runner.invoke(app, args)
+    result = _runner("utf-16").invoke(app, args)
+    assert (result.exit_code, result.exception) == (expected.exit_code, None) == (0, None)
+    assert result.stdout_bytes.decode("utf-8").replace("\r\n", "\n") == expected.stdout
+
+
+@pytest.mark.parametrize("charset", ["cp1252", "cp932"])
+def test_import_curl_writes_a_file_validate_reads_whatever_the_streams_encoding(tmp_path, charset):
+    """`import ... > file` wrote the file in the code page: one `validate`
+    then refused as not UTF-8, or none at all for a character it lacks."""
+    result = _runner(charset).invoke(app, ["import", "curl", ACCENTED])
+    assert (result.exit_code, result.exception) == (0, None)
+    redirected = tmp_path / "test_c.http.json"
+    redirected.write_bytes(result.stdout_bytes)
+    assert runner.invoke(app, ["validate", "--strict", str(redirected)]).output == f"{redirected}: OK\n"
+    assert json.loads(result.stdout_bytes)["stages"][0]["request"]["body"] == {"json": {"name": "José", "city": "日本"}}
+
+
+@pytest.mark.parametrize("charset", ["cp1252", "cp932"])
+@pytest.mark.parametrize(
+    ("source", "given", "body"),
+    [
+        pytest.param("curl", ACCENTED, {"json": {"name": "José", "city": "日本"}}, id="curl"),
+        pytest.param(
+            "har",
+            json.dumps(
+                {
+                    "log": {
+                        "entries": [
+                            {"request": {"method": "POST", "url": "https://a.test/x", "postData": {"mimeType": "text/plain", "text": "José 日本"}}, "response": {"status": 200}}
+                        ]
+                    }
+                },
+                ensure_ascii=False,
+            ),
+            {"text": "José 日本"},
+            id="har",
+        ),
+    ],
+)
+def test_import_reads_stdin_as_utf8_whatever_the_streams_encoding(tmp_path, charset, source, given, body):
+    """What stdin gives is a file's bytes, and a file is UTF-8: read in the
+    code page, `José` became `JosÃ©` in a scenario that passed `validate`."""
+    output = tmp_path / "test_b.http.json"
+    result = _runner(charset).invoke(app, ["import", source, "-o", str(output), "-"], input=given.encode("utf-8"))
+    assert (result.exit_code, result.exception) == (0, None), result.stderr
+    assert json.loads(output.read_text(encoding="utf-8"))["stages"][0]["request"]["body"] == body
+
+
+@pytest.mark.parametrize("source", ["curl", "har"])
+def test_import_of_stdin_that_is_not_utf8_exits_one(tmp_path, source):
+    """Whatever the stream's encoding would have made of the bytes: here
+    Latin-1 text, which cp1252 reads."""
+    output = tmp_path / "test_b.http.json"
+    result = _runner("cp1252").invoke(app, ["import", source, "-o", str(output), "-"], input="curl https://api.test/a -d 'name=José'".encode("latin-1"))
+    assert (result.exit_code, result.stdout) == (1, "")
+    assert result.stderr == "error: cannot read stdin: 'utf-8' codec can't decode byte 0xe9 in position 36: invalid continuation byte\n"
+    assert not output.exists()
+
+
+class _StdinClosed:
+    """``sys`` as a process started with its standard input closed has it
+    (``<&-``, a service manager, ``pythonw``): no stream at all."""
+
+    stdin = None
+
+    def __getattr__(self, name):
+        return getattr(sys, name)
+
+
+@pytest.mark.parametrize("source", ["curl", "har"])
+def test_import_of_stdin_that_is_closed_exits_one(monkeypatch, source):
+    """Python has no ``sys.stdin`` then, and reading it ended the command in
+    an AttributeError's traceback: it is a stdin that cannot be read."""
+    monkeypatch.setattr(cli_module, "sys", _StdinClosed())
+    result = runner.invoke(app, ["import", source, "-"])
+    assert (result.exit_code, result.stdout, result.stderr) == (1, "", "error: cannot read stdin: it is closed\n")
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(sys.platform == "win32", reason="closes the standard input with a POSIX shell's <&-")
+def test_a_process_whose_stdin_is_closed():
+    """The same in a process of its own, started by a shell with ``<&-``."""
+    command = [sys.executable, "-m", "pytest_httpchain.cli", "import", "curl", "-"]
+    result = subprocess.run(["sh", "-c", 'exec "$@" <&-', "sh", *command], capture_output=True, env={**os.environ, "COLUMNS": "200"}, check=False)
+    assert (result.returncode, result.stdout, result.stderr) == (1, b"", b"error: cannot read stdin: it is closed\n")
+
+
+NO_CURRENT_DIRECTORY = (1, "", "error: cannot read the current directory: No such file or directory\n")
+# What a command reads nothing from the current directory for: the scenario
+# by its whole path, in a project whose pytest.ini sets the root.
+SHOWN = "test_a.http.json\n1 stage(s)\n\n1 · s    GET https://x.test/a\n"
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows does not delete a directory a process is in")
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        # Its rootdir is where its pytest.ini is, and nothing is imported.
+        pytest.param(["validate", "{scenario}"], (0, "{scenario}: OK\n", ""), id="validate-that-reads-nothing-from-it"),
+        pytest.param(["validate", "--deep", "{scenario}"], NO_CURRENT_DIRECTORY, id="validate-the-deep-import-path"),
+        pytest.param(["validate", "test_a.http.json"], NO_CURRENT_DIRECTORY, id="validate-a-relative-path"),
+        pytest.param(["show", "{scenario}"], (0, SHOWN, ""), id="show-that-reads-nothing-from-it"),
+        # The configuration that sets the depth is looked for from the path.
+        pytest.param(["show", "test_a.http.json"], NO_CURRENT_DIRECTORY, id="show-a-relative-path"),
+        pytest.param(["resolve", "test_a.http.json"], NO_CURRENT_DIRECTORY, id="resolve-a-relative-path"),
+        pytest.param(["graph", "test_a.http.json"], NO_CURRENT_DIRECTORY, id="graph-a-relative-path"),
+        # With the depth given, the load is what reads the path.
+        pytest.param(["show", "--ref-parent-traversal-depth", "3", "test_a.http.json"], NO_CURRENT_DIRECTORY, id="show-loading-a-relative-path"),
+        pytest.param(["resolve", "--ref-parent-traversal-depth", "3", "test_a.http.json"], NO_CURRENT_DIRECTORY, id="resolve-loading-a-relative-path"),
+        # curl reads a -d @file from the directory it runs in.
+        pytest.param(["import", "curl", "curl https://x.test/a"], NO_CURRENT_DIRECTORY, id="import-curl"),
+    ],
+)
+def test_a_command_from_a_directory_that_was_deleted(project, tmp_path_factory, args, expected):
+    """`validate` checks what a pytest run from the current directory would
+    collect, and reads from it a relative path, the root where no
+    configuration file sets it, and the `--deep` import path; `show`,
+    `resolve` and `graph` read a path and its configuration from it, and
+    `import curl` the files a command names. Deleted under the command (a
+    build directory cleaned in another terminal), it ended such a run in a
+    FileNotFoundError's traceback, or in an error that blamed the scenario:
+    the run says what it could not read, and one that reads nothing from it
+    goes on."""
+    scenario = _write(project / "test_a.http.json", OK)
+    gone = tmp_path_factory.mktemp("gone")
+    command = [sys.executable, "-m", "pytest_httpchain.cli", *(arg.format(scenario=scenario) for arg in args)]
+    result = subprocess.run(
+        ["sh", "-c", 'cd "$0" && rmdir "$0" && exec "$@"', str(gone), *command], capture_output=True, encoding="utf-8", env={**os.environ, "COLUMNS": "200"}, check=False
+    )
+    assert (result.returncode, result.stdout, result.stderr) == tuple(part.format(scenario=scenario) if isinstance(part, str) else part for part in expected)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["validate", "--deep", "{scenario}"], id="validate-the-deep-import-path"),
+        pytest.param(["show", "test_a.http.json"], id="show-a-relative-path"),
+        pytest.param(["resolve", "test_a.http.json"], id="resolve-a-relative-path"),
+        pytest.param(["graph", "test_a.http.json"], id="graph-a-relative-path"),
+        pytest.param(["graph", "--ref-parent-traversal-depth", "3", "test_a.http.json"], id="graph-loading-a-relative-path"),
+        pytest.param(["resolve", "--ref-parent-traversal-depth", "3", "test_a.http.json"], id="resolve-loading-a-relative-path"),
+        pytest.param(["import", "curl", "curl https://x.test/a"], id="import-curl"),
+    ],
+)
+def test_a_command_without_a_current_directory_exits_one(project, monkeypatch, args):
+    """Rows of the test above, in this process: the system call that reads
+    the current directory fails as it does for one deleted. Windows makes a
+    path absolute by a call of its own, which reads that directory too, and
+    would find the one this process is really in."""
+    scenario = _write(project / "test_a.http.json", OK)
+    monkeypatch.chdir(project)
+    absolute = os.path.abspath
+
+    def deleted():
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(os, "getcwd", deleted)
+    monkeypatch.setattr(os.path, "abspath", lambda path: absolute(path) if os.path.isabs(path) else deleted())
+    result = runner.invoke(app, [arg.format(scenario=scenario) for arg in args])
+    assert (result.exit_code, result.stdout, result.stderr) == NO_CURRENT_DIRECTORY
+
+
+def test_validate_blames_the_current_directory_only_where_it_cannot_be_read(project, monkeypatch):
+    """Any other error of the system's is raised as it was: it is no
+    account of the current directory, which can be read."""
+    refusal = PermissionError(13, "Permission denied")
+
+    def refused(*args, **kwargs):
+        raise refusal
+
+    monkeypatch.setattr(cli_module, "validate_paths", refused)
+    assert runner.invoke(app, ["validate", str(project)]).exception is refusal
+
+
+def test_a_stream_that_takes_no_encoding_is_read_as_it_is(monkeypatch):
+    """A standard stream a host replaced with its own, which cannot be told
+    how to decode, gives the text it gives."""
+    monkeypatch.setattr(sys, "stdin", io.StringIO("\ufeffcurl https://api.test/a"))
+    assert _read_stdin() == "curl https://api.test/a"
+
+
+def _cli(args: list[str], encoding: str, stdin: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+    """The command in a process of its own, its standard streams pipes in
+    ``encoding``, as PYTHONIOENCODING sets it over any locale or UTF-8 mode."""
+    env = {**os.environ, "PYTHONIOENCODING": encoding, "COLUMNS": "200"}
+    return subprocess.run([sys.executable, "-m", "pytest_httpchain.cli", *args], input=stdin, capture_output=True, env=env, check=False)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("encoding", ["cp1252", "cp932"])
+def test_a_process_whose_streams_are_in_a_code_page(tmp_path, encoding):
+    """The commands of the tests above, run as a Windows CI runner runs
+    them, stdout a pipe in the code page: none ends in a traceback, a report
+    keeps the encoding, and what is a file in waiting is UTF-8."""
+    scenario = tmp_path / "test_named.http.json"
+    scenario.write_text(json.dumps(NAMED, ensure_ascii=False), encoding="utf-8")
+
+    def text(args: list[str]) -> str:
+        return runner.invoke(app, args).stdout
+
+    for command in ("validate", "show"):
+        done = _cli([command, str(scenario)], encoding)
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.decode(encoding).replace("\r\n", "\n") == text([command, str(scenario)]).encode(encoding, "backslashreplace").decode(encoding)
+
+    done = _cli(["graph", str(scenario)], encoding)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.decode("utf-8").replace("\r\n", "\n") == text(["graph", str(scenario)])
+
+    done = _cli(["import", "curl", ACCENTED], encoding)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)["stages"][0]["request"]["body"] == {"json": {"name": "José", "city": "日本"}}
+
+    output = tmp_path / "test_b.http.json"
+    done = _cli(["import", "curl", "-o", str(output), "-"], encoding, stdin=ACCENTED.encode("utf-8"))
+    assert done.returncode == 0, done.stderr
+    assert json.loads(output.read_text(encoding="utf-8"))["stages"][0]["request"]["body"] == {"json": {"name": "José", "city": "日本"}}

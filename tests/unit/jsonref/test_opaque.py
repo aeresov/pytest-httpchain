@@ -92,7 +92,7 @@ class TestOpaqueMergeAtomicity:
                 "frag.json": {"schema": referenced},
             }
         )
-        with pytest.raises(ReferenceResolverError, match="Merge conflict at schema"):
+        with pytest.raises(ReferenceResolverError, match=r"^Merge conflict at outer\.schema between "):
             load_json(files["main.json"], opaque=schema_positions)
 
     def test_equal_values_at_opaque_position_merge(self, create_json_files):
@@ -131,7 +131,7 @@ class TestAtomicPositions:
                 "frag.json": {"status": referenced},
             }
         )
-        with pytest.raises(ReferenceResolverError, match="Merge conflict at status"):
+        with pytest.raises(ReferenceResolverError, match=r"^Merge conflict at outer\.status between "):
             load_json(files["main.json"], atomic=status_positions)
 
     @pytest.mark.parametrize(
@@ -150,7 +150,7 @@ class TestAtomicPositions:
                 "frag.json": {"status": referenced},
             }
         )
-        with pytest.raises(ReferenceResolverError, match="Merge conflict at status"):
+        with pytest.raises(ReferenceResolverError, match=r"^Merge conflict at outer\.status between "):
             load_json(files["main.json"], atomic=status_positions)
 
     def test_equal_as_json_keeps(self, create_json_files):
@@ -181,7 +181,7 @@ class TestAtomicPositions:
                 "frag.json": {"range": {"gt": 0}},
             }
         )
-        with pytest.raises(ReferenceResolverError, match="^Merge conflict at gt$"):
+        with pytest.raises(ReferenceResolverError, match=r"^Merge conflict at outer\.status\.gt between "):
             load_json(files["main.json"], atomic=status_positions)
 
     def test_equal_values_at_atomic_position_merge(self, create_json_files):
@@ -212,5 +212,5 @@ class TestAtomicPositions:
                 "frag.json": {"base": {"status": ["2xx"]}, "ok": {"$merge": "#/base", "status": [404]}},
             }
         )
-        with pytest.raises(ReferenceResolverError, match="Merge conflict at status"):
+        with pytest.raises(ReferenceResolverError, match=r"^Merge conflict at outer\.status between \$merge '#/base' "):
             load_json(files["main.json"], atomic=lambda path: path == ("outer", "status"))

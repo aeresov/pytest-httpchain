@@ -11,8 +11,20 @@ from pydantic import BaseModel
 from simpleeval import InvalidExpression
 
 from pytest_httpchain.models.types import VarsNamespace, convert_dict_to_namespace
-from pytest_httpchain.templates import CONTEXT_HELPERS, TEMPLATE_BUILTINS, TemplatesError, contains_template, needs_rendering, parse_expression, substitution, walk, walker
-from tests.unit.helpers import BEYOND_RECURSION_LIMIT, LOADABLE_BUT_DEEP, nested
+from pytest_httpchain.templates import (
+    CONTEXT_HELPERS,
+    TEMPLATE_BUILTINS,
+    NullNameError,
+    TemplatesError,
+    contains_template,
+    flattened,
+    needs_rendering,
+    parse_expression,
+    substitution,
+    walk,
+    walker,
+)
+from tests.unit.helpers import BEYOND_RECURSION_LIMIT, LOADABLE_BUT_DEEP, RecordingLayer, nested
 
 
 class SampleModel(BaseModel):
@@ -375,6 +387,35 @@ class TestNullInsideText:
             "Null value in expression '{{ uid }}': it rendered to None inside text, which would write the word None there; "
             "where it may be null, say what to write instead, as in {{ value or '' }}"
         )
+
+    def test_a_name_alone_says_where_its_null_came_from(self):
+        """A caller that layers its context (the carrier: a layer per stage
+        that saved) can then say what put the None there. The error holds the
+        name and the layer that has it: a ChainMap's first, one nested among
+        its layers read the same way, or the context itself."""
+        newest, older = {"uid": None}, {"uid": 7, "name": None}
+        context = ChainMap({"other": 1}, ChainMap(newest, older))
+        for name, layer in (("uid", newest), ("name", older)):
+            with pytest.raises(NullNameError) as failure:
+                walk(f"/users/{{{{ {name} }}}}", context)
+            assert failure.value.name == name
+            assert failure.value.layer is layer
+        with pytest.raises(NullNameError) as failure:
+            walk("/users/{{ uid }}", newest)
+        assert failure.value.layer is newest
+
+    @pytest.mark.parametrize("context", [{"uid": None}, ChainMap({"uid": None}, {})], ids=["mapping", "layers"])
+    def test_a_name_the_context_does_not_hold_has_no_layer(self, context):
+        with pytest.raises(NullNameError) as failure:
+            walk("/users/{{ null }}", context)
+        assert (failure.value.name, failure.value.layer) == ("null", None)
+
+    @pytest.mark.parametrize("text", ["/users/{{ uid or other }}", "/users/{{ get('uid') }}", "{{ [uid][0] }}/orders"])
+    def test_more_than_a_name_is_not_traced(self, text):
+        """What rendered to None there is not the value of a name."""
+        with pytest.raises(TemplatesError) as failure:
+            walk(text, {"uid": None, "other": None})
+        assert type(failure.value) is TemplatesError
 
     def test_unset_environment_variable_is_refused(self, monkeypatch):
         monkeypatch.delenv("HTTPCHAIN_TEST_UNSET", raising=False)
@@ -884,6 +925,43 @@ class TestChainMapContextSemantics:
     def test_upper_layer_adds_without_hiding_lower_ones(self):
         context = ChainMap({"b": 2}, {"a": 1})
         assert walk("{{ a + b }}", context) == 3
+
+    @pytest.mark.parametrize(
+        "context",
+        [
+            pytest.param(ChainMap({"c": 3, "a": "top"}, {"a": "middle", "b": 2}, {"z": 0, "a": "bottom"}), id="layers"),
+            # As the runtime nests them: the iteration's and the stage's layers
+            # over the global context, itself a layer per passed stage.
+            pytest.param(
+                ChainMap({"n": 1}, {"x": "stage", "late": True}, {}, ChainMap({"x": "saved-2", "s2": 2}, {"s1": 1, "x": "saved-1"}, {"base": 0, "s1": "shadowed"})),
+                id="nested",
+            ),
+            pytest.param(ChainMap(ChainMap(ChainMap({"a": 1}, {"b": 2}), {"a": 0, "c": 3}), {"d": 4, "b": 0}), id="nested-first"),
+            pytest.param(ChainMap({}, ChainMap(), {"a": 1}), id="empty-layers"),
+            pytest.param(ChainMap(), id="empty"),
+        ],
+    )
+    def test_flattened_is_the_chain_key_order_included(self, context):
+        """The names, each with the value of the first layer that holds it,
+        in the order the chain iterates them: what the evaluator is built from."""
+        flat = flattened(context)
+        assert type(flat) is dict
+        assert list(flat.items()) == list(context.items())
+
+    def test_flattened_hands_back_a_mapping_that_is_no_chain(self):
+        context = {"a": 1}
+        assert flattened(context) is context
+
+    def test_no_layer_is_asked_for_a_name_it_lacks(self):
+        """The evaluator is built from the layers, each read once. Built from
+        the chain's own items, every name was looked up in each layer above
+        the one holding it: names times layers, in a context that gains a
+        layer per passed stage."""
+        missed: list[str] = []
+        saves = ChainMap(*(RecordingLayer(missed, **{f"saved{stage}": stage}) for stage in reversed(range(20))))
+        context = ChainMap(RecordingLayer(missed, n=1), RecordingLayer(missed, saved0="stage"), saves)
+        assert walk("{{ [saved0, saved19, n, exists('saved7'), get('saved3')] }}", context) == ["stage", 19, 1, True, 3]
+        assert missed == []
 
 
 class TestWalker:

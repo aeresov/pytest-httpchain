@@ -5,7 +5,7 @@ values, with variables, functions and comprehensions.
     {'url': 'https://api.example.com/users/123'}
 """
 
-from pytest_httpchain.templates.exceptions import TemplatesError, UndefinedNameError
+from pytest_httpchain.templates.exceptions import NullNameError, TemplatesError, UndefinedNameError
 from pytest_httpchain.templates.expressions import (
     TEMPLATE_PATTERN,
     TEMPLATE_PATTERN_ECMA,
@@ -22,6 +22,7 @@ from pytest_httpchain.templates.substitution import (
     TEMPLATE_BUILTINS,
     call_form,
     contains_template,
+    flattened,
     get_max_comprehension_length,
     needs_rendering,
     parse_expression,
@@ -32,6 +33,7 @@ from pytest_httpchain.templates.substitution import (
 )
 
 __all__ = [
+    "NullNameError",
     "UndefinedNameError",
     "walk",
     "walker",
@@ -40,6 +42,7 @@ __all__ = [
     "contains_escape",
     "escape",
     "find_templates",
+    "flattened",
     "needs_rendering",
     "unescape",
     "parse_expression",

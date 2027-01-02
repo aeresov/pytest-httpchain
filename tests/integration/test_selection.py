@@ -270,8 +270,8 @@ SAVES_PAID = {"response": [{"verify": {"status": 200}}, {"save": {"substitutions
         # Skipped, --lf would forget it.
         pytest.param(orders(), "login", ("-k", "read"), "FSSFS", NOT_RUN, id="pick-failed"),
         pytest.param(orders(), "login", ("-k", "read"), "FSSFS", "SKIPPED*Cleanup skipped: order_id was never saved", id="added-cleanup-skipped"),
-        pytest.param(orders(), "login", (), "FSSSF", "SKIPPED*Flow aborted", id="full-run"),
-        pytest.param(orders(), "health", ("-k", "delete"), "PPFSP", "SKIPPED*Flow aborted", id="picked-cleanup-runs"),
+        pytest.param(orders(), "login", (), "FSSSF", "SKIPPED*Flow aborted: the earlier stage 'login' failed", id="full-run"),
+        pytest.param(orders(), "health", ("-k", "delete"), "PPFSP", "SKIPPED*Flow aborted: the earlier stage 'health' failed", id="picked-cleanup-runs"),
         pytest.param(orders(delete={"always_run": "{{ exists('order_id') }}"}), "login", ("-k", "delete"), "FSSSF", NOT_RUN, id="picked-cleanup-its-guard-stops"),
         pytest.param(orders(read={"marks": ["xfail"]}), "login", ("-k", "read"), "FSSXS", "XFAIL*", id="expected-failure"),
         pytest.param(orders() | BOOM, "init", ("-k", "read"), "FSSFS", "*Not run: the scenario's initialization failed: *", id="initialization"),
